@@ -44,12 +44,17 @@
 
 bool sweep_pty_borrow_output_internal(uint32_t token, const uint8_t** bytes, size_t* len);
 void sweep_pty_ack_output_internal(uint32_t token);
+bool sweep_lsp_drain_output_internal(const SweepWindowCallbacks& callbacks);
+void sweep_lsp_detach_window_internal(HWND hwnd);
 
 namespace {
 
 constexpr UINT_PTR kTickTimerId = 1;
 constexpr UINT_PTR kCursorTimerId = 2;
 constexpr UINT_PTR kToastTimerId = 3;
+constexpr UINT_PTR kLspWakeTimerId = 4;
+constexpr UINT_PTR kLspOutputTimerId = 5;
+constexpr UINT kLspOutputMessage = WM_APP + 3;
 
 HWND mainHwnd = nullptr;
 SweepWindowCallbacks gCallbacks = {};
@@ -69,6 +74,8 @@ float gCaptionReserved = 120.0f;
 float gCaptionDragStartX = 280.0f;
 bool gAnimPending = false;
 bool gInvalidatePosted = false;
+ULONGLONG gLspWakeDeadline = 0;
+bool gLspOutputDispatching = false;
 bool gSmokeTestMode = false;
 uint16_t gPendingSurrogate = 0;
 int gHoveredCaptionBtn = -1; // 0=min, 1=max, 2=close
@@ -280,6 +287,17 @@ void renderCurrentFrame() {
     drawCaptionButtons();
     drawToastOverlay();
     gRenderer.endFrame();
+}
+
+void dispatchLspOutput(HWND hwnd) {
+    if (gLspOutputDispatching) return;
+    gLspOutputDispatching = true;
+    const bool remaining = sweep_lsp_drain_output_internal(gCallbacks);
+    gLspOutputDispatching = false;
+    // A timer yields to input and paint while a server is producing a burst.
+    if (remaining && !SetTimer(hwnd, kLspOutputTimerId, USER_TIMER_MINIMUM, nullptr)) {
+        PostMessageW(hwnd, kLspOutputMessage, 0, 0);
+    }
 }
 
 LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -639,6 +657,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case kLspOutputMessage:
+        dispatchLspOutput(hwnd);
+        return 0;
     case WM_TIMER:
         if (wp == kTickTimerId) {
             if (!gAnimPending) {
@@ -660,6 +681,19 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             sweep_window_invalidate();
             return 0;
         }
+        if (wp == kLspWakeTimerId) {
+            if (gLspWakeDeadline && GetTickCount64() >= gLspWakeDeadline) {
+                KillTimer(hwnd, kLspWakeTimerId);
+                gLspWakeDeadline = 0;
+                if (gCallbacks.lsp_wake) gCallbacks.lsp_wake(gCallbacks.context);
+            }
+            return 0;
+        }
+        if (wp == kLspOutputTimerId) {
+            KillTimer(hwnd, kLspOutputTimerId);
+            dispatchLspOutput(hwnd);
+            return 0;
+        }
         break;
     case WM_CLOSE:
         if (gCallbacks.close_requested && !gCallbacks.close_requested(gCallbacks.context)) {
@@ -671,6 +705,10 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(hwnd, kTickTimerId);
         KillTimer(hwnd, kCursorTimerId);
         KillTimer(hwnd, kToastTimerId);
+        KillTimer(hwnd, kLspWakeTimerId);
+        KillTimer(hwnd, kLspOutputTimerId);
+        gLspWakeDeadline = 0;
+        sweep_lsp_detach_window_internal(hwnd);
         destroyDialogs();
         sweep_pty_drain_closed();
         gRenderer.shutdown();
@@ -684,6 +722,10 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 HWND sweep_native_window() {
     return mainHwnd;
+}
+
+bool sweep_lsp_post_output_internal(HWND hwnd) {
+    return PostMessageW(hwnd, kLspOutputMessage, 0, 0) != FALSE;
 }
 
 extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test) {
@@ -820,6 +862,17 @@ extern "C" void sweep_window_schedule_cursor_wake(uint32_t delay_ms) {
         KillTimer(mainHwnd, kCursorTimerId);
     } else {
         SetTimer(mainHwnd, kCursorTimerId, delay_ms, nullptr);
+    }
+}
+
+extern "C" void sweep_window_schedule_lsp_wake(uint32_t delay_ms) {
+    if (!mainHwnd) return;
+    if (delay_ms == 0) {
+        KillTimer(mainHwnd, kLspWakeTimerId);
+        gLspWakeDeadline = 0;
+    } else {
+        gLspWakeDeadline = GetTickCount64() + delay_ms;
+        SetTimer(mainHwnd, kLspWakeTimerId, delay_ms, nullptr);
     }
 }
 

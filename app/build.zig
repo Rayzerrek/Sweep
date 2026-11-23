@@ -76,6 +76,7 @@ pub fn build(b: *std.Build) void {
 
     for ([_][]const u8{
         "src/windows/platform/windows_system.cpp",
+        "src/windows/platform/windows_lsp.cpp",
         "src/windows/pty/windows_conpty.cpp",
         "src/windows/pty/windows_pty.cpp",
         "src/windows/renderer/font_manager.cpp",
@@ -106,6 +107,7 @@ pub fn build(b: *std.Build) void {
         "windowscodecs",
         "uuid",
         "advapi32",
+        "bcrypt",
         "userenv",
         "shell32",
         "comctl32",

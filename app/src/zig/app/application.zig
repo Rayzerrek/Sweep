@@ -13,6 +13,7 @@ const term_sess = @import("../terminal/terminal_session.zig");
 const scrollbar_mod = @import("scrollbar.zig");
 const tab_bar_mod = @import("tab_bar.zig");
 const context_menu_mod = @import("context_menu.zig");
+const lsp_mod = @import("lsp.zig");
 
 const Document = doc_mod.Document;
 const Selection = doc_mod.Selection;
@@ -32,6 +33,23 @@ const SidebarInlineKind = enum {
 };
 
 const CloseMode = enum { others, right };
+
+const CompletionWake = struct {
+    doc_id: u32,
+    revision: u64,
+    head: usize,
+    deadline: i64,
+    trigger: ?u8,
+};
+
+const completion_row_height: f32 = 22;
+const completion_max_rows = 8;
+
+const CompletionPopup = struct {
+    bounds: Rect,
+    first: usize,
+    count: usize,
+};
 
 const ActiveDialog = enum {
     none,
@@ -98,6 +116,9 @@ pub const App = struct {
     scrollbars: scrollbar_mod.ScrollbarManager = .{},
     tab_bar: tab_bar_mod.TabBarState = .{},
     context_menu: context_menu_mod.ContextMenu = .{},
+    lsp: lsp_mod.Manager = .{},
+    completion_wake: ?CompletionWake = null,
+    completion_timer_armed: bool = false,
 
     // Scratch buffers reused across frames (zero per-frame heap churn for normal lines).
     line_buf: std.ArrayList(u8) = .empty,
@@ -139,6 +160,7 @@ pub const App = struct {
     }
 
     pub fn deinit(self: *App) void {
+        self.lsp.deinit(self.gpa);
         self.clearDialogBuffers();
         self.dialog_items.deinit(self.gpa);
         self.line_buf.deinit(self.gpa);
@@ -198,6 +220,8 @@ pub const App = struct {
             .drop_file = onDropFile,
             .pty_output = onPtyOutput,
             .pty_exited = onPtyExited,
+            .lsp_message = onLspMessage,
+            .lsp_wake = onLspWake,
             .tick = onTick,
             .cursor_wake = onCursorWake,
             .close_requested = onCloseRequested,
@@ -290,6 +314,7 @@ pub const App = struct {
     }
 
     fn openFolder(self: *App, dir_path: []const u8) !void {
+        self.dismissCompletion();
         try self.tree.setRoot(self.gpa, dir_path);
         try self.walkDirectory(dir_path, "", 0, null);
         try self.tree.rebuildVisible(self.gpa);
@@ -422,6 +447,7 @@ pub const App = struct {
     }
 
     fn assignDocToFocusedEditorPane(self: *App, doc_id: u32) void {
+        self.dismissCompletion();
         if (self.panes.focusedLeaf()) |leaf| {
             if (leaf.kind == .editor) {
                 leaf.active_doc_id = doc_id;
@@ -455,7 +481,7 @@ pub const App = struct {
             );
             if (!ok or out_len == 0) return false;
             target_path = path_buf[0..out_len];
-            try doc.setFilePath(self.gpa, target_path);
+            try self.setDocumentPath(doc, target_path);
         }
 
         const bytes = try doc.exportBytes(self.gpa);
@@ -465,10 +491,17 @@ pub const App = struct {
             return false;
         };
         doc.markSaved();
+        self.lsp.saved(self.gpa, doc);
         self.updateWindowTitle();
         self.showToast(platform.c.SWEEP_NOTICE_SUCCESS, "Saved", doc.display_name);
         platform.c.sweep_window_invalidate();
         return true;
+    }
+
+    fn setDocumentPath(self: *App, doc: *Document, path: []const u8) !void {
+        self.dismissCompletion();
+        self.lsp.forget(self.gpa, doc);
+        try doc.setFilePath(self.gpa, path);
     }
 
     fn closeDocById(self: *App, doc_id: u32, force: bool) !void {
@@ -478,6 +511,8 @@ pub const App = struct {
             self.openConfirmCloseDialog(doc.display_name);
             return;
         }
+        self.dismissCompletion();
+        self.lsp.forget(self.gpa, doc);
         var replacement_idx: usize = 0;
         for (self.docs.items, 0..) |d, idx| {
             if (d.id == doc_id) {
@@ -1318,11 +1353,11 @@ pub const App = struct {
                                 for (self.docs.items) |d| {
                                     if (d.path) |dp| {
                                         if (std.ascii.eqlIgnoreCase(dp, old_path)) {
-                                            d.setFilePath(self.gpa, new_path) catch {};
+                                            self.setDocumentPath(d, new_path) catch {};
                                         } else if (is_dir and dp.len > old_path.len and (dp[old_path.len] == '\\' or dp[old_path.len] == '/') and std.ascii.eqlIgnoreCase(dp[0..old_path.len], old_path)) {
                                             if (std.fmt.allocPrint(self.gpa, "{s}{s}", .{ new_path, dp[old_path.len..] })) |updated| {
                                                 defer self.gpa.free(updated);
-                                                d.setFilePath(self.gpa, updated) catch {};
+                                                self.setDocumentPath(d, updated) catch {};
                                             } else |_| {}
                                         }
                                     }
@@ -1985,8 +2020,143 @@ pub const App = struct {
             }
         }
 
+        if (self.completionPopup()) |popup| self.drawCompletion(popup, cp);
+
         // Paint the popup last, above the workspace.
         self.context_menu.render(cp);
+    }
+
+    fn completionEditor(self: *const App) ?*Document {
+        if (self.sidebar_focused or self.active_dialog != .none or self.context_menu.is_open) return null;
+        const pane = self.panes.focusedLeaf() orelse return null;
+        if (pane.kind != .editor) return null;
+        return self.findDoc(pane.active_doc_id orelse return null);
+    }
+
+    fn dismissCompletion(self: *App) void {
+        self.completion_wake = null;
+        const repaint = self.lsp.items.items.len != 0;
+        self.lsp.clear(self.gpa);
+        if (repaint) platform.c.sweep_window_invalidate();
+    }
+
+    fn scheduleCompletion(self: *App, doc: *Document, typed: []const u8) void {
+        self.dismissCompletion();
+        const b = typed[0];
+        const trigger: ?u8 = if (typed.len == 1 and std.mem.indexOfScalar(u8, ".@:\"/'`<#*[", b) != null) b else null;
+        if (trigger == null and !std.ascii.isAlphanumeric(b) and b != '_' and b != '$' and b < 0x80) return;
+        if (!lsp_mod.supports(doc.path orelse return)) return;
+        if (self.completionEditor() != doc or doc.cursors.items.items.len != 1) return;
+        const debounce_ms = 90;
+        self.completion_wake = .{
+            .doc_id = doc.id,
+            .revision = doc.table.revision,
+            .head = doc.cursors.primarySelection().head,
+            .deadline = platform.tickMs() + debounce_ms,
+            .trigger = trigger,
+        };
+        if (!self.completion_timer_armed) {
+            self.completion_timer_armed = true;
+            platform.c.sweep_window_schedule_lsp_wake(debounce_ms);
+        }
+    }
+
+    fn onLspWake(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *App = @ptrCast(@alignCast(ctx.?));
+        self.completion_timer_armed = false;
+        const wake = self.completion_wake orelse return;
+        const remaining = wake.deadline - platform.tickMs();
+        if (remaining > 0) {
+            self.completion_timer_armed = true;
+            platform.c.sweep_window_schedule_lsp_wake(@intCast(remaining));
+            return;
+        }
+        self.completion_wake = null;
+        const doc = self.completionEditor() orelse return;
+        if (doc.id != wake.doc_id or doc.table.revision != wake.revision or
+            doc.cursors.primarySelection().head != wake.head) return;
+        self.lsp.request(self.gpa, doc, self.tree.root_path, if (wake.trigger) |b| &.{b} else null) catch {};
+    }
+
+    fn onLspMessage(ctx: ?*anyopaque, token: u32, bytes: [*c]const u8, len: usize) callconv(.c) void {
+        const self: *App = @ptrCast(@alignCast(ctx.?));
+        if (self.lsp.receive(self.gpa, token, if (bytes != null) bytes[0..len] else null, self.completionEditor())) {
+            platform.c.sweep_window_invalidate();
+        }
+        self.reportLspFailure();
+    }
+
+    fn reportLspFailure(self: *App) void {
+        if (self.lsp.takeFailure()) |server| {
+            self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Language server unavailable", server.label());
+        }
+    }
+
+    fn acceptCompletion(self: *App, doc: *Document) void {
+        const item = self.lsp.items.items[self.lsp.selected];
+        doc.applyTextEdits(self.gpa, item.edits, item.primary, platform.tickMs()) catch {
+            self.dismissCompletion();
+            self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Completion unavailable", "Could not apply the selected edit.");
+            return;
+        };
+        self.dismissCompletion();
+        self.updateWindowTitle();
+        if (self.panes.focusedLeaf()) |pane| self.ensureCaretVisible(doc, pane);
+        self.resetCursorBlink();
+        platform.c.sweep_window_invalidate();
+    }
+
+    fn completionPopup(self: *App) ?CompletionPopup {
+        if (self.lsp.items.items.len == 0) return null;
+        const doc = self.completionEditor() orelse return null;
+        if (!self.lsp.visible(doc)) return null;
+        const vp = self.editorViewportRect(self.panes.focusedLeaf().?);
+        const caret = doc.cursors.primarySelection().head;
+        const lc = doc.table.offsetToLineCol(caret);
+        const code_x = vp.x + self.gutterWidth(doc) + self.settings.metrics().code_padding_left;
+        const caret_top = vp.y + 4 + @as(f32, @floatFromInt(lc.line)) * self.ed_cell_h - doc.scroll_y;
+        const caret_bottom = caret_top + self.ed_cell_h;
+        const bottom = vp.y + vp.height;
+        if (caret_bottom <= vp.y or caret_top >= bottom) return null;
+
+        const wanted = @min(completion_max_rows, self.lsp.items.items.len);
+        const below = @max(0, bottom - caret_bottom);
+        const above = @max(0, caret_top - vp.y);
+        const open_above = below < @as(f32, @floatFromInt(wanted)) * completion_row_height and above > below;
+        const rows: usize = @intFromFloat(@floor((if (open_above) above else below) / completion_row_height));
+        const count = @min(rows, wanted);
+        const width = @min(340, vp.x + vp.width - code_x);
+        if (count == 0 or width < 48) return null;
+
+        const prefix_len = @min(lc.col, 4096);
+        self.line_buf.resize(self.gpa, prefix_len) catch return null;
+        _ = doc.table.copyRange(caret - lc.col, caret - lc.col + prefix_len, self.line_buf.items);
+        const col = utf8DisplayCols(self.line_buf.items) + (lc.col - prefix_len);
+        const caret_x = code_x + @as(f32, @floatFromInt(col)) * self.ed_cell_w - doc.scroll_x;
+        const height = @as(f32, @floatFromInt(count)) * completion_row_height;
+        return .{
+            .bounds = .{
+                .x = std.math.clamp(caret_x, code_x, vp.x + vp.width - width),
+                .y = if (open_above) caret_top - height else caret_bottom,
+                .width = width,
+                .height = height,
+            },
+            .first = (self.lsp.selected + 1) -| count,
+            .count = count,
+        };
+    }
+
+    fn drawCompletion(self: *const App, popup: CompletionPopup, cp: theme.ChromePalette) void {
+        const b = popup.bounds;
+        platform.drawRoundedRect(b.x, b.y, b.width, b.height, 4, 0, cp.pane_header_bg, 255);
+        for (self.lsp.items.items[popup.first..][0..popup.count], popup.first..) |item, index| {
+            const y = b.y + @as(f32, @floatFromInt(index - popup.first)) * completion_row_height;
+            if (index == self.lsp.selected) {
+                platform.drawRoundedRect(b.x + 2, y + 1, b.width - 4, completion_row_height - 2, 3, 0, cp.active_tab_bg, 255);
+            }
+            platform.drawTextUi(b.x + 8, y + 2, b.width - 16, completion_row_height - 4, item.label, 0, cp.text_primary, 255);
+        }
+        platform.drawRoundedRect(b.x, b.y, b.width, b.height, 4, 1, cp.border, 255);
     }
 
     fn renderTitlebar(self: *App, cp: theme.ChromePalette, m: settings_mod.UiMetrics) void {
@@ -2487,6 +2657,42 @@ pub const App = struct {
         const shift = (mods & platform.c.SWEEP_MOD_SHIFT) != 0;
         const alt = (mods & platform.c.SWEEP_MOD_ALT) != 0;
 
+        const explicit_completion = ctrl and !shift and !alt and vk == 0x20;
+        if (if (explicit_completion or self.lsp.items.items.len != 0) self.completionEditor() else null) |doc| {
+            if (explicit_completion) {
+                if (doc.path) |path| {
+                    if (lsp_mod.supports(path) and doc.cursors.items.items.len == 1 and doc.cursors.primarySelection().isEmpty()) {
+                        self.dismissCompletion();
+                        self.lsp.requestExplicit(self.gpa, doc, self.tree.root_path) catch {};
+                        self.reportLspFailure();
+                        return true;
+                    }
+                }
+            }
+            const completion_key = switch (vk) {
+                0x09, 0x0D, 0x1B, 0x26, 0x28 => true,
+                else => false,
+            };
+            if (completion_key and !ctrl and !shift and !alt and self.completionPopup() != null) {
+                switch (vk) {
+                    0x26 => self.lsp.selected -|= 1,
+                    0x28 => self.lsp.selected = @min(self.lsp.selected + 1, self.lsp.items.items.len - 1),
+                    0x09, 0x0D => {
+                        self.acceptCompletion(doc);
+                        return true;
+                    },
+                    0x1B => {
+                        self.dismissCompletion();
+                        return true;
+                    },
+                    else => unreachable,
+                }
+                platform.c.sweep_window_invalidate();
+                return true;
+            }
+        }
+        if (vk != 0x10 and vk != 0x11 and vk != 0x12) self.dismissCompletion();
+
         switch (self.context_menu.handleKey(vk)) {
             .not_open => {},
             .consumed => return true,
@@ -2984,7 +3190,14 @@ pub const App = struct {
                     return true;
                 },
                 0x08 => {
-                    doc.backspace(self.gpa, false, now) catch {};
+                    const revision = doc.table.revision;
+                    doc.backspace(self.gpa, false, now) catch return true;
+                    if (doc.table.revision != revision and doc.cursors.items.items.len == 1) {
+                        const head = doc.cursors.primarySelection().head;
+                        if (head > 0 and doc.path != null) {
+                            if (doc.table.byteAt(head - 1)) |b| self.scheduleCompletion(doc, &.{b});
+                        }
+                    }
                     self.updateWindowTitle();
                     if (leaf) |l| self.ensureCaretVisible(doc, l);
                     self.resetCursorBlink();
@@ -3109,6 +3322,7 @@ pub const App = struct {
 
         const doc = self.activeEditorDoc() orelse return;
         doc.insertText(self.gpa, slice, platform.tickMs()) catch return;
+        self.scheduleCompletion(doc, slice);
         self.updateWindowTitle();
         if (self.panes.focusedLeaf()) |l| self.ensureCaretVisible(doc, l);
         self.resetCursorBlink();
@@ -3119,6 +3333,7 @@ pub const App = struct {
         const self: *App = @ptrCast(@alignCast(ctx.?));
         if (utf8 == null or len == 0) return;
         const slice = utf8[0..len];
+        self.dismissCompletion();
 
         if (self.sidebar_inline_kind != .none) {
             self.inlineInsertText(slice);
@@ -3144,6 +3359,7 @@ pub const App = struct {
 
     fn onScroll(ctx: ?*anyopaque, delta_y: i32, delta_x: i32, x: f32, y: f32, mods: u32) callconv(.c) void {
         const self: *App = @ptrCast(@alignCast(ctx.?));
+        self.dismissCompletion();
         self.context_menu.close();
         const now = platform.tickMs();
         const notches = @as(f32, @floatFromInt(delta_y)) / 120.0;
@@ -3220,6 +3436,7 @@ pub const App = struct {
 
     fn onCancelInput(ctx: ?*anyopaque) callconv(.c) void {
         const self: *App = @ptrCast(@alignCast(ctx.?));
+        self.dismissCompletion();
         self.clearPointerPress();
         self.context_menu.close();
         if (self.tab_bar.setHover(.none)) platform.c.sweep_window_invalidate();
@@ -3330,6 +3547,17 @@ pub const App = struct {
 
     fn onMouseButton(ctx: ?*anyopaque, btn: u32, down: bool, clicks: u32, x: f32, y: f32, mods: u32) callconv(.c) void {
         const self: *App = @ptrCast(@alignCast(ctx.?));
+        if (btn == 0 and down) {
+            if (self.completionPopup()) |popup| {
+                if (popup.bounds.contains(x, y)) {
+                    const row: usize = @intFromFloat((y - popup.bounds.y) / completion_row_height);
+                    self.lsp.selected = popup.first + @min(row, popup.count - 1);
+                    self.acceptCompletion(self.completionEditor().?);
+                    return;
+                }
+            }
+        }
+        if (down) self.dismissCompletion();
         const m = self.settings.metrics();
 
         if (btn == 1) {
@@ -3925,11 +4153,11 @@ pub const App = struct {
                                     for (self.docs.items) |d| {
                                         if (d.path) |dp| {
                                             if (std.ascii.eqlIgnoreCase(dp, old_path)) {
-                                                d.setFilePath(self.gpa, new_path) catch {};
+                                                self.setDocumentPath(d, new_path) catch {};
                                             } else if (self.sidebar_target_is_dir and dp.len > old_path.len and (dp[old_path.len] == '\\' or dp[old_path.len] == '/') and std.ascii.eqlIgnoreCase(dp[0..old_path.len], old_path)) {
                                                 if (std.fmt.allocPrint(self.gpa, "{s}{s}", .{ new_path, dp[old_path.len..] })) |updated| {
                                                     defer self.gpa.free(updated);
-                                                    d.setFilePath(self.gpa, updated) catch {};
+                                                    self.setDocumentPath(d, updated) catch {};
                                                 } else |_| {}
                                             }
                                         }

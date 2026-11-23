@@ -15,6 +15,7 @@ pub const EditKind = history.EditKind;
 pub const Language = syntax.Language;
 pub const SyntaxCache = syntax.SyntaxCache;
 pub const SearchState = search.SearchState;
+pub const TextEdit = struct { start: usize, end: usize, text: []const u8 };
 
 pub const Document = struct {
     id: u32,
@@ -814,6 +815,57 @@ pub const Document = struct {
         return self.cursors.selectAllOccurrences(gpa, &self.table);
     }
 
+    // Edits are in original byte coordinates, sorted and non-overlapping.
+    pub fn applyTextEdits(self: *Document, gpa: std.mem.Allocator, edits: []const TextEdit, primary: usize, timestamp_ms: i64) !void {
+        if (primary >= edits.len) return error.InvalidTextEdit;
+        var previous_end: usize = 0;
+        var inserted_bytes: usize = 0;
+        var inserted_lines: usize = 0;
+        var delta_before_primary: isize = 0;
+        for (edits, 0..) |edit, i| {
+            if (edit.start < previous_end or edit.end < edit.start or edit.end > self.table.totalBytes())
+                return error.InvalidTextEdit;
+            previous_end = edit.end;
+            inserted_bytes += edit.text.len;
+            inserted_lines += std.mem.count(u8, edit.text, "\n");
+            if (i < primary) delta_before_primary += @as(isize, @intCast(edit.text.len)) - @as(isize, @intCast(edit.end - edit.start));
+        }
+
+        // Reserve before recording; the edit phase cannot allocate or partially apply.
+        try self.table.add.ensureUnusedCapacity(gpa, inserted_bytes);
+        try self.table.pieces.ensureUnusedCapacity(gpa, 3 * edits.len);
+        try self.syntax_cache.states.ensureTotalCapacity(gpa, self.table.lineCount() + inserted_lines);
+        const line_hint = self.table.offsetToLineCol(edits[0].start).line;
+        const position = @as(usize, @intCast(@as(isize, @intCast(edits[primary].start)) + delta_before_primary)) + edits[primary].text.len;
+        const after = Selection.caret(position);
+
+        const ops = try gpa.alloc(EditOp, edits.len);
+        errdefer gpa.free(ops);
+        var prepared: usize = 0;
+        errdefer for (ops[0..prepared]) |op| op.deinit(gpa);
+        while (prepared < edits.len) : (prepared += 1) {
+            const edit = edits[edits.len - 1 - prepared];
+            const deleted = try self.table.copyRangeAlloc(gpa, edit.start, edit.end);
+            errdefer if (deleted.len != 0) gpa.free(deleted);
+            ops[prepared] = .{
+                .offset = edit.start,
+                .deleted = deleted,
+                .inserted = try gpa.dupe(u8, edit.text),
+            };
+        }
+        try self.history.recordOwned(gpa, .fromOwnedSlice(ops), self.cursors.items.items, self.cursors.primary, &.{after}, 0, .other, timestamp_ms, line_hint);
+        var index = edits.len;
+        while (index != 0) {
+            index -= 1;
+            const edit = edits[index];
+            self.table.delete(gpa, edit.start, edit.end - edit.start) catch unreachable;
+            self.table.insert(gpa, edit.start, edit.text) catch unreachable;
+        }
+        self.cursors.setSingle(gpa, after) catch unreachable;
+        self.syntax_cache.ensureLineCount(gpa, self.table.lineCount()) catch unreachable;
+        self.syntax_cache.invalidateFrom(line_hint);
+    }
+
     pub fn replaceCurrent(self: *Document, gpa: std.mem.Allocator, replacement: []const u8, timestamp_ms: i64) !bool {
         const active_idx = self.search.active_match orelse return false;
         if (active_idx >= self.search.matches.items.len) return false;
@@ -933,4 +985,35 @@ test "document multi-cursor editing, comment toggle, line move, replaceAll, undo
     const after_rep = try doc.exportBytes(gpa);
     defer gpa.free(after_rep);
     try std.testing.expectEqualStrings("const b = baz;\n// const a = baz;", after_rep);
+}
+
+test "completion applies original ranges and undoes edits as one action" {
+    const gpa = std.testing.allocator;
+    const initial = "head\r\n😀pri();\r\ntail";
+    var doc = try Document.initFromFileBytes(gpa, 1, "main.java", initial);
+    defer doc.deinit(gpa);
+    const prefix = std.mem.indexOf(u8, initial, "pri").?;
+    const tail = std.mem.indexOf(u8, initial, "tail").?;
+    try doc.cursors.setSingle(gpa, Selection.caret(prefix + 3));
+
+    try doc.applyTextEdits(gpa, &.{
+        .{ .start = 0, .end = 0, .text = "import a;\r\n" },
+        .{ .start = prefix, .end = prefix + 3, .text = "print" },
+        .{ .start = tail, .end = tail + 4, .text = "" },
+    }, 1, 1000);
+    const completed = try doc.exportBytes(gpa);
+    defer gpa.free(completed);
+    try std.testing.expectEqualStrings("import a;\r\nhead\r\n😀print();\r\n", completed);
+    try std.testing.expectEqual("import a;\r\n".len + prefix + "print".len, doc.cursors.primarySelection().head);
+
+    try std.testing.expect(try doc.undo(gpa));
+    const undone = try doc.exportBytes(gpa);
+    defer gpa.free(undone);
+    try std.testing.expectEqualStrings(initial, undone);
+    try std.testing.expectEqual(prefix + 3, doc.cursors.primarySelection().head);
+
+    try std.testing.expect(try doc.redo(gpa));
+    const redone = try doc.exportBytes(gpa);
+    defer gpa.free(redone);
+    try std.testing.expectEqualStrings(completed, redone);
 }
