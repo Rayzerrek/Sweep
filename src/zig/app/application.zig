@@ -108,6 +108,7 @@ pub const App = struct {
             self.gpa.destroy(t);
         }
         self.terminals.deinit(self.gpa);
+        platform.c.sweep_pty_drain_closed();
 
         for (self.docs.items) |d| {
             d.deinit(self.gpa);
@@ -126,9 +127,14 @@ pub const App = struct {
             _ = try self.newScratchDoc();
         }
         if (smoke_test) {
-            // Exercise terminal creation + teardown in smoke test if ghostty-vt is available.
-            if (self.ghostty != null) {
-                self.toggleTerminal() catch {};
+            // Exercise libghostty-vt symbol loading and VT parsing deterministically in CI.
+            if (self.ghostty) |api| {
+                var term_handle: ghostty_api.c.GhosttyTerminal = null;
+                if (api.terminal_new(null, &term_handle, 80, 24) == ghostty_api.c.GHOSTTY_SUCCESS and term_handle != null) {
+                    const sample = "sweep smoke ok\r\n";
+                    api.terminal_vt_write(term_handle.?, sample.ptr, sample.len);
+                    api.terminal_free(term_handle.?);
+                }
             }
         }
 
