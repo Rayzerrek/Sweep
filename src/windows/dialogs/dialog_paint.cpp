@@ -21,11 +21,15 @@ COLORREF cardBg() {
 }
 
 COLORREF fieldBg() {
-    return blendColor(surfaceBg(), toColorRef(state.palette.text_primary), state.palette.is_dark ? 0.07f : 0.04f);
+    return blendColor(surfaceBg(), toColorRef(state.palette.text_primary), state.palette.is_dark ? 0.065f : 0.038f);
+}
+
+COLORREF hoverBg() {
+    return blendColor(surfaceBg(), toColorRef(state.palette.text_primary), state.palette.is_dark ? 0.065f : 0.045f);
 }
 
 COLORREF selectionBg() {
-    return blendColor(surfaceBg(), toColorRef(state.palette.accent), state.palette.is_dark ? 0.34f : 0.18f);
+    return blendColor(surfaceBg(), toColorRef(state.palette.text_primary), state.palette.is_dark ? 0.12f : 0.085f);
 }
 
 static void fillRoundedRect(HDC dc, RECT rc, COLORREF fill, COLORREF border, float radius) {
@@ -75,13 +79,13 @@ void paintDialogBackground(HDC dc, RECT client) {
     const COLORREF border = toColorRef(state.palette.border);
     const COLORREF ink = toColorRef(state.palette.text_primary);
     const COLORREF muted = toColorRef(state.palette.text_muted);
-    const COLORREF acc = toColorRef(state.palette.accent);
 
     SetBkMode(dc, TRANSPARENT);
 
     if (state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN || state.kind == SWEEP_DIALOG_QUICK_INPUT) {
-        // Subtle header divider & search input pill frame
-        drawControlFrame(dc, GetDlgItem(state.window, idQuery), fieldBg(), acc);
+        // Rex-style neutral input frame and divider
+        const COLORREF inputBorder = blendColor(surfaceBg(), toColorRef(state.palette.text_primary), state.palette.is_dark ? 0.16f : 0.14f);
+        drawControlFrame(dc, GetDlgItem(state.window, idQuery), fieldBg(), inputBorder);
         if (state.kind != SWEEP_DIALOG_QUICK_INPUT) {
             RECT div = { px(14), px(62), client.right - px(14), px(63) };
             HBRUSH db = CreateSolidBrush(border);
@@ -189,6 +193,7 @@ static void drawListItemRow(const DRAWITEMSTRUCT& dis) {
     if (idx < 0 || static_cast<size_t>(idx) >= state.visibleCount) return;
     const ItemData& item = state.items[state.visibleIndices[idx]];
     const bool selected = (dis.itemState & ODS_SELECTED) != 0;
+    const bool hovered = (!selected && idx == state.hoveredListIndex);
 
     RECT bgRc = dis.rcItem;
     HBRUSH clearB = CreateSolidBrush(surfaceBg());
@@ -198,9 +203,12 @@ static void drawListItemRow(const DRAWITEMSTRUCT& dis) {
     if (selected) {
         RECT pill = bgRc;
         InflateRect(&pill, -px(4), -px(1));
-        fillRoundedRect(dis.hDC, pill, selectionBg(), selectionBg(), static_cast<float>(px(6)));
-        RECT bar = { pill.left + px(2), pill.top + px(6), pill.left + px(5), pill.bottom - px(6) };
-        fillRoundedRect(dis.hDC, bar, toColorRef(state.palette.accent), toColorRef(state.palette.accent), 2.0f);
+        const COLORREF selBorder = blendColor(selectionBg(), toColorRef(state.palette.text_primary), 0.08f);
+        fillRoundedRect(dis.hDC, pill, selectionBg(), selBorder, static_cast<float>(px(6)));
+    } else if (hovered) {
+        RECT pill = bgRc;
+        InflateRect(&pill, -px(4), -px(1));
+        fillRoundedRect(dis.hDC, pill, hoverBg(), hoverBg(), static_cast<float>(px(6)));
     }
 
     SetBkMode(dis.hDC, TRANSPARENT);
@@ -250,8 +258,10 @@ static void drawThemeCardItem(const DRAWITEMSTRUCT& dis) {
 
     RECT card = dis.rcItem;
     InflateRect(&card, -px(5), -px(5));
-    const COLORREF border = selected ? toColorRef(state.palette.accent) : toColorRef(state.palette.border);
-    fillRoundedRect(dis.hDC, card, cardBg(), border, static_cast<float>(px(10)));
+    const COLORREF border = selected
+        ? blendColor(cardBg(), toColorRef(state.palette.text_primary), state.palette.is_dark ? 0.36f : 0.32f)
+        : toColorRef(state.palette.border);
+    fillRoundedRect(dis.hDC, card, selected ? selectionBg() : cardBg(), border, static_cast<float>(px(10)));
 
     RECT preview = card;
     InflateRect(&preview, -px(8), -px(8));
@@ -289,10 +299,9 @@ static void drawButtonItem(const DRAWITEMSTRUCT& dis) {
     const bool pressed = (dis.itemState & ODS_SELECTED) != 0;
     const bool focused = (dis.itemState & ODS_FOCUS) != 0;
     const COLORREF bg = surfaceBg();
-    const COLORREF acc = toColorRef(state.palette.accent);
     const COLORREF ink = toColorRef(state.palette.text_primary);
     const COLORREF muted = toColorRef(state.palette.text_muted);
-    const COLORREF border = focused ? acc : toColorRef(state.palette.border);
+    const COLORREF border = focused ? blendColor(surfaceBg(), ink, 0.28f) : toColorRef(state.palette.border);
 
     HBRUSH clearB = CreateSolidBrush(bg);
     FillRect(dis.hDC, &dis.rcItem, clearB);
@@ -319,25 +328,32 @@ static void drawButtonItem(const DRAWITEMSTRUCT& dis) {
     if (isCheckPill) {
         RECT track = dis.rcItem;
         InflateRect(&track, -px(2), -px(4));
-        const COLORREF trackFill = isToggleOn ? acc : fieldBg();
-        fillRoundedRect(dis.hDC, track, trackFill, isToggleOn ? acc : border, static_cast<float>(track.bottom - track.top) * 0.5f);
+        const COLORREF trackFill = isToggleOn ? blendColor(surfaceBg(), ink, state.palette.is_dark ? 0.24f : 0.22f) : fieldBg();
+        const COLORREF trackBorder = isToggleOn ? blendColor(surfaceBg(), ink, 0.34f) : border;
+        fillRoundedRect(dis.hDC, track, trackFill, trackBorder, static_cast<float>(track.bottom - track.top) * 0.5f);
         const int knobD = (track.bottom - track.top) - px(6);
         const int knobX = isToggleOn ? (track.right - knobD - px(3)) : (track.left + px(3));
         RECT knob = { knobX, track.top + px(3), knobX + knobD, track.top + px(3) + knobD };
-        const COLORREF knobCol = isToggleOn ? toColorRef(state.palette.pane_bg) : muted;
+        const COLORREF knobCol = isToggleOn ? ink : muted;
         fillRoundedRect(dis.hDC, knob, knobCol, knobCol, static_cast<float>(knobD) * 0.5f);
         return;
     }
 
     COLORREF fillCol = fieldBg();
     COLORREF textCol = ink;
-    if (isPrimary || isToggleOn) {
-        fillCol = isPrimary ? acc : selectionBg();
-        textCol = isPrimary ? (state.palette.is_dark ? RGB(20, 20, 26) : RGB(255, 255, 255)) : ink;
+    COLORREF btnBorder = border;
+    if (isPrimary) {
+        fillCol = blendColor(surfaceBg(), ink, state.palette.is_dark ? 0.22f : 0.18f);
+        btnBorder = blendColor(surfaceBg(), ink, 0.34f);
+        textCol = ink;
+    } else if (isToggleOn) {
+        fillCol = selectionBg();
+        btnBorder = blendColor(surfaceBg(), ink, 0.24f);
+        textCol = ink;
     }
     if (pressed) fillCol = blendColor(fillCol, bg, 0.20f);
 
-    fillRoundedRect(dis.hDC, dis.rcItem, fillCol, (isPrimary || isToggleOn) ? acc : border, static_cast<float>(px(6)));
+    fillRoundedRect(dis.hDC, dis.rcItem, fillCol, btnBorder, static_cast<float>(px(6)));
 
     wchar_t text[128] = {};
     GetWindowTextW(dis.hwndItem, text, ARRAYSIZE(text));

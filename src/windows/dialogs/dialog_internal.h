@@ -83,6 +83,7 @@ struct DialogState {
     bool themeShowDark = true;
 
     int settingsPage = 0; // 0=Editor, 1=Appearance, 2=Terminal
+    int hoveredListIndex = -1;
     bool synchronizing = false;
     bool active = false;
 
@@ -113,6 +114,7 @@ COLORREF blendColor(COLORREF a, COLORREF b, float t);
 COLORREF surfaceBg();
 COLORREF cardBg();
 COLORREF fieldBg();
+COLORREF hoverBg();
 COLORREF selectionBg();
 bool isBlockingModal();
 
