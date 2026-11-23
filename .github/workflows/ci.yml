@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build & Test (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: prefix-dev/setup-pixi@v0.8.1
+        with:
+          pixi-version: latest
+          cache: true
+
+      - name: Check Zig formatting
+        run: pixi run fmt-check
+
+      - name: Run Zig core unit tests
+        run: pixi run test-core
+
+      - name: Build Sweep (ReleaseSafe)
+        run: pixi run build
+
+      - name: Build Sweep (Debug)
+        run: pixi run zig build -Doptimize=debug
+
+      - name: Run test suite
+        run: pixi run test
+
+      - name: Run headless smoke test
+        shell: pwsh
+        run: |
+          & .\zig-out\bin\sweep.exe --smoke-test
+          if ($LASTEXITCODE -ne 0) { throw "Smoke test failed with exit code $LASTEXITCODE" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sweep-win-x64
+          path: zig-out/bin/
+          if-no-files-found: error
+          retention-days: 7
