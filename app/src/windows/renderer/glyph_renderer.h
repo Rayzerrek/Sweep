@@ -9,7 +9,7 @@
 
 class GlyphRenderer final {
 public:
-    static constexpr UINT atlasSize = 1024;
+    static constexpr UINT atlasSize = 2048;
     static constexpr UINT frameCount = 2;
 
     HRESULT initialize(ID3D12Device* device, ID2D1Factory* d2dFactory, const GlyphRenderer* sharedPipeline = nullptr);
@@ -32,8 +32,8 @@ public:
 private:
     static constexpr UINT pageBytes = 256 * 1024;
     static constexpr UINT maxPages = 256;
-    static constexpr UINT maxGlyphs = 2048;
-    static constexpr UINT cacheSlots = 4096;
+    static constexpr UINT maxGlyphs = 4096;
+    static constexpr UINT cacheSlots = 8192;
 
     struct UploadPage {
         SweepComPtr<ID3D12Resource> resource;

@@ -40,6 +40,8 @@ pub const CommandId = enum(u32) {
     delete_file = 42,
     reveal_in_explorer = 43,
     collapse_folders = 44,
+    trigger_suggest = 45,
+    restart_lsp = 46,
 };
 
 pub const CommandDef = struct {
@@ -88,6 +90,8 @@ pub const catalog = [_]CommandDef{
     .{ .id = .delete_file, .label = "File: Delete Selected / Current File", .shortcut = "" },
     .{ .id = .reveal_in_explorer, .label = "File: Reveal in File Explorer", .shortcut = "" },
     .{ .id = .collapse_folders, .label = "File: Collapse All Folders", .shortcut = "" },
+    .{ .id = .trigger_suggest, .label = "LSP: Trigger Suggest", .shortcut = "Ctrl+Space" },
+    .{ .id = .restart_lsp, .label = "LSP: Restart Language Servers", .shortcut = "" },
 };
 
 test "command catalog has unique ids" {

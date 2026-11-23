@@ -8,8 +8,8 @@ A fast, native Windows code editor built for Sublime Text speed with a native Wi
 - **GPU-accelerated rendering**: Single D3D12 device and command queue, shared shelf-packed `R8_UNORM` glyph atlas with DirectWrite grayscale gamma blending and OpenType ligatures, and SDF rounded chrome.
 - **Native Windows UI & dialogs**: Borderless window with Windows caption gestures and owned Win32 dialogs. Command Palette, Quick Open, Go to Line, and Settings block editor input; floating Find & Replace lets you keep editing.
 - **Integrated terminal**: Embedded ConPTY + `libghostty-vt` terminal panes living inside the unified split-pane tree alongside editor panes.
-- **Graphite workspace**: Neutral selection and focus states, stable tabs with overflow arrows, and color reserved for syntax and terminal output.
-- **Language-aware completion**: Lazy LSP sessions for TypeScript/JavaScript, Python, Java, and Zig. Servers are installed separately.
+- **Graphite workspace**: Neutral selection and focus states, clean pill tabs, and color reserved for syntax and terminal output.
+- **Language-aware completion**: Lazy LSP sessions with universal system-wide server discovery for TypeScript/JavaScript, Python, Java, Zig, and C/C++. Servers are installed separately.
 
 ## Project Layout
 
@@ -51,16 +51,27 @@ Sweep automatically finds and starts an installed language server when a support
 
 Sweep applies plain-text suggestions and any additional edits included in the completion response as one undo step. Snippet expansion and server-side resolution of additional edits are not supported.
 
-| Language | Server on `PATH` | Executable override |
+| Language | Servers on `PATH` / standard installs | Executable override |
 | --- | --- | --- |
-| TypeScript / JavaScript (including TSX and JSX) | `typescript-language-server` (`npm install -g typescript@5.9 typescript-language-server`) | `SWEEP_LSP_TYPESCRIPT` |
-| Python (including stubs) | `pyright-langserver` (`npm install -g pyright`) | `SWEEP_LSP_PYTHON` |
+| TypeScript / JavaScript (including TSX and JSX) | `typescript-language-server`, `vtsls`, `tsgo` (`npm install -g typescript@5.9 typescript-language-server`) | `SWEEP_LSP_TYPESCRIPT` |
+| Python (including stubs) | `basedpyright-langserver`, `pyright-langserver`, `ty`, `pylsp`, `jedi-language-server` | `SWEEP_LSP_PYTHON` |
 | Java | [`jdtls`](https://github.com/eclipse-jdtls/eclipse.jdt.ls), with the JDK required by your release | `SWEEP_LSP_JAVA` |
 | Zig | [`zls`](https://github.com/zigtools/zls), matching your Zig toolchain | `SWEEP_LSP_ZIG` |
+| C / C++ | [`clangd`](https://clangd.llvm.org/) (LLVM / Visual Studio / MSYS2) | `SWEEP_LSP_CPP` |
 
-Sweep checks explicit overrides first, then installed workspace tools (active Pixi, `.pixi/envs/default`, `node_modules/.bin`, and Python `.venv/Scripts`), then the inherited `PATH` and common user install locations such as Pixi global, npm, uv, WinGet, Scoop, and Chocolatey. Non-default and detached Pixi environments are supported when launching Sweep from their activated shell. Sweep does not install dependencies or run workspace activation scripts.
+Sweep checks explicit overrides first, then workspace tools (active Pixi/Conda, `.pixi/envs/default`, `node_modules/.bin`, `.venv/Scripts`, `venv/Scripts`), then custom `lsp.search_paths` from `config.lua`, process and Windows Registry `PATH`, package managers (Pixi global & envs, npm, pnpm, bun, volta, fnm, nvm, deno, uv, pipx, conda, WinGet, Scoop, Chocolatey, Cargo, LLVM, Visual Studio, MSYS2), and editor-managed LSP directories (Mason, Sublime Package Storage, VS Code/VSCodium globalStorage, Zed). Non-default and detached Pixi environments are supported when launching Sweep from their activated shell. Sweep does not install dependencies or run workspace activation scripts.
 
-Overrides are absolute executable paths (`.exe`, `.cmd`, or `.bat`) without arguments. The TypeScript and Python launchers receive `--stdio` automatically. Language servers may load project build configuration. For untrusted projects, disable workspace tool discovery or LSP entirely in Lua.
+Overrides are absolute executable paths (`.exe`, `.cmd`, or `.bat`) without arguments. TypeScript and Python servers (`typescript-language-server`, `vtsls`, `basedpyright-langserver`, `pyright-langserver`, `jedi-language-server`) receive `--stdio` automatically, `ty server`, and `tsgo --lsp --stdio`. You can also configure extra server directories in `config.lua`:
+
+```lua
+sweep.setup({
+  lsp = {
+    enabled = true,
+    workspace_tools = true,
+    search_paths = { "C:/tools/llvm/bin", "C:/dev/zls" },
+  },
+})
+```
 
 ### Java without a `jdtls.exe` or `jdtls.cmd` launcher
 

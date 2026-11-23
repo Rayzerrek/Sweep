@@ -1,6 +1,7 @@
 const std = @import("std");
 const platform = @import("../windows/platform.zig");
 const theme = @import("../workspace/theme.zig");
+const motion = @import("motion.zig");
 
 const base_row_h: f32 = 24.0;
 const base_sep_h: f32 = 7.0;
@@ -104,6 +105,9 @@ pub const ContextMenu = struct {
     sep_h: f32 = base_sep_h,
     hovered_idx: ?usize = null,
     pressed_idx: ?usize = null,
+    anchor_x: f32 = 0,
+    anchor_y: f32 = 0,
+    opened_at_ms: f64 = 0,
 
     target_doc_id: ?u32 = null,
     target_node_idx: ?usize = null,
@@ -147,11 +151,21 @@ pub const ContextMenu = struct {
         const py = if (y + self.height <= bottom) y else y - self.height;
         self.x = std.math.clamp(px, left, @max(left, right - self.width));
         self.y = std.math.clamp(py, top, @max(top, bottom - self.height));
+        self.anchor_x = if (self.x < x) self.x + self.width else self.x;
+        self.anchor_y = if (self.y < y) self.y + self.height else self.y;
+        self.opened_at_ms = platform.timeMs();
 
         self.hovered_idx = null;
         self.pressed_idx = null;
         self.is_open = true;
+        if (platform.c.sweep_animations_enabled()) {
+            platform.c.sweep_window_request_animation_frame();
+        }
         platform.c.sweep_window_invalidate();
+    }
+
+    pub fn isAnimating(self: *const ContextMenu, now_ms: f64, anim_enabled: bool) bool {
+        return self.is_open and anim_enabled and (now_ms - self.opened_at_ms) < 145.0;
     }
 
     pub fn close(self: *ContextMenu) void {
@@ -253,32 +267,44 @@ pub const ContextMenu = struct {
         return .consumed;
     }
 
-    pub fn render(self: *const ContextMenu, cp: theme.ChromePalette) void {
+    pub fn render(self: *const ContextMenu, cp: theme.ChromePalette, now_ms: f64, anim_enabled: bool) void {
         if (!self.is_open) return;
-        const x = self.x;
-        const y = self.y;
-        const w = self.width;
-        const h = self.height;
+        const raw_t: f32 = if (!anim_enabled) 1.0 else std.math.clamp(@as(f32, @floatCast((now_ms - self.opened_at_ms) / 145.0)), 0.0, 1.0);
+        const e = motion.easeOut(raw_t);
+        const scale = 0.95 + 0.05 * e;
+        const r = motion.originScaleRect(.{ .x = self.x, .y = self.y, .width = self.width, .height = self.height }, self.anchor_x, self.anchor_y, scale);
+        const x = r.x;
+        const y = r.y;
+        const w = r.width;
+        const h = r.height;
         const bg = theme.mix(cp.pane_bg, cp.text_primary, 0.045);
-        platform.drawRoundedRect(x, y, w, h, panel_radius, 0, theme.mix(bg, cp.text_primary, 0.17), 255);
-        platform.drawRoundedRect(x + 1.0, y + 1.0, w - 2.0, h - 2.0, panel_radius - 1.0, 0, bg, 255);
+        const panel_a: u8 = @intFromFloat(@round(255.0 * e));
+
+        platform.drawRoundedRect(x - 3.0, y - 2.0, w + 6.0, h + 6.0, panel_radius + 3.0, 0, 0x000000, @intFromFloat(@round(34.0 * e)));
+        platform.drawRoundedRect(x - 1.0, y - 0.5, w + 2.0, h + 2.5, panel_radius + 1.0, 0, 0x000000, @intFromFloat(@round(56.0 * e)));
+        platform.drawRoundedRect(x, y, w, h, panel_radius, 0, theme.mix(bg, cp.text_primary, 0.17), panel_a);
+        platform.drawRoundedRect(x + 1.0, y + 1.0, w - 2.0, h - 2.0, panel_radius - 1.0, 0, bg, panel_a);
 
         for (self.items[0..self.count], self.rows[0..self.count], 0..) |it, row, i| {
-            const top = y + row.top;
+            const top = y + row.top * scale;
+            const row_h = self.row_h * scale;
             if (it.separator_before and i > 0) {
-                const sy = top - self.sep_h * 0.5;
-                platform.drawLine(x + right_inset, sy, x + w - right_inset, sy, 1.0, false, cp.border, 255);
+                const sy = top - self.sep_h * scale * 0.5;
+                platform.drawLine(x + right_inset, sy, x + w - right_inset, sy, 1.0, false, cp.border, panel_a);
             }
             const hovered = self.hovered_idx == i;
             if (hovered) {
-                const amount: f32 = if (self.pressed_idx == i) 0.19 else 0.12;
-                platform.drawRoundedRect(x + row_inset, top, w - row_inset * 2.0, self.row_h, row_radius, 0, theme.mix(bg, cp.text_primary, amount), 255);
+                const pressed = self.pressed_idx == i;
+                const amount: f32 = if (pressed) 0.19 else 0.12;
+                const press_inset: f32 = if (pressed) 1.0 else 0.0;
+                platform.drawRoundedRect(x + row_inset + press_inset, top, w - (row_inset + press_inset) * 2.0, row_h, row_radius, 0, theme.mix(bg, cp.text_primary, amount), panel_a);
             }
-            const alpha: u8 = if (it.enabled) 255 else 112;
-            const cy = top + self.row_h * 0.5;
-            drawIcon(it.icon, x + 16.0, cy, if (hovered) cp.text_primary else cp.text_muted, alpha);
+            const base_alpha: f32 = if (it.enabled) 255.0 else 112.0;
+            const alpha: u8 = @intFromFloat(@round(base_alpha * e));
+            const cy = top + row_h * 0.5;
+            drawIcon(it.icon, x + 16.0 * scale, cy, if (hovered) cp.text_primary else cp.text_muted, alpha);
             const shortcut_x = x + w - right_inset - row.shortcut_width;
-            const label_x = x + label_inset;
+            const label_x = x + label_inset * scale;
             const gap = if (it.shortcut.len > 0) shortcut_gap else 0.0;
             const label_w = shortcut_x - label_x - gap;
             if (label_w > 0) platform.drawTextUi(label_x, cy - 9.0, label_w, 18.0, it.label, 0, cp.text_primary, alpha);

@@ -27,6 +27,7 @@ public:
 
     bool ready() const { return swapChain.Get() != nullptr; }
     bool composition() const { return ready() && dcompTarget.Get() != nullptr; }
+    bool isWarp() const { return usesWarp; }
     UINT width() const { return pixelWidth; }
     UINT height() const { return pixelHeight; }
     float dpiScale() const { return targetDpi > 0 ? targetDpi / 96.0f : 1.0f; }

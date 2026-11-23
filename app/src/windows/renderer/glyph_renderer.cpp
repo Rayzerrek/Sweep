@@ -444,12 +444,14 @@ HRESULT GlyphRenderer::drawText(const FontManager& fonts, IDWriteTextFormat* fmt
     if (!passOpen || !fmt || !utf8 || len == 0 || maxW <= 0.0f || maxH <= 0.0f) return S_OK;
 
     const float left = floorf(x * scale);
-    const float top = floorf(y * scale);
+    const float top = floorf(y * scale + 0.5f);
     const UINT phaseX = static_cast<UINT>(fminf(3.0f, floorf((x * scale - left) * 4.0f)));
-    const UINT phaseY = static_cast<UINT>(fminf(3.0f, floorf((y * scale - top) * 4.0f)));
-    const UINT phase = phaseX | (phaseY << 2);
-    const float rasterW = maxW * scale;
-    const float rasterH = maxH * scale;
+    const UINT phase = phaseX;
+    const bool isUi = (keyTag & 0xF00u) == 0x100u;
+    const float layoutMaxW = isUi ? maxW : fmaxf(maxW, 4096.0f);
+    const float layoutMaxH = ceilf(maxH);
+    const float rasterW = layoutMaxW * scale;
+    const float rasterH = layoutMaxH * scale;
 
     UINT wBits = 0, hBits = 0;
     memcpy(&wBits, &rasterW, sizeof(wBits));
@@ -473,13 +475,13 @@ HRESULT GlyphRenderer::drawText(const FontManager& fonts, IDWriteTextFormat* fmt
     if (!glyphs[slot].occupied) {
         D2D1_RECT_F ink = {};
         SweepComPtr<IDWriteTextLayout> layout;
-        HRESULT hr = fonts.measureText(fmt, utf8, len, ligatures, maxW, maxH, ink, layout);
+        HRESULT hr = fonts.measureText(fmt, utf8, len, ligatures, layoutMaxW, layoutMaxH, ink, layout);
         if (FAILED(hr)) return hr;
 
         const float offsetX = floorf(ink.left * scale + phaseX * 0.25f) - 1.0f;
-        const float offsetY = floorf(ink.top * scale + phaseY * 0.25f) - 1.0f;
+        const float offsetY = floorf(ink.top * scale) - 1.0f;
         const float bw = ceilf(ink.right * scale + phaseX * 0.25f) + 1.0f - offsetX;
-        const float bh = ceilf(ink.bottom * scale + phaseY * 0.25f) + 1.0f - offsetY;
+        const float bh = ceilf(ink.bottom * scale) + 1.0f - offsetY;
         if (bw <= 0.0f || bh <= 0.0f) return S_OK;
         if (bw > 512.0f || bh > 512.0f) return S_OK;
 
@@ -528,7 +530,7 @@ HRESULT GlyphRenderer::drawText(const FontManager& fonts, IDWriteTextFormat* fmt
         rasterTarget->PushAxisAlignedClip(D2D1::RectF(0.0f, 0.0f, w / scale, h / scale), D2D1_ANTIALIAS_MODE_ALIASED);
         rasterTarget->Clear(D2D1::ColorF(0.0f, 0.0f));
         rasterTarget->DrawTextLayout(
-            D2D1::Point2F((phaseX * 0.25f - offsetX) / scale, (phaseY * 0.25f - offsetY) / scale),
+            D2D1::Point2F((phaseX * 0.25f - offsetX) / scale, (-offsetY) / scale),
             layout.Get(),
             rasterBrush.Get(),
             D2D1_DRAW_TEXT_OPTIONS_NO_SNAP

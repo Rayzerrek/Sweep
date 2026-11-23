@@ -1,7 +1,9 @@
 const std = @import("std");
 const editor = @import("../editor/document.zig");
+const fuzzy = @import("../workspace/fuzzy.zig");
 const platform = @import("../windows/platform.zig").c;
 const absolutePath = @import("../windows/platform.zig").absolutePath;
+const LspHandle = if (@import("builtin").is_test) opaque {} else platform.SweepLsp;
 
 const Document = editor.Document;
 const PieceTable = editor.PieceTable;
@@ -26,6 +28,7 @@ pub const ServerKind = enum(u32) {
     python,
     java,
     zig,
+    cpp,
 
     pub fn label(self: ServerKind) []const u8 {
         return switch (self) {
@@ -33,6 +36,17 @@ pub const ServerKind = enum(u32) {
             .python => "Python",
             .java => "Java",
             .zig => "Zig",
+            .cpp => "C / C++",
+        };
+    }
+
+    pub fn shortLabel(self: ServerKind) []const u8 {
+        return switch (self) {
+            .typescript => "ts-ls",
+            .python => "python",
+            .java => "jdtls",
+            .zig => "zls",
+            .cpp => "clangd",
         };
     }
 };
@@ -56,6 +70,17 @@ fn language(path: []const u8) ?Language {
         .{ ".java", .java, "java" },
         .{ ".zig", .zig, "zig" },
         .{ ".zon", .zig, "zig" },
+        .{ ".c", .cpp, "c" },
+        .{ ".h", .cpp, "cpp" },
+        .{ ".cpp", .cpp, "cpp" },
+        .{ ".hpp", .cpp, "cpp" },
+        .{ ".cc", .cpp, "cpp" },
+        .{ ".cxx", .cpp, "cpp" },
+        .{ ".hh", .cpp, "cpp" },
+        .{ ".ipp", .cpp, "cpp" },
+        .{ ".ixx", .cpp, "cpp" },
+        .{ ".cppm", .cpp, "cpp" },
+        .{ ".inl", .cpp, "cpp" },
     }) |entry| {
         if (std.ascii.eqlIgnoreCase(ext, entry[0])) return .{ .kind = entry[1], .id = entry[2] };
     }
@@ -69,7 +94,8 @@ pub fn supports(path: []const u8) bool {
 pub const Item = struct {
     kind: u8,
     label: []const u8,
-    edits: []const Edit,
+    detail: []const u8 = "",
+    edits: []Edit,
     primary: usize,
 };
 
@@ -103,7 +129,7 @@ const Capabilities = struct {
 const Session = struct {
     kind: ServerKind,
     token: u32,
-    handle: *platform.SweepLsp,
+    handle: *LspHandle,
     root: []const u8,
     root_uri: []const u8,
     phase: enum { starting, ready, shutdown, exiting } = .starting,
@@ -194,6 +220,18 @@ const Pending = struct {
     explicit: bool,
 };
 
+pub const Status = struct {
+    phase: enum { starting, ready },
+    name_buf: [24]u8 = undefined,
+    name_len: usize = 0,
+
+    pub fn name(self: *const Status) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+};
+
+const kind_count = @typeInfo(ServerKind).@"enum".field_names.len;
+
 pub const Manager = struct {
     items: std.ArrayList(Item) = .empty,
     selected: usize = 0,
@@ -203,12 +241,55 @@ pub const Manager = struct {
     failure: ?ServerKind = null,
     failure_text: [192]u8 = undefined,
     failure_text_len: usize = 0,
-    blocked_roots: [4]?[]u8 = @splat(null),
+    blocked_roots: [kind_count]?[]u8 = @splat(null),
     workspace_tools: bool = true,
+    search_paths: [4096]u8 = undefined,
+    search_paths_len: usize = 0,
     sessions: std.ArrayList(Session) = .empty,
     docs: std.ArrayList(*OpenDoc) = .empty,
     token: u32 = 0,
     outbound: std.ArrayList(u8) = .empty,
+
+    pub fn setSearchPaths(self: *Manager, paths: []const u8) void {
+        const len = @min(paths.len, self.search_paths.len);
+        if (len > 0) @memcpy(self.search_paths[0..len], paths[0..len]);
+        self.search_paths_len = len;
+    }
+
+    pub fn statusFor(self: *const Manager, doc: *const Document) ?Status {
+        const opened = self.findDocConst(doc) orelse return null;
+        const session = self.findSessionConst(opened.token) orelse return null;
+        const phase: @FieldType(Status, "phase") = switch (session.phase) {
+            .starting => .starting,
+            .ready => .ready,
+            else => return null,
+        };
+        var out: Status = .{ .phase = phase };
+        const n = platform.sweep_lsp_server_name(session.handle, &out.name_buf, out.name_buf.len);
+        if (n > 0) {
+            out.name_len = @min(n, out.name_buf.len);
+        } else {
+            const fallback = session.kind.shortLabel();
+            const flen = @min(fallback.len, out.name_buf.len);
+            @memcpy(out.name_buf[0..flen], fallback[0..flen]);
+            out.name_len = flen;
+        }
+        return out;
+    }
+
+    pub fn restartAll(self: *Manager, gpa: Allocator) void {
+        self.clear(gpa);
+        for (&self.blocked_roots) |*slot| {
+            if (slot.*) |path| gpa.free(path);
+            slot.* = null;
+        }
+        while (self.docs.items.len > 0) {
+            const opened = self.docs.pop().?;
+            opened.deinit();
+        }
+        for (self.sessions.items) |*session| session.deinit(gpa);
+        self.sessions.clearRetainingCapacity();
+    }
 
     pub fn deinit(self: *Manager, gpa: Allocator) void {
         self.clear(gpa);
@@ -246,7 +327,7 @@ pub const Manager = struct {
         self.item_storage = null;
     }
 
-    pub fn clear(self: *Manager, gpa: Allocator) void {
+    pub fn cancelPending(self: *Manager, gpa: Allocator) void {
         if (self.pending) |pending| {
             self.pending = null;
             if (pending.id) |id| {
@@ -255,7 +336,100 @@ pub const Manager = struct {
                 }
             }
         }
+    }
+
+    pub fn clear(self: *Manager, gpa: Allocator) void {
+        self.cancelPending(gpa);
         self.hide();
+    }
+
+    pub fn retargetToCaret(self: *Manager, doc: *const Document) bool {
+        const context = self.display_context orelse return false;
+        if (context.doc != doc or doc.cursors.items.items.len != 1 or self.items.items.len == 0) {
+            self.hide();
+            return false;
+        }
+        const selection = doc.cursors.primarySelection();
+        if (!selection.isEmpty()) {
+            self.hide();
+            return false;
+        }
+        const caret = selection.head;
+        if (caret > 0 and caret >= context.caret) {
+            if (doc.table.byteAt(caret - 1)) |b| {
+                if (!wordByte(b)) {
+                    self.hide();
+                    return false;
+                }
+            }
+        }
+        const caret_line = doc.table.offsetToLineCol(caret).line;
+        var kept: usize = 0;
+        var scores: [max_items]struct { tier: u8, score: i32 } = undefined;
+        var prefix_buf: [max_prefix]u8 = undefined;
+        for (self.items.items) |item| {
+            if (item.primary >= item.edits.len) continue;
+            var mutable_item = item;
+            const pe = &mutable_item.edits[mutable_item.primary];
+            if (caret < pe.start or caret - pe.start > max_prefix) continue;
+            if (doc.table.offsetToLineCol(pe.start).line != caret_line) continue;
+            const plen = caret - pe.start;
+            if (plen > 0) {
+                _ = doc.table.copyRange(pe.start, caret, prefix_buf[0..plen]);
+                var valid_word = true;
+                for (prefix_buf[0..plen]) |b| {
+                    if (!wordByte(b)) {
+                        valid_word = false;
+                        break;
+                    }
+                }
+                if (!valid_word) continue;
+                const sc = fuzzy.matchScore(prefix_buf[0..plen], item.label) orelse continue;
+                if (plen >= 2 and sc < 0) continue;
+                const tier: u8 = if (std.mem.startsWith(u8, item.label, prefix_buf[0..plen]))
+                    0
+                else if (item.label.len >= plen and std.ascii.eqlIgnoreCase(item.label[0..plen], prefix_buf[0..plen]))
+                    1
+                else
+                    2;
+                scores[kept] = .{ .tier = tier, .score = sc };
+            } else {
+                scores[kept] = .{ .tier = 0, .score = 0 };
+            }
+            pe.end = caret;
+            self.items.items[kept] = mutable_item;
+            kept += 1;
+        }
+        self.items.items.len = kept;
+        if (kept == 0) {
+            self.hide();
+            return false;
+        }
+        // Stable insertion sort on at most 64 surviving items.
+        for (1..kept) |i| {
+            const cur_item = self.items.items[i];
+            const cur_sc = scores[i];
+            var j = i;
+            while (j > 0) {
+                const prev_sc = scores[j - 1];
+                const better = (cur_sc.tier < prev_sc.tier) or
+                    (cur_sc.tier == prev_sc.tier and cur_sc.score > prev_sc.score);
+                if (!better) break;
+                self.items.items[j] = self.items.items[j - 1];
+                scores[j] = scores[j - 1];
+                j -= 1;
+            }
+            self.items.items[j] = cur_item;
+            scores[j] = cur_sc;
+        }
+        self.selected = 0;
+        self.display_context = .{
+            .doc = doc,
+            .token = context.token,
+            .revision = doc.table.revision,
+            .caret = caret,
+        };
+        return true;
     }
 
     pub fn forget(self: *Manager, gpa: Allocator, doc: *Document) void {
@@ -308,7 +482,8 @@ pub const Manager = struct {
     }
 
     fn beginRequest(self: *Manager, gpa: Allocator, doc: *Document, workspace: ?[]const u8, trigger: ?[]const u8, explicit: bool) !void {
-        self.clear(gpa);
+        self.cancelPending(gpa);
+        if (explicit) self.hide();
         const path = doc.path orelse return;
         const lang = language(path) orelse return;
         const selection = doc.cursors.primarySelection();
@@ -390,16 +565,18 @@ pub const Manager = struct {
                 self.pending = null;
                 const doc = active_doc orelse return false;
                 if (!pending.context.matches(doc)) return false;
+                const had_items = self.items.items.len != 0;
                 const result = envelope.result orelse {
+                    self.hide();
                     if (pending.explicit) self.failure = session.kind;
-                    return pending.explicit;
+                    return pending.explicit or had_items;
                 };
                 self.show(gpa, tmp, result, doc, pending.context) catch {
                     self.hide();
                     if (pending.explicit) self.failure = session.kind;
-                    return pending.explicit;
+                    return pending.explicit or had_items;
                 };
-                return self.items.items.len != 0;
+                return self.items.items.len != 0 or had_items;
             },
             .shutdown => {
                 if (id != shutdown_id) return false;
@@ -433,7 +610,21 @@ pub const Manager = struct {
         return null;
     }
 
+    fn findDocConst(self: *const Manager, doc: *const Document) ?*const OpenDoc {
+        for (self.docs.items) |opened| {
+            if (opened.doc == doc) return opened;
+        }
+        return null;
+    }
+
     fn findSession(self: *Manager, token: u32) ?*Session {
+        for (self.sessions.items) |*session| {
+            if (session.token == token) return session;
+        }
+        return null;
+    }
+
+    fn findSessionConst(self: *const Manager, token: u32) ?*const Session {
         for (self.sessions.items) |*session| {
             if (session.token == token) return session;
         }
@@ -449,10 +640,12 @@ pub const Manager = struct {
         defer gpa.free(absolute);
         const workspace_path = if (workspace) |ws| try absolutePath(gpa, ws) else null;
         defer if (workspace_path) |ws| gpa.free(ws);
-        const root = if (workspace_path) |ws|
-            if (containsPath(ws, absolute)) ws else std.fs.path.dirnameWindows(absolute) orelse return error.InvalidPath
+        const base_dir = std.fs.path.dirnameWindows(absolute) orelse return error.InvalidPath;
+        const ceiling: ?[]const u8 = if (workspace_path) |ws|
+            if (containsPath(ws, absolute)) ws else null
         else
-            std.fs.path.dirnameWindows(absolute) orelse return error.InvalidPath;
+            null;
+        const root = findProjectRoot(base_dir, ceiling, lang.kind);
         const uri = try fileUri(gpa, absolute);
         errdefer gpa.free(uri);
         const workspace_copy = if (workspace) |ws| try gpa.dupe(u8, ws) else null;
@@ -494,7 +687,8 @@ pub const Manager = struct {
         self.token +%= 1;
         if (self.token == 0) self.token = 1;
         const token = self.token;
-        const handle = platform.sweep_lsp_start(@backingInt(kind), token, root.ptr, root.len, self.workspace_tools) orelse return error.LanguageServerStartFailed;
+        const search_ptr: [*c]const u8 = if (self.search_paths_len > 0) &self.search_paths else null;
+        const handle = platform.sweep_lsp_start(@backingInt(kind), token, root.ptr, root.len, self.workspace_tools, search_ptr, self.search_paths_len) orelse return error.LanguageServerStartFailed;
         errdefer platform.sweep_lsp_stop(handle);
         const TsOptions = struct { disableAutomaticTypingAcquisition: bool = true };
         try self.send(gpa, handle, .{
@@ -580,6 +774,22 @@ pub const Manager = struct {
     fn submit(self: *Manager, gpa: Allocator, session: *Session, opened: *OpenDoc) !void {
         if (!session.caps.completion) return error.CompletionUnsupported;
         const pending = &self.pending.?;
+        if (!pending.explicit) {
+            if (pending.trigger) |ch| {
+                const trigger_slice: []const u8 = &.{ch};
+                if (!session.caps.hasTrigger(trigger_slice)) {
+                    self.pending = null;
+                    return;
+                }
+                if (ch == '>') {
+                    const ok_arrow = pending.context.caret >= 2 and opened.doc.table.byteAt(pending.context.caret - 2) == '-';
+                    if (!ok_arrow) {
+                        self.pending = null;
+                        return;
+                    }
+                }
+            }
+        }
         const position = positionAt(&opened.doc.table, pending.context.caret) orelse return error.InvalidPosition;
         try self.open(gpa, session, opened);
         try self.flush(gpa, session, opened);
@@ -669,11 +879,11 @@ pub const Manager = struct {
         }
     }
 
-    fn notify(self: *Manager, gpa: Allocator, handle: *platform.SweepLsp, method: []const u8, params: anytype) !void {
+    fn notify(self: *Manager, gpa: Allocator, handle: *LspHandle, method: []const u8, params: anytype) !void {
         try self.send(gpa, handle, .{ .jsonrpc = "2.0", .method = method, .params = params });
     }
 
-    fn send(self: *Manager, gpa: Allocator, handle: *platform.SweepLsp, value: anytype) !void {
+    fn send(self: *Manager, gpa: Allocator, handle: *LspHandle, value: anytype) !void {
         self.outbound.clearRetainingCapacity();
         var out = std.Io.Writer.Allocating.fromArrayList(gpa, &self.outbound);
         defer {
@@ -692,6 +902,7 @@ pub const Manager = struct {
     fn show(self: *Manager, gpa: Allocator, tmp: Allocator, result: []const u8, doc: *const Document, context: Context) !void {
         var parsed: Ranked = .{};
         try bestCompletions(tmp, result, &doc.table, context.caret, &parsed);
+        self.hide();
         if (parsed.len == 0) return;
         self.item_storage = .init(gpa);
         const owned = if (self.item_storage) |*storage| storage.allocator() else unreachable;
@@ -699,7 +910,7 @@ pub const Manager = struct {
         var text_bytes: usize = 0;
         for (parsed.order[0..parsed.len]) |slot| {
             const candidate = &parsed.items[slot];
-            var needed = candidate.label.len;
+            var needed = candidate.label.len + candidate.detail.len;
             for (candidate.edits[0..candidate.edit_count]) |edit| needed += edit.text.len;
             if (needed > max_retained_text - text_bytes) continue;
             const edits = try owned.dupe(Edit, candidate.edits[0..candidate.edit_count]);
@@ -707,6 +918,7 @@ pub const Manager = struct {
             self.items.appendAssumeCapacity(.{
                 .kind = candidate.kind,
                 .label = try owned.dupe(u8, candidate.label),
+                .detail = if (candidate.detail.len != 0) try owned.dupe(u8, candidate.detail) else "",
                 .edits = edits,
                 .primary = candidate.primary,
             });
@@ -920,6 +1132,45 @@ fn sameRoot(a: []const u8, b: []const u8) bool {
 fn containsPath(root: []const u8, path: []const u8) bool {
     const base = std.mem.trimEnd(u8, root, "\\");
     return path.len > base.len and path[base.len] == '\\' and std.ascii.eqlIgnoreCase(base, path[0..base.len]);
+}
+
+fn hasMarker(dir: []const u8, marker: []const u8) bool {
+    var buf: [4096]u8 = undefined;
+    const trimmed = std.mem.trimEnd(u8, dir, "\\");
+    if (trimmed.len + 1 + marker.len > buf.len) return false;
+    @memcpy(buf[0..trimmed.len], trimmed);
+    buf[trimmed.len] = '\\';
+    @memcpy(buf[trimmed.len + 1 ..][0..marker.len], marker);
+    const total = trimmed.len + 1 + marker.len;
+    return platform.sweep_path_exists(&buf, total);
+}
+
+fn hasLanguageMarker(dir: []const u8, kind: ServerKind) bool {
+    const markers: []const []const u8 = switch (kind) {
+        .typescript => &.{ "tsconfig.json", "jsconfig.json", "package.json" },
+        .python => &.{ "pyrightconfig.json", "pyproject.toml", "setup.py" },
+        .zig => &.{ "build.zig", "build.zig.zon" },
+        .cpp => &.{ "compile_commands.json", ".clangd", "compile_flags.txt", "CMakeLists.txt" },
+        .java => &.{ "pom.xml", "build.gradle", "build.gradle.kts" },
+    };
+    for (markers) |marker| {
+        if (hasMarker(dir, marker)) return true;
+    }
+    return false;
+}
+
+fn findProjectRoot(base_dir: []const u8, ceiling: ?[]const u8, kind: ServerKind) []const u8 {
+    var cur = base_dir;
+    for (0..16) |_| {
+        if (hasLanguageMarker(cur, kind)) return cur;
+        if (ceiling) |c| {
+            if (sameRoot(cur, c)) return c;
+        } else if (hasMarker(cur, ".git")) {
+            return cur;
+        }
+        cur = std.fs.path.dirnameWindows(cur) orelse break;
+    }
+    return ceiling orelse base_dir;
 }
 
 fn fileUri(gpa: Allocator, path: []const u8) ![]u8 {
@@ -1194,7 +1445,11 @@ const WireEdit = struct {
 
 const Candidate = struct {
     kind: u8,
+    tier: u8,
+    preselect: bool,
+    score: i32,
     label: []const u8,
+    detail: []const u8,
     sort_text: []const u8,
     edit_count: usize,
     primary: usize,
@@ -1207,12 +1462,25 @@ const Ranked = struct {
     order: [max_items]u8 = undefined,
     len: usize = 0,
 
-    fn insertion(self: *const Ranked, sort_text: []const u8) usize {
+    fn lessThan(a: *const Candidate, b: *const Candidate) bool {
+        if (a.tier != b.tier) return a.tier < b.tier;
+        if (a.preselect != b.preselect) return a.preselect;
+        if (a.tier <= 1) {
+            const ord = std.mem.order(u8, a.sort_text, b.sort_text);
+            if (ord != .eq) return ord == .lt;
+            if (a.score != b.score) return a.score > b.score;
+            return a.label.len < b.label.len;
+        }
+        if (a.score != b.score) return a.score > b.score;
+        return std.mem.order(u8, a.sort_text, b.sort_text) == .lt;
+    }
+
+    fn insertion(self: *const Ranked, cand: *const Candidate) usize {
         var low: usize = 0;
         var high: usize = self.len;
         while (low < high) {
             const mid = low + (high - low) / 2;
-            if (std.mem.order(u8, sort_text, self.items[self.order[mid]].sort_text) == .lt) {
+            if (lessThan(cand, &self.items[self.order[mid]])) {
                 high = mid;
             } else {
                 low = mid + 1;
@@ -1230,13 +1498,29 @@ const Ranked = struct {
         self.order[at] = slot;
         const entry = &self.items[slot];
         entry.kind = candidate.kind;
+        entry.tier = candidate.tier;
+        entry.preselect = candidate.preselect;
+        entry.score = candidate.score;
         entry.label = candidate.label;
+        entry.detail = candidate.detail;
         entry.sort_text = candidate.sort_text;
         entry.edit_count = candidate.edit_count;
         entry.primary = candidate.primary;
         @memcpy(entry.edits[0..candidate.edit_count], candidate.edits[0..candidate.edit_count]);
     }
 };
+
+fn cleanLabel(raw: []const u8) []const u8 {
+    var s = raw;
+    if (std.mem.startsWith(u8, s, "\xe2\x80\xa2")) s = s[3..];
+    return std.mem.trimStart(u8, s, " ");
+}
+
+fn cleanDetail(raw: []const u8) []const u8 {
+    var s = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.mem.indexOfAny(u8, s, "\r\n")) |nl| s = s[0..nl];
+    return s;
+}
 
 const DefaultEdit = struct {
     range: ?ByteRange = null,
@@ -1284,7 +1568,10 @@ fn bestCompletions(tmp: Allocator, response: []const u8, table: *const PieceTabl
         if (raw[0] != '{') continue;
         const fields = try objectFields(tmp, raw, struct {
             label: ?[]const u8 = null,
+            labelDetails: ?[]const u8 = null,
             kind: ?[]const u8 = null,
+            detail: ?[]const u8 = null,
+            preselect: ?[]const u8 = null,
             sortText: ?[]const u8 = null,
             filterText: ?[]const u8 = null,
             insertText: ?[]const u8 = null,
@@ -1293,41 +1580,87 @@ fn bestCompletions(tmp: Allocator, response: []const u8, table: *const PieceTabl
             textEditText: ?[]const u8 = null,
             additionalTextEdits: ?[]const u8 = null,
         });
-        const label = optionalString(tmp, fields.label, 512) orelse continue;
+        const raw_label = optionalString(tmp, fields.label, 512) orelse continue;
+        const label = cleanLabel(raw_label);
         if (label.len == 0 or std.mem.indexOfAny(u8, label, "\x00\r\n") != null) continue;
         const format = optionalUInt(fields.insertTextFormat) orelse defaults.format;
         if (format != 1) continue; // Never insert a snippet as literal text.
         const sort_text = optionalString(tmp, fields.sortText, 512) orelse label;
-        const rank = ranked.insertion(sort_text);
-        if (rank == max_items) continue;
+        const is_preselect = isTrue(fields.preselect);
         var range = defaults.range orelse fallback;
-        const filter = optionalString(tmp, fields.filterText, 512) orelse label;
+        const filter = cleanLabel(optionalString(tmp, fields.filterText, 512) orelse label);
         var text: []const u8 = undefined;
+        var tier: u8 = 0;
+        var score: i32 = 0;
         if (fields.textEdit) |wire| {
             if (wire[0] != '{') continue;
             const edit = try objectFields(tmp, wire, WireEdit);
             range = try primaryRange(tmp, &positions, edit, caret_position.line, caret) orelse continue;
-            if (!matchFilter(prefix, filter, caret - range.start)) continue;
+            if (!rankFilter(prefix, filter, caret - range.start, &tier, &score)) continue;
             text = optionalString(tmp, edit.newText, max_edit_text) orelse continue;
         } else {
-            if (!matchFilter(prefix, filter, caret - range.start)) continue;
+            if (!rankFilter(prefix, filter, caret - range.start, &tier, &score)) continue;
             const insertion = if (defaults.range != null) fields.textEditText orelse fields.insertText else fields.insertText;
             text = if (insertion) |value| jsonString(tmp, value, max_edit_text) orelse continue else label;
         }
+
+        var detail: []const u8 = "";
+        if (optionalString(tmp, fields.detail, 120)) |d| {
+            detail = cleanDetail(d);
+        }
+        if (detail.len == 0) {
+            if (fields.labelDetails) |ld| {
+                if (ld.len != 0 and ld[0] == '{') {
+                    const LabelDetails = struct { detail: ?[]const u8 = null, description: ?[]const u8 = null };
+                    const ld_fields = objectFields(tmp, ld, LabelDetails) catch LabelDetails{};
+                    if (optionalString(tmp, ld_fields.detail, 80)) |d| {
+                        detail = cleanDetail(d);
+                    } else if (optionalString(tmp, ld_fields.description, 80)) |d| {
+                        detail = cleanDetail(d);
+                    }
+                }
+            }
+        }
+
         var candidate: Candidate = .{
             .kind = @intCast(@min(optionalUInt(fields.kind) orelse 0, 255)),
+            .tier = tier,
+            .preselect = is_preselect,
+            .score = score,
             .label = label,
+            .detail = detail,
             .sort_text = sort_text,
             .edit_count = 1,
             .primary = 0,
             .edits = undefined,
         };
+        const rank = ranked.insertion(&candidate);
+        if (rank == max_items) continue;
         candidate.edits[0] = .{ .start = range.start, .end = range.end, .text = text };
         if (fields.additionalTextEdits) |extra| {
             if (!try addEdits(tmp, &positions, extra, &candidate)) continue;
         }
         ranked.put(rank, &candidate);
     }
+}
+
+fn rankFilter(before_caret: []const u8, filter: []const u8, units: usize, out_tier: *u8, out_score: *i32) bool {
+    if (units == 0 or units > before_caret.len) {
+        out_tier.* = 0;
+        out_score.* = 0;
+        return true;
+    }
+    const typed = before_caret[before_caret.len - units ..];
+    const score = fuzzy.matchScore(typed, filter) orelse return false;
+    if (typed.len >= 2 and score < 0) return false;
+    out_tier.* = if (std.mem.startsWith(u8, filter, typed))
+        0
+    else if (filter.len >= typed.len and std.ascii.eqlIgnoreCase(filter[0..typed.len], typed))
+        1
+    else
+        2;
+    out_score.* = score;
+    return true;
 }
 
 fn parsePosition(tmp: Allocator, bytes: []const u8) !?Position {
@@ -1416,15 +1749,76 @@ fn wordByte(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c == '$' or c >= 0x80;
 }
 
-fn matchFilter(before_caret: []const u8, filter: []const u8, units: usize) bool {
-    if (units > before_caret.len) return true;
-    const prefix = before_caret[before_caret.len - units ..];
-    var i: usize = 0;
-    for (filter) |c| {
-        if (i == prefix.len) break;
-        if (std.ascii.toLower(c) == std.ascii.toLower(prefix[i])) i += 1;
+test "LSP language detection supports TS/JS, Python, Java, Zig, and C/C++" {
+    try std.testing.expectEqual(ServerKind.cpp, language("src/main.cpp").?.kind);
+    try std.testing.expectEqualStrings("cpp", language("src/main.cpp").?.id);
+    try std.testing.expectEqualStrings("c", language("include/header.c").?.id);
+    try std.testing.expectEqual(ServerKind.cpp, language("include/header.h").?.kind);
+    try std.testing.expectEqual(ServerKind.typescript, language("index.tsx").?.kind);
+    try std.testing.expectEqual(ServerKind.python, language("app.py").?.kind);
+    try std.testing.expectEqual(ServerKind.zig, language("build.zig").?.kind);
+}
+
+test "LSP ranking prefers prefix matches, cleans clangd bullets, and captures detail" {
+    const allocator = std.testing.allocator;
+    var table = try PieceTable.initFromBytes(allocator, "con");
+    defer table.deinit(allocator);
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    var ranked: Ranked = .{};
+    const response =
+        \\{"items":[
+        \\  {"label":"AbortController","kind":7,"sortText":"00"},
+        \\  {"label":"•console","kind":6,"sortText":"05","labelDetails":{"detail":" Console"}},
+        \\  {"label":"const_cast","kind":14,"sortText":"02","detail":"keyword"}
+        \\]}
+    ;
+    try bestCompletions(scratch.allocator(), response, &table, 3, &ranked);
+    try std.testing.expectEqual(@as(usize, 3), ranked.len);
+    try std.testing.expectEqualStrings("const_cast", ranked.items[ranked.order[0]].label);
+    try std.testing.expectEqualStrings("keyword", ranked.items[ranked.order[0]].detail);
+    try std.testing.expectEqualStrings("console", ranked.items[ranked.order[1]].label);
+    try std.testing.expectEqualStrings("Console", ranked.items[ranked.order[1]].detail);
+    try std.testing.expectEqualStrings("AbortController", ranked.items[ranked.order[2]].label);
+}
+
+test "LSP live retarget filters items and updates primary edit end" {
+    const allocator = std.testing.allocator;
+    var doc = try Document.initFromFileBytes(allocator, 1, "main.ts", "con");
+    defer doc.deinit(allocator);
+    try doc.cursors.setSingle(allocator, editor.Selection.caret(3));
+
+    var mgr: Manager = .{};
+    defer {
+        mgr.hide();
+        mgr.items.deinit(allocator);
+        mgr.outbound.deinit(allocator);
     }
-    return i == prefix.len;
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+
+    const response =
+        \\{"items":[
+        \\  {"label":"console","kind":6},
+        \\  {"label":"const","kind":14},
+        \\  {"label":"connect","kind":2}
+        \\]}
+    ;
+    try mgr.show(allocator, scratch.allocator(), response, &doc, .{
+        .doc = &doc,
+        .token = 1,
+        .revision = doc.table.revision,
+        .caret = 3,
+    });
+    try std.testing.expectEqual(@as(usize, 3), mgr.items.items.len);
+
+    try doc.insertText(allocator, "s", 100);
+    try std.testing.expect(mgr.retargetToCaret(&doc));
+    try std.testing.expectEqual(@as(usize, 2), mgr.items.items.len);
+    try std.testing.expectEqualStrings("console", mgr.items.items[0].label);
+    try std.testing.expectEqualStrings("const", mgr.items.items[1].label);
+    try std.testing.expectEqual(@as(usize, 4), mgr.items.items[0].edits[0].end);
+    try std.testing.expectEqual(@as(usize, 4), mgr.items.items[1].edits[0].end);
 }
 
 test "LSP positions count surrogate pairs and exclude CRLF" {
