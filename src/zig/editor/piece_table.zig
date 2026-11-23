@@ -1,0 +1,533 @@
+const std = @import("std");
+
+pub const LineEnding = enum {
+    lf,
+    crlf,
+
+    pub fn bytes(self: LineEnding) []const u8 {
+        return switch (self) {
+            .lf => "\n",
+            .crlf => "\r\n",
+        };
+    }
+
+    pub fn label(self: LineEnding) []const u8 {
+        return switch (self) {
+            .lf => "LF",
+            .crlf => "CRLF",
+        };
+    }
+};
+
+pub const Source = enum {
+    original,
+    add,
+};
+
+pub const Piece = struct {
+    source: Source,
+    start: usize,
+    len: usize,
+    line_breaks: u32,
+};
+
+pub const LineRange = struct {
+    start: usize,
+    end: usize,
+    end_with_eol: usize,
+};
+
+pub const LineCol = struct {
+    line: usize,
+    col: usize,
+};
+
+pub const PieceTable = struct {
+    original: []const u8,
+    owns_original: bool,
+    /// Sorted byte offsets of every '\n' in `original` for O(log N) line queries on large files.
+    original_newlines: []usize,
+    add: std.ArrayList(u8),
+    pieces: std.ArrayList(Piece),
+    total_bytes: usize,
+    total_line_breaks: usize,
+    line_ending: LineEnding,
+    last_insert_end: ?usize,
+
+    pub fn initEmpty() PieceTable {
+        return .{
+            .original = &.{},
+            .owns_original = false,
+            .original_newlines = &.{},
+            .add = .empty,
+            .pieces = .empty,
+            .total_bytes = 0,
+            .total_line_breaks = 0,
+            .line_ending = .lf,
+            .last_insert_end = null,
+        };
+    }
+
+    pub fn initFromBytes(gpa: std.mem.Allocator, content: []const u8) !PieceTable {
+        const owned = try gpa.dupe(u8, content);
+        errdefer gpa.free(owned);
+
+        var nl_list: std.ArrayList(usize) = .empty;
+        errdefer nl_list.deinit(gpa);
+
+        var crlf_count: usize = 0;
+        var lf_count: usize = 0;
+        var idx: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, owned, idx, '\n')) |nl| {
+            try nl_list.append(gpa, nl);
+            if (nl > 0 and owned[nl - 1] == '\r') {
+                crlf_count += 1;
+            } else {
+                lf_count += 1;
+            }
+            idx = nl + 1;
+        }
+
+        const nl_slice = try nl_list.toOwnedSlice(gpa);
+        errdefer gpa.free(nl_slice);
+
+        var pieces: std.ArrayList(Piece) = .empty;
+        errdefer pieces.deinit(gpa);
+
+        if (owned.len > 0) {
+            try pieces.append(gpa, .{
+                .source = .original,
+                .start = 0,
+                .len = owned.len,
+                .line_breaks = @intCast(nl_slice.len),
+            });
+        }
+
+        return .{
+            .original = owned,
+            .owns_original = true,
+            .original_newlines = nl_slice,
+            .add = .empty,
+            .pieces = pieces,
+            .total_bytes = owned.len,
+            .total_line_breaks = nl_slice.len,
+            .line_ending = if (crlf_count > lf_count) .crlf else .lf,
+            .last_insert_end = null,
+        };
+    }
+
+    pub fn deinit(self: *PieceTable, gpa: std.mem.Allocator) void {
+        if (self.owns_original and self.original.len > 0) {
+            gpa.free(self.original);
+        }
+        if (self.original_newlines.len > 0) {
+            gpa.free(self.original_newlines);
+        }
+        self.add.deinit(gpa);
+        self.pieces.deinit(gpa);
+        self.* = undefined;
+    }
+
+    pub fn totalBytes(self: *const PieceTable) usize {
+        return self.total_bytes;
+    }
+
+    pub fn lineCount(self: *const PieceTable) usize {
+        return self.total_line_breaks + 1;
+    }
+
+    fn pieceSlice(self: *const PieceTable, piece: Piece) []const u8 {
+        const buf = switch (piece.source) {
+            .original => self.original,
+            .add => self.add.items,
+        };
+        return buf[piece.start .. piece.start + piece.len];
+    }
+
+    fn countNewlines(self: *const PieceTable, source: Source, start: usize, len: usize) u32 {
+        if (len == 0) return 0;
+        switch (source) {
+            .original => {
+                const lo = lowerBound(self.original_newlines, start);
+                const hi = lowerBound(self.original_newlines, start + len);
+                return @intCast(hi - lo);
+            },
+            .add => {
+                const slice = self.add.items[start .. start + len];
+                return @intCast(std.mem.count(u8, slice, "\n"));
+            },
+        }
+    }
+
+    fn makePiece(self: *const PieceTable, source: Source, start: usize, len: usize) Piece {
+        return .{
+            .source = source,
+            .start = start,
+            .len = len,
+            .line_breaks = self.countNewlines(source, start, len),
+        };
+    }
+
+    pub fn insert(self: *PieceTable, gpa: std.mem.Allocator, offset_in: usize, text: []const u8) !void {
+        if (text.len == 0) return;
+        const offset = @min(offset_in, self.total_bytes);
+
+        const add_start = self.add.items.len;
+        try self.add.appendSlice(gpa, text);
+        const added_breaks = @as(u32, @intCast(std.mem.count(u8, text, "\n")));
+
+        // Coalesce sequential inserts at the exact end of the previous insert.
+        if (self.last_insert_end) |last_end| {
+            if (last_end == offset and self.pieces.items.len > 0) {
+                var pos: usize = 0;
+                for (self.pieces.items) |*piece| {
+                    if (pos + piece.len == offset and piece.source == .add and piece.start + piece.len == add_start) {
+                        piece.len += text.len;
+                        piece.line_breaks += added_breaks;
+                        self.total_bytes += text.len;
+                        self.total_line_breaks += added_breaks;
+                        self.last_insert_end = offset + text.len;
+                        return;
+                    }
+                    pos += piece.len;
+                }
+            }
+        }
+
+        const new_piece = Piece{
+            .source = .add,
+            .start = add_start,
+            .len = text.len,
+            .line_breaks = added_breaks,
+        };
+
+        const loc = self.locateOffset(offset);
+        if (loc.piece_idx == self.pieces.items.len) {
+            try self.pieces.append(gpa, new_piece);
+        } else if (loc.in_piece == 0) {
+            try self.pieces.insert(gpa, loc.piece_idx, new_piece);
+        } else {
+            const target = self.pieces.items[loc.piece_idx];
+            const left = self.makePiece(target.source, target.start, loc.in_piece);
+            const right = self.makePiece(target.source, target.start + loc.in_piece, target.len - loc.in_piece);
+            const replacement = [_]Piece{ left, new_piece, right };
+            try self.pieces.replaceRange(gpa, loc.piece_idx, 1, &replacement);
+        }
+
+        self.total_bytes += text.len;
+        self.total_line_breaks += added_breaks;
+        self.last_insert_end = offset + text.len;
+    }
+
+    pub fn delete(self: *PieceTable, gpa: std.mem.Allocator, start_in: usize, len_in: usize) !void {
+        if (len_in == 0 or start_in >= self.total_bytes) return;
+        const start = start_in;
+        const end = @min(start + len_in, self.total_bytes);
+        const del_len = end - start;
+        if (del_len == 0) return;
+
+        self.last_insert_end = null;
+
+        const start_loc = self.locateOffset(start);
+        const end_loc = self.locateOffset(end);
+
+        var removed_breaks: usize = 0;
+        var prefix: ?Piece = null;
+        var suffix: ?Piece = null;
+
+        if (start_loc.piece_idx == end_loc.piece_idx) {
+            const target = self.pieces.items[start_loc.piece_idx];
+            if (start_loc.in_piece > 0) {
+                prefix = self.makePiece(target.source, target.start, start_loc.in_piece);
+            }
+            if (end_loc.in_piece < target.len) {
+                suffix = self.makePiece(target.source, target.start + end_loc.in_piece, target.len - end_loc.in_piece);
+            }
+            const kept_breaks = (if (prefix) |p| p.line_breaks else 0) + (if (suffix) |s| s.line_breaks else 0);
+            removed_breaks = target.line_breaks - kept_breaks;
+
+            var buf: [2]Piece = undefined;
+            var count: usize = 0;
+            if (prefix) |p| {
+                buf[count] = p;
+                count += 1;
+            }
+            if (suffix) |s| {
+                buf[count] = s;
+                count += 1;
+            }
+            try self.pieces.replaceRange(gpa, start_loc.piece_idx, 1, buf[0..count]);
+        } else {
+            var replace_start = start_loc.piece_idx;
+            if (start_loc.in_piece > 0) {
+                const first = self.pieces.items[start_loc.piece_idx];
+                const left = self.makePiece(first.source, first.start, start_loc.in_piece);
+                prefix = left;
+                removed_breaks += first.line_breaks - left.line_breaks;
+                replace_start = start_loc.piece_idx;
+            }
+
+            var i = start_loc.piece_idx + @intFromBool(start_loc.in_piece > 0);
+            while (i < end_loc.piece_idx) : (i += 1) {
+                removed_breaks += self.pieces.items[i].line_breaks;
+            }
+
+            var replace_end = end_loc.piece_idx;
+            if (end_loc.piece_idx < self.pieces.items.len and end_loc.in_piece > 0) {
+                const last = self.pieces.items[end_loc.piece_idx];
+                if (end_loc.in_piece < last.len) {
+                    const right = self.makePiece(last.source, last.start + end_loc.in_piece, last.len - end_loc.in_piece);
+                    suffix = right;
+                    removed_breaks += last.line_breaks - right.line_breaks;
+                } else {
+                    removed_breaks += last.line_breaks;
+                }
+                replace_end = end_loc.piece_idx + 1;
+            }
+
+            var buf: [2]Piece = undefined;
+            var count: usize = 0;
+            if (prefix) |p| {
+                buf[count] = p;
+                count += 1;
+            }
+            if (suffix) |s| {
+                buf[count] = s;
+                count += 1;
+            }
+            try self.pieces.replaceRange(gpa, replace_start, replace_end - replace_start, buf[0..count]);
+        }
+
+        self.total_bytes -= del_len;
+        self.total_line_breaks -= removed_breaks;
+    }
+
+    pub fn byteAt(self: *const PieceTable, offset: usize) ?u8 {
+        if (offset >= self.total_bytes) return null;
+        const loc = self.locateOffset(offset);
+        if (loc.piece_idx >= self.pieces.items.len) return null;
+        const slice = self.pieceSlice(self.pieces.items[loc.piece_idx]);
+        return slice[loc.in_piece];
+    }
+
+    pub fn copyRange(self: *const PieceTable, start_in: usize, end_in: usize, out: []u8) usize {
+        if (start_in >= end_in or start_in >= self.total_bytes or out.len == 0) return 0;
+        const end = @min(end_in, self.total_bytes);
+        const want = @min(end - start_in, out.len);
+        if (want == 0) return 0;
+
+        var loc = self.locateOffset(start_in);
+        var copied: usize = 0;
+        var in_piece = loc.in_piece;
+
+        while (copied < want and loc.piece_idx < self.pieces.items.len) {
+            const slice = self.pieceSlice(self.pieces.items[loc.piece_idx]);
+            const avail = slice.len - in_piece;
+            const take = @min(avail, want - copied);
+            @memcpy(out[copied .. copied + take], slice[in_piece .. in_piece + take]);
+            copied += take;
+            loc.piece_idx += 1;
+            in_piece = 0;
+        }
+        return copied;
+    }
+
+    pub fn copyRangeAlloc(self: *const PieceTable, gpa: std.mem.Allocator, start: usize, end: usize) ![]u8 {
+        const clamped_start = @min(start, self.total_bytes);
+        const clamped_end = @min(@max(end, clamped_start), self.total_bytes);
+        const len = clamped_end - clamped_start;
+        const buf = try gpa.alloc(u8, len);
+        if (len > 0) {
+            _ = self.copyRange(clamped_start, clamped_end, buf);
+        }
+        return buf;
+    }
+
+    pub fn toOwnedBytes(self: *const PieceTable, gpa: std.mem.Allocator) ![]u8 {
+        return self.copyRangeAlloc(gpa, 0, self.total_bytes);
+    }
+
+    pub fn lineRange(self: *const PieceTable, line_idx: usize) LineRange {
+        const count = self.lineCount();
+        if (count == 0 or line_idx >= count) {
+            return .{ .start = self.total_bytes, .end = self.total_bytes, .end_with_eol = self.total_bytes };
+        }
+        const start = if (line_idx == 0) 0 else self.newlineOffset(line_idx - 1) + 1;
+        const end_with_eol = if (line_idx + 1 < count) self.newlineOffset(line_idx) + 1 else self.total_bytes;
+        var end = end_with_eol;
+        if (line_idx + 1 < count and end > start) {
+            end -= 1; // strip '\n'
+            if (end > start and self.byteAt(end - 1) == '\r') {
+                end -= 1; // strip '\r'
+            }
+        }
+        return .{ .start = start, .end = end, .end_with_eol = end_with_eol };
+    }
+
+    pub fn copyLine(self: *const PieceTable, line_idx: usize, out: []u8) usize {
+        const range = self.lineRange(line_idx);
+        return self.copyRange(range.start, range.end, out);
+    }
+
+    pub fn offsetToLineCol(self: *const PieceTable, offset_in: usize) LineCol {
+        const offset = @min(offset_in, self.total_bytes);
+        var pos: usize = 0;
+        var breaks_before: usize = 0;
+
+        for (self.pieces.items) |piece| {
+            if (offset <= pos + piece.len) {
+                const in_piece = offset - pos;
+                const breaks_inside = self.countNewlines(piece.source, piece.start, in_piece);
+                const line = breaks_before + breaks_inside;
+                const line_start = if (line == 0) 0 else self.newlineOffset(line - 1) + 1;
+                return .{ .line = line, .col = offset - line_start };
+            }
+            pos += piece.len;
+            breaks_before += piece.line_breaks;
+        }
+        const line = self.total_line_breaks;
+        const line_start = if (line == 0) 0 else self.newlineOffset(line - 1) + 1;
+        return .{ .line = line, .col = offset - line_start };
+    }
+
+    pub fn lineColToOffset(self: *const PieceTable, line_idx: usize, col: usize) usize {
+        const range = self.lineRange(line_idx);
+        const line_len = range.end - range.start;
+        return range.start + @min(col, line_len);
+    }
+
+    fn newlineOffset(self: *const PieceTable, nl_index: usize) usize {
+        var remaining = nl_index;
+        var doc_pos: usize = 0;
+        for (self.pieces.items) |piece| {
+            if (remaining < piece.line_breaks) {
+                switch (piece.source) {
+                    .original => {
+                        const base = lowerBound(self.original_newlines, piece.start);
+                        return doc_pos + (self.original_newlines[base + remaining] - piece.start);
+                    },
+                    .add => {
+                        const slice = self.add.items[piece.start .. piece.start + piece.len];
+                        var idx: usize = 0;
+                        var seen: usize = 0;
+                        while (std.mem.indexOfScalarPos(u8, slice, idx, '\n')) |found| {
+                            if (seen == remaining) return doc_pos + found;
+                            seen += 1;
+                            idx = found + 1;
+                        }
+                        unreachable;
+                    },
+                }
+            }
+            remaining -= piece.line_breaks;
+            doc_pos += piece.len;
+        }
+        return self.total_bytes;
+    }
+
+    const OffsetLoc = struct {
+        piece_idx: usize,
+        in_piece: usize,
+    };
+
+    fn locateOffset(self: *const PieceTable, offset: usize) OffsetLoc {
+        var pos: usize = 0;
+        for (self.pieces.items, 0..) |piece, idx| {
+            if (offset < pos + piece.len) {
+                return .{ .piece_idx = idx, .in_piece = offset - pos };
+            }
+            pos += piece.len;
+        }
+        return .{ .piece_idx = self.pieces.items.len, .in_piece = 0 };
+    }
+
+    fn lowerBound(haystack: []const usize, needle: usize) usize {
+        var lo: usize = 0;
+        var hi: usize = haystack.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (haystack[mid] < needle) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+};
+
+test "piece table empty and basic insert/delete" {
+    const gpa = std.testing.allocator;
+    var pt = PieceTable.initEmpty();
+    defer pt.deinit(gpa);
+
+    try std.testing.expectEqual(@as(usize, 0), pt.totalBytes());
+    try std.testing.expectEqual(@as(usize, 1), pt.lineCount());
+
+    try pt.insert(gpa, 0, "hello");
+    try pt.insert(gpa, 5, " world");
+    //Sequential typing coalesces into 1 piece.
+    try std.testing.expectEqual(@as(usize, 1), pt.pieces.items.len);
+
+    try pt.insert(gpa, 5, ",");
+    const text1 = try pt.toOwnedBytes(gpa);
+    defer gpa.free(text1);
+    try std.testing.expectEqualStrings("hello, world", text1);
+
+    try pt.delete(gpa, 5, 2);
+    const text2 = try pt.toOwnedBytes(gpa);
+    defer gpa.free(text2);
+    try std.testing.expectEqualStrings("helloworld", text2);
+}
+
+test "piece table multi-line CRLF/LF and middle split" {
+    const gpa = std.testing.allocator;
+    var pt = try PieceTable.initFromBytes(gpa, "alpha\r\nbeta\r\ngamma");
+    defer pt.deinit(gpa);
+
+    try std.testing.expectEqual(LineEnding.crlf, pt.line_ending);
+    try std.testing.expectEqual(@as(usize, 3), pt.lineCount());
+
+    const r0 = pt.lineRange(0);
+    try std.testing.expectEqual(@as(usize, 0), r0.start);
+    try std.testing.expectEqual(@as(usize, 5), r0.end);
+    try std.testing.expectEqual(@as(usize, 7), r0.end_with_eol);
+
+    const r1 = pt.lineRange(1);
+    try std.testing.expectEqual(@as(usize, 7), r1.start);
+    try std.testing.expectEqual(@as(usize, 11), r1.end);
+
+    try pt.insert(gpa, 9, "_X_");
+    var line_buf: [64]u8 = undefined;
+    const len = pt.copyLine(1, &line_buf);
+    try std.testing.expectEqualStrings("be_X_ta", line_buf[0..len]);
+
+    const lc = pt.offsetToLineCol(12);
+    try std.testing.expectEqual(@as(usize, 1), lc.line);
+    try std.testing.expectEqual(@as(usize, 5), lc.col);
+    try std.testing.expectEqual(@as(usize, 12), pt.lineColToOffset(1, 5));
+}
+
+test "piece table 100k line stress" {
+    const gpa = std.testing.allocator;
+    var big: std.ArrayList(u8) = .empty;
+    defer big.deinit(gpa);
+    var tmp: [32]u8 = undefined;
+    for (0..100_000) |i| {
+        const line = try std.fmt.bufPrint(&tmp, "line {d}\n", .{i});
+        try big.appendSlice(gpa, line);
+    }
+
+    var pt = try PieceTable.initFromBytes(gpa, big.items);
+    defer pt.deinit(gpa);
+
+    try std.testing.expectEqual(@as(usize, 100_001), pt.lineCount());
+    var buf: [64]u8 = undefined;
+    const n = pt.copyLine(99_999, &buf);
+    try std.testing.expectEqualStrings("line 99999", buf[0..n]);
+
+    const mid = pt.lineRange(50_000).start;
+    try pt.insert(gpa, mid, "INSERTED ");
+    const n2 = pt.copyLine(50_000, &buf);
+    try std.testing.expectEqualStrings("INSERTED line 50000", buf[0..n2]);
+}

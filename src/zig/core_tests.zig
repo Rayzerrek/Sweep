@@ -1,5 +1,7 @@
 const std = @import("std");
 
-test "core test harness boots" {
-    try std.testing.expect(true);
+test {
+    _ = @import("editor/piece_table.zig");
+    _ = @import("editor/cursor.zig");
+    _ = @import("editor/history.zig");
 }
