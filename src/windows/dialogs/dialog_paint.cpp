@@ -1,0 +1,361 @@
+#include "dialog_internal.h"
+#include <math.h>
+#include <stdio.h>
+
+namespace sweep::dialog {
+
+COLORREF blendColor(COLORREF a, COLORREF b, float t) {
+    return RGB(
+        static_cast<BYTE>(GetRValue(a) + (GetRValue(b) - GetRValue(a)) * t + 0.5f),
+        static_cast<BYTE>(GetGValue(a) + (GetGValue(b) - GetGValue(a)) * t + 0.5f),
+        static_cast<BYTE>(GetBValue(a) + (GetBValue(b) - GetBValue(a)) * t + 0.5f)
+    );
+}
+
+COLORREF surfaceBg() {
+    return blendColor(toColorRef(state.palette.pane_bg), toColorRef(state.palette.text_primary), state.palette.is_dark ? 0.045f : 0.02f);
+}
+
+COLORREF cardBg() {
+    return blendColor(surfaceBg(), toColorRef(state.palette.text_primary), state.palette.is_dark ? 0.045f : 0.03f);
+}
+
+COLORREF fieldBg() {
+    return blendColor(surfaceBg(), toColorRef(state.palette.text_primary), state.palette.is_dark ? 0.07f : 0.04f);
+}
+
+COLORREF selectionBg() {
+    return blendColor(surfaceBg(), toColorRef(state.palette.accent), state.palette.is_dark ? 0.34f : 0.18f);
+}
+
+static void fillRoundedRect(HDC dc, RECT rc, COLORREF fill, COLORREF border, float radius) {
+    Gdiplus::Graphics g(dc);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    const float x = static_cast<float>(rc.left) + 0.5f;
+    const float y = static_cast<float>(rc.top) + 0.5f;
+    const float w = static_cast<float>(rc.right - rc.left) - 1.0f;
+    const float h = static_cast<float>(rc.bottom - rc.top) - 1.0f;
+    if (w <= 0.0f || h <= 0.0f) return;
+
+    const float d = fminf(radius * 2.0f, fminf(w, h));
+    Gdiplus::GraphicsPath path;
+    if (d > 1.0f) {
+        path.AddArc(x, y, d, d, 180.0f, 90.0f);
+        path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+        path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
+        path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
+        path.CloseFigure();
+    } else {
+        path.AddRectangle(Gdiplus::RectF(x, y, w, h));
+    }
+
+    Gdiplus::SolidBrush brush(Gdiplus::Color(255, GetRValue(fill), GetGValue(fill), GetBValue(fill)));
+    g.FillPath(&brush, &path);
+    if (fill != border) {
+        Gdiplus::Pen pen(Gdiplus::Color(255, GetRValue(border), GetGValue(border), GetBValue(border)), 1.0f);
+        g.DrawPath(&pen, &path);
+    }
+}
+
+static void drawControlFrame(HDC dc, HWND hwnd, COLORREF fill, COLORREF border) {
+    if (!hwnd || !IsWindowVisible(hwnd)) return;
+    RECT rc = {};
+    GetWindowRect(hwnd, &rc);
+    MapWindowPoints(nullptr, state.window, reinterpret_cast<POINT*>(&rc), 2);
+    InflateRect(&rc, px(6), px(4));
+    fillRoundedRect(dc, rc, fill, border, static_cast<float>(px(6)));
+}
+
+void paintDialogBackground(HDC dc, RECT client) {
+    const COLORREF bg = surfaceBg();
+    HBRUSH fill = CreateSolidBrush(bg);
+    FillRect(dc, &client, fill);
+    DeleteObject(fill);
+
+    const COLORREF border = toColorRef(state.palette.border);
+    const COLORREF ink = toColorRef(state.palette.text_primary);
+    const COLORREF muted = toColorRef(state.palette.text_muted);
+    const COLORREF acc = toColorRef(state.palette.accent);
+
+    SetBkMode(dc, TRANSPARENT);
+
+    if (state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN || state.kind == SWEEP_DIALOG_QUICK_INPUT) {
+        // Subtle header divider & search input pill frame
+        drawControlFrame(dc, GetDlgItem(state.window, idQuery), fieldBg(), acc);
+        if (state.kind != SWEEP_DIALOG_QUICK_INPUT) {
+            RECT div = { px(14), px(62), client.right - px(14), px(63) };
+            HBRUSH db = CreateSolidBrush(border);
+            FillRect(dc, &div, db);
+            DeleteObject(db);
+        }
+        return;
+    }
+
+    if (state.kind == SWEEP_DIALOG_FIND_REPLACE) {
+        drawControlFrame(dc, GetDlgItem(state.window, idQuery), fieldBg(), border);
+        if (state.findReplaceMode) {
+            drawControlFrame(dc, GetDlgItem(state.window, idReplace), fieldBg(), border);
+        }
+        return;
+    }
+
+    if (state.kind == SWEEP_DIALOG_THEME_STUDIO) {
+        RECT titleRc = { px(20), px(14), client.right - px(60), px(44) };
+        HGDIOBJ old = SelectObject(dc, state.headingFont);
+        SetTextColor(dc, ink);
+        DrawTextW(dc, L"Theme Studio", -1, &titleRc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        SelectObject(dc, old);
+
+        RECT footRc = { px(20), client.bottom - px(30), client.right - px(20), client.bottom - px(10) };
+        old = SelectObject(dc, state.smallFont);
+        SetTextColor(dc, muted);
+        DrawTextW(dc, L"Arrow keys preview live   \u2022   Enter applies   \u2022   Esc reverts", -1, &footRc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        SelectObject(dc, old);
+        return;
+    }
+
+    if (state.kind == SWEEP_DIALOG_SETTINGS) {
+        RECT titleRc = { px(24), px(16), client.right - px(60), px(46) };
+        HGDIOBJ old = SelectObject(dc, state.headingFont);
+        SetTextColor(dc, ink);
+        DrawTextW(dc, L"Settings", -1, &titleRc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        SelectObject(dc, old);
+
+        // Card container for current settings page
+        RECT card = { px(22), px(96), client.right - px(22), client.bottom - px(52) };
+        fillRoundedRect(dc, card, cardBg(), border, static_cast<float>(px(10)));
+
+        struct RowLabel { const wchar_t* title; const wchar_t* desc; };
+        const RowLabel editorRows[] = {
+            { L"Font Family", L"Monospace typeface for editor & terminal" },
+            { L"Editor Font Size", L"Code font size in DIP (9 - 32)" },
+            { L"Tab Size", L"Spaces per indentation level (2 - 8)" },
+            { L"Insert Spaces", L"Insert spaces when pressing Tab" },
+            { L"Line Numbers", L"Display line number gutter" },
+            { L"Active Line Highlight", L"Subtle background on focused line" },
+            { L"Cursor Blink", L"Animate steady blink on active carets" },
+        };
+        const RowLabel appearanceRows[] = {
+            { L"Color Theme", L"Coordinated editor, chrome, and terminal palette" },
+            { L"Interface Density", L"Chrome spacing and tab strip proportions" },
+            { L"File Sidebar", L"Show workspace tree panel on left" },
+            { L"Code Minimap", L"Show overview strip on right edge" },
+        };
+        const RowLabel terminalRows[] = {
+            { L"Terminal Font Size", L"Integrated ConPTY grid size in DIP (9 - 32)" },
+        };
+
+        const RowLabel* rows = state.settingsPage == 0 ? editorRows : (state.settingsPage == 1 ? appearanceRows : terminalRows);
+        const int rowCount = state.settingsPage == 0 ? 7 : (state.settingsPage == 1 ? 4 : 1);
+        const int rowH = px(48);
+        const int startY = px(102);
+
+        for (int i = 0; i < rowCount; ++i) {
+            const int ry = startY + i * rowH;
+            if (i > 0) {
+                RECT sep = { card.left + px(14), ry, card.right - px(14), ry + 1 };
+                HBRUSH sb = CreateSolidBrush(border);
+                FillRect(dc, &sep, sb);
+                DeleteObject(sb);
+            }
+            RECT tRc = { card.left + px(16), ry + px(6), card.left + px(340), ry + px(24) };
+            RECT dRc = { card.left + px(16), ry + px(24), card.left + px(340), ry + px(42) };
+            HGDIOBJ o1 = SelectObject(dc, state.boldFont);
+            SetTextColor(dc, ink);
+            DrawTextW(dc, rows[i].title, -1, &tRc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            SelectObject(dc, state.smallFont);
+            SetTextColor(dc, muted);
+            DrawTextW(dc, rows[i].desc, -1, &dRc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            SelectObject(dc, o1);
+        }
+        return;
+    }
+
+    if (state.kind == SWEEP_DIALOG_CONFIRM_CLOSE) {
+        RECT titleRc = { px(24), px(20), client.right - px(24), px(50) };
+        HGDIOBJ old = SelectObject(dc, state.headingFont);
+        SetTextColor(dc, ink);
+        DrawTextW(dc, state.title, -1, &titleRc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        SelectObject(dc, state.font);
+        SetTextColor(dc, muted);
+        RECT descRc = { px(24), px(56), client.right - px(24), client.bottom - px(68) };
+        DrawTextW(dc, state.description, -1, &descRc, DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(dc, old);
+    }
+}
+
+static void drawListItemRow(const DRAWITEMSTRUCT& dis) {
+    const int idx = static_cast<int>(dis.itemID);
+    if (idx < 0 || static_cast<size_t>(idx) >= state.visibleCount) return;
+    const ItemData& item = state.items[state.visibleIndices[idx]];
+    const bool selected = (dis.itemState & ODS_SELECTED) != 0;
+
+    RECT bgRc = dis.rcItem;
+    HBRUSH clearB = CreateSolidBrush(surfaceBg());
+    FillRect(dis.hDC, &bgRc, clearB);
+    DeleteObject(clearB);
+
+    if (selected) {
+        RECT pill = bgRc;
+        InflateRect(&pill, -px(4), -px(1));
+        fillRoundedRect(dis.hDC, pill, selectionBg(), selectionBg(), static_cast<float>(px(6)));
+        RECT bar = { pill.left + px(2), pill.top + px(6), pill.left + px(5), pill.bottom - px(6) };
+        fillRoundedRect(dis.hDC, bar, toColorRef(state.palette.accent), toColorRef(state.palette.accent), 2.0f);
+    }
+
+    SetBkMode(dis.hDC, TRANSPARENT);
+    const COLORREF ink = toColorRef(state.palette.text_primary);
+    const COLORREF muted = toColorRef(state.palette.text_muted);
+
+    RECT textRc = bgRc;
+    textRc.left += px(14);
+    textRc.right -= px(14);
+
+    if (item.detail[0]) {
+        // Measure detail width for right-aligned shortcut/path
+        HGDIOBJ old = SelectObject(dis.hDC, state.smallFont);
+        RECT dMeas = { 0, 0, px(240), bgRc.bottom - bgRc.top };
+        DrawTextW(dis.hDC, item.detail, -1, &dMeas, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        int detailW = dMeas.right - dMeas.left + px(14);
+
+        RECT labelRc = textRc;
+        labelRc.right -= detailW;
+        SelectObject(dis.hDC, selected ? state.boldFont : state.font);
+        SetTextColor(dis.hDC, ink);
+        DrawTextW(dis.hDC, item.label, -1, &labelRc, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+        RECT detailRc = textRc;
+        detailRc.left = labelRc.right + px(6);
+        SelectObject(dis.hDC, state.smallFont);
+        SetTextColor(dis.hDC, muted);
+        DrawTextW(dis.hDC, item.detail, -1, &detailRc, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SelectObject(dis.hDC, old);
+    } else {
+        HGDIOBJ old = SelectObject(dis.hDC, selected ? state.boldFont : state.font);
+        SetTextColor(dis.hDC, ink);
+        DrawTextW(dis.hDC, item.label, -1, &textRc, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SelectObject(dis.hDC, old);
+    }
+}
+
+static void drawThemeCardItem(const DRAWITEMSTRUCT& dis) {
+    const int idx = static_cast<int>(dis.itemID);
+    if (idx < 0 || static_cast<size_t>(idx) >= state.visibleCount) return;
+    const ItemData& item = state.items[state.visibleIndices[idx]];
+    const bool selected = (dis.itemState & ODS_SELECTED) != 0;
+
+    HBRUSH clearB = CreateSolidBrush(surfaceBg());
+    FillRect(dis.hDC, &dis.rcItem, clearB);
+    DeleteObject(clearB);
+
+    RECT card = dis.rcItem;
+    InflateRect(&card, -px(5), -px(5));
+    const COLORREF border = selected ? toColorRef(state.palette.accent) : toColorRef(state.palette.border);
+    fillRoundedRect(dis.hDC, card, cardBg(), border, static_cast<float>(px(10)));
+
+    RECT preview = card;
+    InflateRect(&preview, -px(8), -px(8));
+    preview.bottom -= px(42);
+    if (preview.bottom > preview.top + px(20)) {
+        fillRoundedRect(dis.hDC, preview, item.bg, blendColor(item.bg, item.fg, 0.18f), static_cast<float>(px(6)));
+        RECT codeLine = { preview.left + px(10), preview.top + px(8), preview.right - px(8), preview.top + px(26) };
+        SetBkMode(dis.hDC, TRANSPARENT);
+        HGDIOBJ old = SelectObject(dis.hDC, state.smallFont);
+        SetTextColor(dis.hDC, item.accent);
+        DrawTextW(dis.hDC, L"fn sweep() { ... }", -1, &codeLine, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SelectObject(dis.hDC, old);
+
+        for (int s = 0; s < 5; ++s) {
+            RECT sw = { preview.left + px(10 + s * 14), preview.bottom - px(14), preview.left + px(20 + s * 14), preview.bottom - px(6) };
+            fillRoundedRect(dis.hDC, sw, item.swatches[s], item.swatches[s], 3.0f);
+        }
+    }
+
+    SetBkMode(dis.hDC, TRANSPARENT);
+    RECT nameRc = { card.left + px(10), preview.bottom + px(6), card.right - px(24), preview.bottom + px(24) };
+    HGDIOBJ old = SelectObject(dis.hDC, state.boldFont);
+    SetTextColor(dis.hDC, toColorRef(state.palette.text_primary));
+    DrawTextW(dis.hDC, item.label, -1, &nameRc, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+    RECT subRc = { card.left + px(10), preview.bottom + px(24), card.right - px(10), card.bottom - px(4) };
+    SelectObject(dis.hDC, state.smallFont);
+    SetTextColor(dis.hDC, toColorRef(state.palette.text_muted));
+    DrawTextW(dis.hDC, item.detail, -1, &subRc, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(dis.hDC, old);
+}
+
+static void drawButtonItem(const DRAWITEMSTRUCT& dis) {
+    const int id = static_cast<int>(dis.CtlID);
+    const bool pressed = (dis.itemState & ODS_SELECTED) != 0;
+    const bool focused = (dis.itemState & ODS_FOCUS) != 0;
+    const COLORREF bg = surfaceBg();
+    const COLORREF acc = toColorRef(state.palette.accent);
+    const COLORREF ink = toColorRef(state.palette.text_primary);
+    const COLORREF muted = toColorRef(state.palette.text_muted);
+    const COLORREF border = focused ? acc : toColorRef(state.palette.border);
+
+    HBRUSH clearB = CreateSolidBrush(bg);
+    FillRect(dis.hDC, &dis.rcItem, clearB);
+    DeleteObject(clearB);
+
+    bool isPrimary = (id == idSaveClose || id == idFindNext);
+    bool isToggleOn = false;
+    if (id == idThemeTabDark) isToggleOn = state.themeShowDark;
+    else if (id == idThemeTabLight) isToggleOn = !state.themeShowDark;
+    else if (id == idPageEditor) isToggleOn = (state.settingsPage == 0);
+    else if (id == idPageAppearance) isToggleOn = (state.settingsPage == 1);
+    else if (id == idPageTerminal) isToggleOn = (state.settingsPage == 2);
+    else if (id == idCaseToggle) isToggleOn = state.findCaseSensitive;
+    else if (id == idSetInsertSpaces) isToggleOn = state.settings.insert_spaces;
+    else if (id == idSetLineNumbers) isToggleOn = state.settings.show_line_numbers;
+    else if (id == idSetActiveLine) isToggleOn = state.settings.highlight_active_line;
+    else if (id == idSetCursorBlink) isToggleOn = state.settings.cursor_blink;
+    else if (id == idSetSidebar) isToggleOn = state.settings.show_sidebar;
+    else if (id == idSetMinimap) isToggleOn = state.settings.show_minimap;
+
+    const bool isCheckPill = (id == idSetInsertSpaces || id == idSetLineNumbers || id == idSetActiveLine ||
+                              id == idSetCursorBlink || id == idSetSidebar || id == idSetMinimap);
+
+    if (isCheckPill) {
+        RECT track = dis.rcItem;
+        InflateRect(&track, -px(2), -px(4));
+        const COLORREF trackFill = isToggleOn ? acc : fieldBg();
+        fillRoundedRect(dis.hDC, track, trackFill, isToggleOn ? acc : border, static_cast<float>(track.bottom - track.top) * 0.5f);
+        const int knobD = (track.bottom - track.top) - px(6);
+        const int knobX = isToggleOn ? (track.right - knobD - px(3)) : (track.left + px(3));
+        RECT knob = { knobX, track.top + px(3), knobX + knobD, track.top + px(3) + knobD };
+        const COLORREF knobCol = isToggleOn ? toColorRef(state.palette.pane_bg) : muted;
+        fillRoundedRect(dis.hDC, knob, knobCol, knobCol, static_cast<float>(knobD) * 0.5f);
+        return;
+    }
+
+    COLORREF fillCol = fieldBg();
+    COLORREF textCol = ink;
+    if (isPrimary || isToggleOn) {
+        fillCol = isPrimary ? acc : selectionBg();
+        textCol = isPrimary ? (state.palette.is_dark ? RGB(20, 20, 26) : RGB(255, 255, 255)) : ink;
+    }
+    if (pressed) fillCol = blendColor(fillCol, bg, 0.20f);
+
+    fillRoundedRect(dis.hDC, dis.rcItem, fillCol, (isPrimary || isToggleOn) ? acc : border, static_cast<float>(px(6)));
+
+    wchar_t text[128] = {};
+    GetWindowTextW(dis.hwndItem, text, ARRAYSIZE(text));
+    SetBkMode(dis.hDC, TRANSPARENT);
+    HGDIOBJ old = SelectObject(dis.hDC, (isPrimary || isToggleOn) ? state.boldFont : state.font);
+    SetTextColor(dis.hDC, textCol);
+    RECT tRc = dis.rcItem;
+    DrawTextW(dis.hDC, text, -1, &tRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dis.hDC, old);
+}
+
+void drawOwnerItem(const DRAWITEMSTRUCT& dis) {
+    if (dis.CtlType == ODT_LISTBOX) {
+        if (dis.CtlID == idThemeGrid) drawThemeCardItem(dis);
+        else drawListItemRow(dis);
+    } else if (dis.CtlType == ODT_BUTTON) {
+        drawButtonItem(dis);
+    }
+}
+
+} // namespace sweep::dialog
