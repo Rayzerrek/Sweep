@@ -428,6 +428,7 @@ extern "C" int sweep_dialog_open(SweepDialogRequest req) {
 
     state.kind = req.kind;
     state.selected = req.selected;
+    state.hoveredListIndex = -1;
     state.palette = req.palette;
     state.settings = req.settings;
     state.findReplaceMode = req.find_replace_mode;

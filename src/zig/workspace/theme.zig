@@ -74,38 +74,39 @@ pub const Theme = struct {
         const bg = self.background;
         const fg = self.foreground;
         const acc = self.accent;
-        const titlebar_bg = mix(bg, acc, 0.035);
         if (self.is_dark) {
+            const titlebar_bg = mix(bg, 0x000000, 0.14);
             return .{
                 .window_bg = titlebar_bg,
                 .titlebar_bg = titlebar_bg,
-                .sidebar_bg = mix(bg, 0x000000, 0.08),
-                .border = mix(bg, fg, 0.16),
+                .sidebar_bg = mix(bg, 0x000000, 0.10),
+                .border = mix(bg, fg, 0.11),
                 .pane_bg = bg,
-                .pane_header_bg = mix(bg, acc, 0.045),
-                .active_tab_bg = mix(mix(bg, acc, 0.065), fg, 0.055),
-                .active_tab_border = mix(bg, acc, 0.65),
-                .inactive_tab_hover_bg = mix(bg, fg, 0.055),
-                .statusbar_bg = mix(bg, acc, 0.04),
+                .pane_header_bg = mix(bg, fg, 0.035),
+                .active_tab_bg = mix(bg, fg, 0.10),
+                .active_tab_border = mix(bg, fg, 0.16),
+                .inactive_tab_hover_bg = mix(bg, fg, 0.06),
+                .statusbar_bg = mix(bg, 0x000000, 0.12),
                 .text_primary = fg,
-                .text_muted = mix(fg, bg, 0.34),
+                .text_muted = mix(fg, bg, 0.36),
                 .accent = acc,
                 .is_dark = true,
             };
         } else {
+            const titlebar_bg = mix(bg, 0x000000, 0.045);
             return .{
                 .window_bg = titlebar_bg,
                 .titlebar_bg = titlebar_bg,
                 .sidebar_bg = mix(bg, 0x000000, 0.03),
-                .border = mix(bg, fg, 0.16),
+                .border = mix(bg, fg, 0.13),
                 .pane_bg = bg,
-                .pane_header_bg = mix(bg, acc, 0.045),
-                .active_tab_bg = mix(bg, 0xFFFFFF, 0.56),
-                .active_tab_border = mix(bg, acc, 0.65),
-                .inactive_tab_hover_bg = mix(bg, acc, 0.085),
-                .statusbar_bg = mix(bg, acc, 0.045),
+                .pane_header_bg = mix(bg, 0x000000, 0.025),
+                .active_tab_bg = mix(bg, 0xFFFFFF, 0.75),
+                .active_tab_border = mix(bg, fg, 0.16),
+                .inactive_tab_hover_bg = mix(bg, 0x000000, 0.055),
+                .statusbar_bg = mix(bg, 0x000000, 0.04),
                 .text_primary = mix(fg, 0x000000, 0.08),
-                .text_muted = mix(fg, bg, 0.25),
+                .text_muted = mix(fg, bg, 0.28),
                 .accent = acc,
                 .is_dark = false,
             };

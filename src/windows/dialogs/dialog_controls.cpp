@@ -56,6 +56,56 @@ static LRESULT CALLBACK editSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
+static LRESULT CALLBACK listSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_MOUSEMOVE) {
+        TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+        TrackMouseEvent(&tme);
+        const int x = static_cast<int>(static_cast<short>(LOWORD(lp)));
+        const int y = static_cast<int>(static_cast<short>(HIWORD(lp)));
+        const LRESULT res = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, MAKELPARAM(x, y));
+        const int hitIdx = (HIWORD(res) == 0) ? static_cast<int>(LOWORD(res)) : -1;
+        if (hitIdx != state.hoveredListIndex) {
+            const int prev = state.hoveredListIndex;
+            state.hoveredListIndex = hitIdx;
+            if (prev >= 0) {
+                RECT pr = {};
+                if (SendMessageW(hwnd, LB_GETITEMRECT, prev, reinterpret_cast<LPARAM>(&pr)) != LB_ERR) {
+                    InvalidateRect(hwnd, &pr, FALSE);
+                }
+            }
+            if (hitIdx >= 0) {
+                RECT nr = {};
+                if (SendMessageW(hwnd, LB_GETITEMRECT, hitIdx, reinterpret_cast<LPARAM>(&nr)) != LB_ERR) {
+                    InvalidateRect(hwnd, &nr, FALSE);
+                }
+            }
+        }
+    } else if (msg == WM_MOUSELEAVE) {
+        if (state.hoveredListIndex >= 0) {
+            const int prev = state.hoveredListIndex;
+            state.hoveredListIndex = -1;
+            RECT pr = {};
+            if (SendMessageW(hwnd, LB_GETITEMRECT, prev, reinterpret_cast<LPARAM>(&pr)) != LB_ERR) {
+                InvalidateRect(hwnd, &pr, FALSE);
+            }
+        }
+    } else if (msg == WM_LBUTTONUP && (state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN)) {
+        const LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
+        const int sel = static_cast<int>(SendMessageW(hwnd, LB_GETCURSEL, 0, 0));
+        if (sel >= 0 && static_cast<size_t>(sel) < state.visibleCount) {
+            const uint32_t val = state.items[state.visibleIndices[sel]].value;
+            wchar_t q[512] = {};
+            if (HWND qEdit = GetDlgItem(state.window, idQuery)) {
+                GetWindowTextW(qEdit, q, ARRAYSIZE(q));
+            }
+            closeDialogWindow(true);
+            notifyEvent(SWEEP_DIALOG_EV_CHOOSE, val, q, nullptr);
+        }
+        return r;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
 static HWND makeEdit(int id, const wchar_t* text, const wchar_t* placeholder, bool numberOnly = false) {
     DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | (numberOnly ? ES_NUMBER : 0);
     HWND h = CreateWindowExW(0, L"EDIT", text ? text : L"", style, 0, 0, 10, 10, state.window,
@@ -108,6 +158,7 @@ bool createDialogControls() {
         if (list) {
             SendMessageW(list, LB_SETITEMHEIGHT, 0, px(34));
             setDarkScrollTheme(list);
+            SetWindowSubclass(list, listSubclassProc, 2, 0);
         }
         populateDialogList(state.selected);
     } else if (state.kind == SWEEP_DIALOG_QUICK_INPUT) {
@@ -191,9 +242,14 @@ bool createDialogControls() {
 
         refreshSettingsVisibility();
     } else if (state.kind == SWEEP_DIALOG_CONFIRM_CLOSE) {
-        makeButton(idSaveClose, L"Save");
-        makeButton(idDiscardClose, L"Don't Save");
-        makeButton(idClose, L"Cancel");
+        if (wcsstr(state.title, L"Delete") != nullptr) {
+            makeButton(idSaveClose, L"Delete");
+            makeButton(idClose, L"Cancel");
+        } else {
+            makeButton(idSaveClose, L"Save");
+            makeButton(idDiscardClose, L"Don't Save");
+            makeButton(idClose, L"Cancel");
+        }
     }
 
     state.synchronizing = false;
@@ -289,15 +345,21 @@ void layoutDialogControls() {
         // Terminal page
         place(idSetTermFontSize, rx + px(82), y0 + 0 * rowH + px(4), px(80), px(22));
     } else if (state.kind == SWEEP_DIALOG_CONFIRM_CLOSE) {
-        place(idSaveClose, w - px(294), h - px(48), px(86), px(32));
-        place(idDiscardClose, w - px(200), h - px(48), px(96), px(32));
-        place(idClose, w - px(96), h - px(48), px(76), px(32));
+        if (GetDlgItem(state.window, idDiscardClose)) {
+            place(idSaveClose, w - px(294), h - px(48), px(86), px(32));
+            place(idDiscardClose, w - px(200), h - px(48), px(96), px(32));
+            place(idClose, w - px(96), h - px(48), px(76), px(32));
+        } else {
+            place(idSaveClose, w - px(188), h - px(48), px(84), px(32));
+            place(idClose, w - px(96), h - px(48), px(76), px(32));
+        }
     }
 }
 
 void populateDialogList(uint32_t selectedVal) {
     HWND list = GetDlgItem(state.window, state.kind == SWEEP_DIALOG_THEME_STUDIO ? idThemeGrid : idList);
     if (!list) return;
+    state.hoveredListIndex = -1;
     SendMessageW(list, WM_SETREDRAW, FALSE, 0);
     SendMessageW(list, LB_RESETCONTENT, 0, 0);
     int selIdx = 0;
