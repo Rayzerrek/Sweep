@@ -1,0 +1,678 @@
+#include "sweep_platform.h"
+#include "windows_renderer.h"
+#include "windows_dialog.h"
+#include <windows.h>
+#include <windowsx.h>
+#include <dwmapi.h>
+#include <shellapi.h>
+#include <uxtheme.h>
+#include <stdio.h>
+#include <math.h>
+
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
+#ifndef DWMWA_SYSTEMBACKDROP_TYPE
+#define DWMWA_SYSTEMBACKDROP_TYPE 38
+#endif
+#ifndef DWMSBT_MAINWINDOW
+#define DWMSBT_MAINWINDOW 2
+#endif
+#ifndef DWMWCP_ROUND
+#define DWMWCP_ROUND 2
+#endif
+
+#ifndef WM_APP_PTY_OUTPUT
+#define WM_APP_PTY_OUTPUT (WM_APP + 1)
+#define WM_APP_PTY_EXITED (WM_APP + 2)
+#endif
+
+bool sweep_pty_borrow_output_internal(uint32_t token, const uint8_t** bytes, size_t* len);
+void sweep_pty_ack_output_internal(uint32_t token);
+
+namespace {
+
+constexpr UINT_PTR kTickTimerId = 1;
+constexpr UINT_PTR kCursorTimerId = 2;
+constexpr UINT_PTR kToastTimerId = 3;
+
+HWND mainHwnd = nullptr;
+SweepWindowCallbacks gCallbacks = {};
+WindowsRenderer gRenderer;
+SweepChromePalette gPalette = {
+    0x17181F, 0x1A1B24, 0x15161C, 0x3A3B46, 0x17181F, 0x1B1C25,
+    0x272834, 0xB1A4E3, 0x22232D, 0x1A1B24, 0xE3E1EB, 0x9C9AAA, 0xB1A4E3, true
+};
+SweepUiMetrics gMetrics = { 40, 232, 24, 28, 4, 4, 30, 216 };
+
+float gDpi = 96.0f;
+float gClientW = 1280.0f;
+float gClientH = 800.0f;
+float gEditorCellW = 8.0f, gEditorCellH = 19.0f;
+float gTermCellW = 8.0f, gTermCellH = 18.0f;
+float gTitlebarHeight = 40.0f;
+float gCaptionReserved = 138.0f;
+bool gAnimPending = false;
+bool gInvalidatePosted = false;
+uint16_t gPendingSurrogate = 0;
+int gHoveredCaptionBtn = -1; // 0=min, 1=max, 2=close
+bool gTrackingLeave = false;
+uint32_t gActiveCursorKind = SWEEP_CURSOR_ARROW;
+
+struct ToastState {
+    bool visible = false;
+    uint32_t kind = SWEEP_NOTICE_INFO;
+    uint8_t title[128] = {};
+    size_t titleLen = 0;
+    uint8_t msg[256] = {};
+    size_t msgLen = 0;
+    ULONGLONG expiresAt = 0;
+} gToast;
+
+uint32_t currentMods() {
+    uint32_t m = 0;
+    if (GetKeyState(VK_SHIFT) < 0) m |= SWEEP_MOD_SHIFT;
+    if (GetKeyState(VK_CONTROL) < 0) m |= SWEEP_MOD_CTRL;
+    if (GetKeyState(VK_MENU) < 0) m |= SWEEP_MOD_ALT;
+    return m;
+}
+
+uint32_t captionButtonWidthDip() { return 46; }
+
+int hitCaptionButton(float x, float y) {
+    if (y < 0.0f || y >= gTitlebarHeight) return -1;
+    const float totalW = static_cast<float>(captionButtonWidthDip() * 3);
+    if (x < gClientW - totalW || x >= gClientW) return -1;
+    const int idx = static_cast<int>((x - (gClientW - totalW)) / static_cast<float>(captionButtonWidthDip()));
+    return (idx >= 0 && idx < 3) ? idx : -1;
+}
+
+void drawCaptionButtons() {
+    const float bw = static_cast<float>(captionButtonWidthDip());
+    const float bh = gTitlebarHeight;
+    const float startX = gClientW - bw * 3.0f;
+    const uint32_t fg = gPalette.text_primary;
+    const uint32_t hoverBg = gPalette.is_dark ? 0x2C2D3A : 0xDCDDE4;
+
+    for (int i = 0; i < 3; ++i) {
+        const float bx = startX + i * bw;
+        if (gHoveredCaptionBtn == i) {
+            const uint32_t bg = (i == 2) ? 0xC42B1Cu : hoverBg;
+            gRenderer.ui.drawSolid(bx, 0.0f, bx + bw, bh, bg, 255);
+        }
+        const uint32_t iconColor = (gHoveredCaptionBtn == i && i == 2) ? 0xFFFFFFu : fg;
+        const float cx = bx + bw * 0.5f;
+        const float cy = bh * 0.5f;
+        if (i == 0) {
+            gRenderer.ui.drawLine(cx - 5.0f, cy, cx + 5.0f, cy, 1.1f, false, iconColor, 230);
+        } else if (i == 1) {
+            if (IsZoomed(mainHwnd)) {
+                gRenderer.ui.drawRounded(cx - 3.5f, cy - 5.0f, cx + 5.0f, cy + 3.5f, 1.0f, 1.1f, iconColor, 210);
+                gRenderer.ui.drawRounded(cx - 5.0f, cy - 3.5f, cx + 3.5f, cy + 5.0f, 1.0f, 1.1f, iconColor, 230);
+            } else {
+                gRenderer.ui.drawRounded(cx - 4.5f, cy - 4.5f, cx + 4.5f, cy + 4.5f, 1.0f, 1.1f, iconColor, 230);
+            }
+        } else {
+            gRenderer.ui.drawLine(cx - 4.5f, cy - 4.5f, cx + 4.5f, cy + 4.5f, 1.2f, true, iconColor, 235);
+            gRenderer.ui.drawLine(cx + 4.5f, cy - 4.5f, cx - 4.5f, cy + 4.5f, 1.2f, true, iconColor, 235);
+        }
+    }
+}
+
+void drawToastOverlay() {
+    if (!gToast.visible) return;
+    if (GetTickCount64() >= gToast.expiresAt) {
+        gToast.visible = false;
+        return;
+    }
+    const float w = 310.0f;
+    const float h = gToast.msgLen > 0 ? 58.0f : 40.0f;
+    const float x = gClientW - w - 14.0f;
+    const float y = gClientH - gMetrics.statusbar_height - h - 12.0f;
+    const uint32_t acc = (gToast.kind == SWEEP_NOTICE_SUCCESS) ? 0x5FB878u :
+                         (gToast.kind == SWEEP_NOTICE_WARNING) ? 0xDDB15Bu :
+                         (gToast.kind == SWEEP_NOTICE_ERROR) ? 0xE06C75u : gPalette.accent;
+    gRenderer.ui.drawRounded(x, y, x + w, y + h, 8.0f, 0.0f, gPalette.titlebar_bg, 244);
+    gRenderer.ui.drawRounded(x, y, x + w, y + h, 8.0f, 1.0f, acc, 170);
+    if (gToast.titleLen > 0) {
+        sweep_draw_text_ui(x + 12.0f, y + 8.0f, w - 24.0f, 18.0f, gToast.title, gToast.titleLen, 1, gPalette.text_primary, 255);
+    }
+    if (gToast.msgLen > 0) {
+        sweep_draw_text_ui(x + 12.0f, y + 28.0f, w - 24.0f, 20.0f, gToast.msg, gToast.msgLen, 4, gPalette.text_muted, 255);
+    }
+}
+
+void applyDwmWindowFrame(HWND hwnd) {
+    if (!IsWindow(hwnd)) return;
+    BOOL dark = gPalette.is_dark ? TRUE : FALSE;
+    DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+    DWORD corner = DWMWCP_ROUND;
+    DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+    DWORD backdrop = DWMSBT_MAINWINDOW;
+    DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
+    MARGINS m = gRenderer.composition() ? MARGINS{ -1, -1, -1, -1 } : MARGINS{ 0, 0, 1, 0 };
+    DwmExtendFrameIntoClientArea(hwnd, &m);
+}
+
+void updateCursorShape() {
+    LPCWSTR id = IDC_ARROW;
+    switch (gActiveCursorKind) {
+    case SWEEP_CURSOR_IBEAM: id = IDC_IBEAM; break;
+    case SWEEP_CURSOR_HAND: id = IDC_HAND; break;
+    case SWEEP_CURSOR_SIZE_WE: id = IDC_SIZEWE; break;
+    case SWEEP_CURSOR_SIZE_NS: id = IDC_SIZENS; break;
+    default: id = IDC_ARROW; break;
+    }
+    SetCursor(LoadCursorW(nullptr, id));
+}
+
+void renderCurrentFrame() {
+    if (!gRenderer.ready()) return;
+    gInvalidatePosted = false;
+    gAnimPending = false;
+    const uint8_t bgOpacity = gRenderer.composition() ? 228 : 255;
+    if (FAILED(gRenderer.beginFrame(gPalette.window_bg, bgOpacity))) return;
+    if (gCallbacks.paint) gCallbacks.paint(gCallbacks.context);
+    drawCaptionButtons();
+    drawToastOverlay();
+    gRenderer.endFrame();
+}
+
+LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_NCCALCSIZE:
+        if (wp == TRUE) {
+            auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
+            if (IsZoomed(hwnd)) {
+                HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                MONITORINFO mi = { sizeof(mi) };
+                if (GetMonitorInfoW(mon, &mi)) {
+                    params->rgrc[0] = mi.rcWork;
+                }
+            }
+            return 0;
+        }
+        break;
+    case WM_NCHITTEST: {
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ScreenToClient(hwnd, &pt);
+        RECT rc = {};
+        GetClientRect(hwnd, &rc);
+        const int border = static_cast<int>(6.0f * (gDpi / 96.0f));
+        if (!IsZoomed(hwnd)) {
+            const bool left = pt.x < border;
+            const bool right = pt.x >= rc.right - border;
+            const bool top = pt.y < border;
+            const bool bottom = pt.y >= rc.bottom - border;
+            if (top && left) return HTTOPLEFT;
+            if (top && right) return HTTOPRIGHT;
+            if (bottom && left) return HTBOTTOMLEFT;
+            if (bottom && right) return HTBOTTOMRIGHT;
+            if (left) return HTLEFT;
+            if (right) return HTRIGHT;
+            if (top) return HTTOP;
+            if (bottom) return HTBOTTOM;
+        }
+        const float scale = gDpi / 96.0f;
+        const float dx = static_cast<float>(pt.x) / scale;
+        const float dy = static_cast<float>(pt.y) / scale;
+        if (dy < gTitlebarHeight && hitCaptionButton(dx, dy) < 0) {
+            if (dx >= gClientW - gCaptionReserved) {
+                return HTCAPTION;
+            }
+        }
+        return HTCLIENT;
+    }
+    case WM_SIZE: {
+        const UINT pw = LOWORD(lp);
+        const UINT ph = HIWORD(lp);
+        if (pw > 0 && ph > 0) {
+            const float scale = gDpi / 96.0f;
+            gClientW = static_cast<float>(pw) / scale;
+            gClientH = static_cast<float>(ph) / scale;
+            if (gRenderer.ready()) gRenderer.resize(pw, ph, gDpi);
+            if (gCallbacks.resize) {
+                gCallbacks.resize(gCallbacks.context, gClientW, gClientH, gDpi, gEditorCellW, gEditorCellH, gTermCellW, gTermCellH);
+            }
+            repositionDialogs();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        gDpi = static_cast<float>(HIWORD(wp));
+        auto* suggested = reinterpret_cast<const RECT*>(lp);
+        SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                     suggested->right - suggested->left, suggested->bottom - suggested->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
+    }
+    case WM_MOVE:
+        repositionDialogs();
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps = {};
+        BeginPaint(hwnd, &ps);
+        renderCurrentFrame();
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT) {
+            updateCursorShape();
+            return TRUE;
+        }
+        break;
+    case WM_MOUSEMOVE: {
+        if (!gTrackingLeave) {
+            TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+            TrackMouseEvent(&tme);
+            gTrackingLeave = true;
+        }
+        const float scale = gDpi / 96.0f;
+        const float x = static_cast<float>(GET_X_LPARAM(lp)) / scale;
+        const float y = static_cast<float>(GET_Y_LPARAM(lp)) / scale;
+        const int capHit = hitCaptionButton(x, y);
+        if (capHit != gHoveredCaptionBtn) {
+            gHoveredCaptionBtn = capHit;
+            sweep_window_invalidate();
+        }
+        if (capHit >= 0) {
+            gActiveCursorKind = SWEEP_CURSOR_ARROW;
+        } else if (gCallbacks.mouse_move) {
+            gActiveCursorKind = gCallbacks.mouse_move(gCallbacks.context, x, y, currentMods());
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        gTrackingLeave = false;
+        if (gHoveredCaptionBtn != -1) {
+            gHoveredCaptionBtn = -1;
+            sweep_window_invalidate();
+        }
+        return 0;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+    case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_RBUTTONUP:
+    case WM_MBUTTONUP: {
+        const float scale = gDpi / 96.0f;
+        const float x = static_cast<float>(GET_X_LPARAM(lp)) / scale;
+        const float y = static_cast<float>(GET_Y_LPARAM(lp)) / scale;
+        const uint32_t btn = (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_LBUTTONDBLCLK) ? 0 :
+                             (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) ? 1 : 2;
+        const bool down = (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_LBUTTONDBLCLK);
+        const uint32_t clicks = (msg == WM_LBUTTONDBLCLK) ? 2 : 1;
+
+        if (btn == 0 && !down) {
+            const int cap = hitCaptionButton(x, y);
+            if (cap == 0) { ShowWindow(hwnd, SW_MINIMIZE); return 0; }
+            if (cap == 1) { ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE); return 0; }
+            if (cap == 2) { PostMessageW(hwnd, WM_CLOSE, 0, 0); return 0; }
+        }
+        if (btn == 0 && down && hitCaptionButton(x, y) >= 0) return 0;
+
+        if (down && btn == 0) SetCapture(hwnd);
+        else if (!down && btn == 0 && GetCapture() == hwnd) ReleaseCapture();
+
+        if (gCallbacks.mouse_button) {
+            gCallbacks.mouse_button(gCallbacks.context, btn, down, clicks, x, y, currentMods());
+        }
+        return 0;
+    }
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL: {
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ScreenToClient(hwnd, &pt);
+        const float scale = gDpi / 96.0f;
+        const float x = static_cast<float>(pt.x) / scale;
+        const float y = static_cast<float>(pt.y) / scale;
+        const int32_t delta = GET_WHEEL_DELTA_WPARAM(wp);
+        if (gCallbacks.scroll) {
+            if (msg == WM_MOUSEWHEEL) gCallbacks.scroll(gCallbacks.context, delta, 0, x, y, currentMods());
+            else gCallbacks.scroll(gCallbacks.context, 0, delta, x, y, currentMods());
+        }
+        return 0;
+    }
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN: {
+        const uint32_t vk = static_cast<uint32_t>(wp);
+        const uint32_t scan = (static_cast<uint32_t>(lp) >> 16) & 0xFFu;
+        if (gCallbacks.key && gCallbacks.key(gCallbacks.context, vk, scan, currentMods(), true)) {
+            return 0;
+        }
+        break;
+    }
+    case WM_KEYUP:
+    case WM_SYSKEYUP: {
+        const uint32_t vk = static_cast<uint32_t>(wp);
+        const uint32_t scan = (static_cast<uint32_t>(lp) >> 16) & 0xFFu;
+        if (gCallbacks.key && gCallbacks.key(gCallbacks.context, vk, scan, currentMods(), false)) {
+            return 0;
+        }
+        break;
+    }
+    case WM_CHAR: {
+        const uint16_t ch = static_cast<uint16_t>(wp);
+        if (ch >= 0xD800 && ch <= 0xDBFF) {
+            gPendingSurrogate = ch;
+            return 0;
+        }
+        wchar_t buf[2] = { ch, 0 };
+        int wlen = 1;
+        if (ch >= 0xDC00 && ch <= 0xDFFF && gPendingSurrogate) {
+            buf[0] = gPendingSurrogate;
+            buf[1] = ch;
+            wlen = 2;
+            gPendingSurrogate = 0;
+        } else {
+            gPendingSurrogate = 0;
+            if (ch < 0x20 || ch == 0x7F) return 0;
+        }
+        if ((GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_MENU) >= 0)) return 0;
+        uint8_t utf8[8] = {};
+        int bytes = WideCharToMultiByte(CP_UTF8, 0, buf, wlen, reinterpret_cast<char*>(utf8), sizeof(utf8), nullptr, nullptr);
+        if (bytes > 0 && gCallbacks.text) {
+            gCallbacks.text(gCallbacks.context, utf8, static_cast<size_t>(bytes));
+        }
+        return 0;
+    }
+    case WM_DROPFILES: {
+        HDROP drop = reinterpret_cast<HDROP>(wp);
+        const UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0);
+        for (UINT i = 0; i < count; ++i) {
+            wchar_t wpath[4096] = {};
+            if (DragQueryFileW(drop, i, wpath, ARRAYSIZE(wpath))) {
+                uint8_t utf8[8192] = {};
+                int bytes = WideCharToMultiByte(CP_UTF8, 0, wpath, -1, reinterpret_cast<char*>(utf8), sizeof(utf8), nullptr, nullptr);
+                if (bytes > 1 && gCallbacks.drop_file) {
+                    gCallbacks.drop_file(gCallbacks.context, utf8, static_cast<size_t>(bytes - 1));
+                }
+            }
+        }
+        DragFinish(drop);
+        return 0;
+    }
+    case WM_APP_PTY_OUTPUT: {
+        const uint32_t token = static_cast<uint32_t>(wp);
+        const uint8_t* bytes = nullptr;
+        size_t len = 0;
+        if (sweep_pty_borrow_output_internal(token, &bytes, &len)) {
+            if (gCallbacks.pty_output) gCallbacks.pty_output(gCallbacks.context, token, bytes, len);
+            sweep_pty_ack_output_internal(token);
+        }
+        return 0;
+    }
+    case WM_APP_PTY_EXITED: {
+        if (gCallbacks.pty_exited) {
+            gCallbacks.pty_exited(gCallbacks.context, static_cast<uint32_t>(wp), static_cast<uint32_t>(lp));
+        }
+        return 0;
+    }
+    case WM_TIMER:
+        if (wp == kTickTimerId) {
+            if (!gAnimPending) {
+                KillTimer(hwnd, kTickTimerId);
+            } else {
+                if (gCallbacks.tick) gCallbacks.tick(gCallbacks.context);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        if (wp == kCursorTimerId) {
+            KillTimer(hwnd, kCursorTimerId);
+            if (gCallbacks.cursor_wake) gCallbacks.cursor_wake(gCallbacks.context);
+            return 0;
+        }
+        if (wp == kToastTimerId) {
+            KillTimer(hwnd, kToastTimerId);
+            gToast.visible = false;
+            sweep_window_invalidate();
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        if (gCallbacks.close_requested && !gCallbacks.close_requested(gCallbacks.context)) {
+            return 0;
+        }
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        KillTimer(hwnd, kTickTimerId);
+        KillTimer(hwnd, kCursorTimerId);
+        KillTimer(hwnd, kToastTimerId);
+        destroyDialogs();
+        sweep_pty_drain_closed();
+        gRenderer.shutdown();
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+} // namespace
+
+HWND sweep_native_window() {
+    return mainHwnd;
+}
+
+extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    gCallbacks = callbacks;
+
+    const HINSTANCE inst = GetModuleHandleW(nullptr);
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_DBLCLKS;
+    wc.lpfnWndProc = mainWndProc;
+    wc.hInstance = inst;
+    wc.lpszClassName = L"SweepMainWindow";
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    RegisterClassExW(&wc);
+
+    mainHwnd = CreateWindowExW(
+        WS_EX_ACCEPTFILES,
+        L"SweepMainWindow",
+        L"Sweep",
+        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT, 1280, 820,
+        nullptr, nullptr, inst, nullptr
+    );
+    if (!mainHwnd) return static_cast<int>(GetLastError());
+
+    gDpi = static_cast<float>(GetDpiForWindow(mainHwnd));
+    if (gDpi <= 0.0f) gDpi = 96.0f;
+
+    HRESULT hr = gRenderer.initialize(mainHwnd, !smoke_test);
+    if (FAILED(hr)) {
+        DestroyWindow(mainHwnd);
+        mainHwnd = nullptr;
+        return static_cast<int>(hr);
+    }
+
+    gRenderer.fonts.setCodeFonts(L"Cascadia Code", 14.0f, 13.0f, gEditorCellW, gEditorCellH, gTermCellW, gTermCellH);
+    applyDwmWindowFrame(mainHwnd);
+    initializeDialogs(mainHwnd, callbacks);
+
+    RECT cr = {};
+    GetClientRect(mainHwnd, &cr);
+    const float scale = gDpi / 96.0f;
+    gClientW = static_cast<float>(cr.right) / scale;
+    gClientH = static_cast<float>(cr.bottom) / scale;
+    if (gCallbacks.resize) {
+        gCallbacks.resize(gCallbacks.context, gClientW, gClientH, gDpi, gEditorCellW, gEditorCellH, gTermCellW, gTermCellH);
+    }
+
+    if (smoke_test) {
+        renderCurrentFrame();
+        DestroyWindow(mainHwnd);
+        mainHwnd = nullptr;
+        CoUninitialize();
+        return 0;
+    }
+
+    ShowWindow(mainHwnd, SW_SHOW);
+    UpdateWindow(mainHwnd);
+
+    MSG msg = {};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (routeDialogMessage(msg)) continue;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    mainHwnd = nullptr;
+    CoUninitialize();
+    return static_cast<int>(msg.wParam);
+}
+
+extern "C" void sweep_window_invalidate(void) {
+    if (mainHwnd && !gInvalidatePosted) {
+        gInvalidatePosted = true;
+        InvalidateRect(mainHwnd, nullptr, FALSE);
+    }
+}
+
+extern "C" void sweep_window_request_animation_frame(void) {
+    if (!mainHwnd) return;
+    if (!gAnimPending) {
+        gAnimPending = true;
+        SetTimer(mainHwnd, kTickTimerId, 16, nullptr);
+    }
+}
+
+extern "C" void sweep_window_close(void) {
+    if (mainHwnd) PostMessageW(mainHwnd, WM_CLOSE, 0, 0);
+}
+
+extern "C" void sweep_window_set_title(const uint8_t* utf8, size_t len) {
+    if (!mainHwnd) return;
+    wchar_t wtitle[512] = {};
+    if (utf8 && len > 0) {
+        int n = MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(utf8), static_cast<int>(len), wtitle, ARRAYSIZE(wtitle) - 1);
+        wtitle[n > 0 ? n : 0] = 0;
+    } else {
+        wcscpy(wtitle, L"Sweep");
+    }
+    SetWindowTextW(mainHwnd, wtitle);
+}
+
+extern "C" void sweep_window_set_chrome_palette(SweepChromePalette palette) {
+    gPalette = palette;
+    if (mainHwnd) {
+        applyDwmWindowFrame(mainHwnd);
+        sweep_window_invalidate();
+    }
+}
+
+extern "C" void sweep_window_set_metrics(SweepUiMetrics metrics) {
+    gMetrics = metrics;
+    gTitlebarHeight = metrics.titlebar_height;
+    sweep_window_invalidate();
+}
+
+extern "C" void sweep_window_set_fonts(const uint8_t* family_utf8, size_t len, float editor_size, float terminal_size,
+                                      float* out_ed_w, float* out_ed_h, float* out_term_w, float* out_term_h) {
+    wchar_t wfam[128] = L"Cascadia Code";
+    if (family_utf8 && len > 0) {
+        int n = MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(family_utf8), static_cast<int>(len), wfam, ARRAYSIZE(wfam) - 1);
+        if (n > 0) wfam[n] = 0;
+    }
+    gRenderer.ui.clearGlyphCache();
+    gRenderer.fonts.setCodeFonts(wfam, editor_size, terminal_size, gEditorCellW, gEditorCellH, gTermCellW, gTermCellH);
+    if (out_ed_w) *out_ed_w = gEditorCellW;
+    if (out_ed_h) *out_ed_h = gEditorCellH;
+    if (out_term_w) *out_term_w = gTermCellW;
+    if (out_term_h) *out_term_h = gTermCellH;
+    sweep_window_invalidate();
+}
+
+extern "C" void sweep_window_schedule_cursor_wake(uint32_t delay_ms) {
+    if (!mainHwnd) return;
+    if (delay_ms == 0) {
+        KillTimer(mainHwnd, kCursorTimerId);
+    } else {
+        SetTimer(mainHwnd, kCursorTimerId, delay_ms, nullptr);
+    }
+}
+
+extern "C" void sweep_window_toast(uint32_t kind, const uint8_t* title, size_t title_len, const uint8_t* msg, size_t msg_len) {
+    gToast.visible = true;
+    gToast.kind = kind;
+    gToast.titleLen = title && title_len ? (title_len < sizeof(gToast.title) ? title_len : sizeof(gToast.title)) : 0;
+    if (gToast.titleLen) memcpy(gToast.title, title, gToast.titleLen);
+    gToast.msgLen = msg && msg_len ? (msg_len < sizeof(gToast.msg) ? msg_len : sizeof(gToast.msg)) : 0;
+    if (gToast.msgLen) memcpy(gToast.msg, msg, gToast.msgLen);
+    gToast.expiresAt = GetTickCount64() + 2600;
+    if (mainHwnd) {
+        SetTimer(mainHwnd, kToastTimerId, 2650, nullptr);
+        sweep_window_invalidate();
+    }
+}
+
+extern "C" void sweep_window_set_caption_layout(float right_reserved_dip, float titlebar_height_dip) {
+    gCaptionReserved = right_reserved_dip;
+    gTitlebarHeight = titlebar_height_dip;
+}
+
+extern "C" void sweep_window_paste_clipboard(void) {
+    uint8_t* utf8 = nullptr;
+    size_t len = 0;
+    if (sweep_clipboard_read(&utf8, &len)) {
+        if (gCallbacks.paste && len > 0) {
+            gCallbacks.paste(gCallbacks.context, utf8, len);
+        }
+        sweep_clipboard_free(utf8);
+    }
+}
+
+extern "C" void sweep_draw_rect(float x, float y, float w, float h, uint32_t rgb, uint8_t alpha) {
+    gRenderer.ui.drawSolid(x, y, x + w, y + h, rgb, alpha);
+}
+
+extern "C" void sweep_draw_rounded_rect(float x, float y, float w, float h, float radius, float stroke, uint32_t rgb, uint8_t alpha) {
+    gRenderer.ui.drawRounded(x, y, x + w, y + h, radius, stroke, rgb, alpha);
+}
+
+extern "C" void sweep_draw_rounded_gradient(float x, float y, float w, float h, float radius, uint32_t top_rgb, uint32_t bot_rgb, uint8_t alpha) {
+    gRenderer.ui.drawRoundedGradient(x, y, x + w, y + h, radius, top_rgb, bot_rgb, alpha);
+}
+
+extern "C" void sweep_draw_line(float x1, float y1, float x2, float y2, float stroke, bool round_caps, uint32_t rgb, uint8_t alpha) {
+    gRenderer.ui.drawLine(x1, y1, x2, y2, stroke, round_caps, rgb, alpha);
+}
+
+extern "C" void sweep_draw_ellipse(float cx, float cy, float rx, float ry, float stroke, uint32_t rgb, uint8_t alpha) {
+    gRenderer.ui.drawEllipse(cx, cy, rx, ry, stroke, rgb, alpha);
+}
+
+extern "C" void sweep_draw_text_ui(float x, float y, float max_w, float h, const uint8_t* utf8, size_t len, uint32_t style_flags, uint32_t rgb, uint8_t alpha) {
+    IDWriteTextFormat* fmt = gRenderer.fonts.uiFont(style_flags);
+    gRenderer.ui.drawText(gRenderer.fonts, fmt, x, y, max_w, h, utf8, len, 0x100u | (style_flags & 15u), false, rgb, alpha);
+}
+
+extern "C" void sweep_draw_text_code(float x, float y, float max_w, float h, const uint8_t* utf8, size_t len, uint32_t style_flags, uint32_t rgb, uint8_t alpha, bool use_terminal_font) {
+    IDWriteTextFormat* fmt = use_terminal_font ? gRenderer.fonts.terminalFont(style_flags) : gRenderer.fonts.editorFont(style_flags);
+    const uint32_t tag = (use_terminal_font ? 0x200u : 0x300u) | (style_flags & 3u);
+    gRenderer.ui.drawText(gRenderer.fonts, fmt, x, y, max_w, h, utf8, len, tag, !use_terminal_font, rgb, alpha);
+}
+
+extern "C" void sweep_push_clip(float x, float y, float w, float h) {
+    gRenderer.pushClip(x, y, x + w, y + h);
+}
+
+extern "C" void sweep_pop_clip(void) {
+    gRenderer.popClip();
+}
