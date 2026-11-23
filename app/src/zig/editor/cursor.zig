@@ -339,6 +339,63 @@ pub const CursorSet = struct {
         try self.addCursor(gpa, .{ .anchor = found_pos, .head = found_pos + needle.len });
         return true;
     }
+
+    pub fn addCursorVertical(self: *CursorSet, gpa: std.mem.Allocator, table: *const PieceTable, delta_lines: isize) !void {
+        const prim = self.primarySelection();
+        const lc = table.offsetToLineCol(prim.head);
+        const total = table.lineCount();
+        const signed = @as(isize, @intCast(lc.line)) + delta_lines;
+        if (signed < 0 or @as(usize, @intCast(signed)) >= total) return;
+        const target_line: usize = @intCast(signed);
+        const target_col = prim.preferred_col orelse lc.col;
+        const range = table.lineRange(target_line);
+        const off = clampUtf8Boundary(table, range.start + @min(target_col, range.end - range.start));
+        try self.addCursor(gpa, .{ .anchor = off, .head = off, .preferred_col = target_col });
+    }
+
+    pub fn selectLines(self: *CursorSet, gpa: std.mem.Allocator, table: *const PieceTable) !void {
+        const prim = self.primarySelection();
+        const start_line = table.offsetToLineCol(prim.start()).line;
+        var end_line = table.offsetToLineCol(prim.end()).line;
+        const end_r = table.lineRange(end_line);
+        // If already ending at start of next line (after EOL), extend by 1 line cleanly.
+        if (!prim.isEmpty() and prim.end() == end_r.start and end_line > start_line) {
+            // already covers through previous line's EOL; add current line
+            end_line = @min(end_line, table.lineCount() - 1);
+        }
+        const s = table.lineRange(start_line).start;
+        const e = table.lineRange(end_line).end_with_eol;
+        try self.setSingle(gpa, .{ .anchor = s, .head = e });
+    }
+
+    pub fn selectAllOccurrences(self: *CursorSet, gpa: std.mem.Allocator, table: *const PieceTable) !usize {
+        if (self.primarySelection().isEmpty()) {
+            if (!try self.selectNextOccurrence(gpa, table)) return 0;
+        }
+        const prim = self.primarySelection();
+        const needle = try table.copyRangeAlloc(gpa, prim.start(), prim.end());
+        defer gpa.free(needle);
+        if (needle.len == 0) return 0;
+
+        const haystack = try table.toOwnedBytes(gpa);
+        defer gpa.free(haystack);
+
+        self.items.clearRetainingCapacity();
+        var pos: usize = 0;
+        var primary_idx: usize = 0;
+        while (std.mem.indexOfPos(u8, haystack, pos, needle)) |found| {
+            if (found == prim.start()) primary_idx = self.items.items.len;
+            try self.items.append(gpa, .{ .anchor = found, .head = found + needle.len });
+            pos = found + needle.len;
+        }
+        if (self.items.items.len == 0) {
+            try self.items.append(gpa, prim);
+            self.primary = 0;
+            return 0;
+        }
+        self.primary = primary_idx;
+        return self.items.items.len;
+    }
 };
 
 pub fn isWordByte(b: u8) bool {
