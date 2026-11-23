@@ -126,6 +126,7 @@ void releaseGdiResources();
 void rebuildGdiResources();
 
 void closeDialogWindow(bool restoreFocus);
+void acceptCurrentDialog();
 void notifyEvent(uint32_t ev, uint32_t value = 0, const wchar_t* t1 = nullptr, const wchar_t* t2 = nullptr);
 void computeDialogBounds(RECT& outRect);
 

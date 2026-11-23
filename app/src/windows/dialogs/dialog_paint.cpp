@@ -72,25 +72,57 @@ static void drawControlFrame(HDC dc, HWND hwnd, COLORREF fill, COLORREF border) 
 
 void paintDialogBackground(HDC dc, RECT client) {
     const COLORREF bg = surfaceBg();
-    HBRUSH fill = CreateSolidBrush(bg);
-    FillRect(dc, &client, fill);
-    DeleteObject(fill);
-
     const COLORREF border = toColorRef(state.palette.border);
     const COLORREF ink = toColorRef(state.palette.text_primary);
     const COLORREF muted = toColorRef(state.palette.text_muted);
 
+    HBRUSH fill = CreateSolidBrush(bg);
+    FillRect(dc, &client, fill);
+    DeleteObject(fill);
+    fillRoundedRect(dc, client, bg, border, static_cast<float>(px(10)));
+
     SetBkMode(dc, TRANSPARENT);
 
     if (state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN || state.kind == SWEEP_DIALOG_QUICK_INPUT) {
-        // Rex-style neutral input frame and divider
-        const COLORREF inputBorder = blendColor(surfaceBg(), toColorRef(state.palette.text_primary), state.palette.is_dark ? 0.16f : 0.14f);
-        drawControlFrame(dc, GetDlgItem(state.window, idQuery), fieldBg(), inputBorder);
+        const COLORREF inputBorder = blendColor(surfaceBg(), ink, state.palette.is_dark ? 0.16f : 0.14f);
         if (state.kind != SWEEP_DIALOG_QUICK_INPUT) {
-            RECT div = { px(14), px(62), client.right - px(14), px(63) };
+            RECT searchBox = { px(12), px(12), client.right - px(12), px(52) };
+            fillRoundedRect(dc, searchBox, fieldBg(), inputBorder, static_cast<float>(px(7)));
+            {
+                Gdiplus::Graphics g(dc);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                Gdiplus::Pen pen(Gdiplus::Color(255, GetRValue(muted), GetGValue(muted), GetBValue(muted)), state.scale * 1.45f);
+                pen.SetStartCap(Gdiplus::LineCapRound);
+                pen.SetEndCap(Gdiplus::LineCapRound);
+                g.DrawEllipse(&pen, static_cast<float>(px(23)), static_cast<float>(px(24)), static_cast<float>(px(11)), static_cast<float>(px(11)));
+                g.DrawLine(&pen, static_cast<float>(px(32)), static_cast<float>(px(33)), static_cast<float>(px(37)), static_cast<float>(px(38)));
+            }
+            RECT div = { px(12), px(59), client.right - px(12), px(60) };
             HBRUSH db = CreateSolidBrush(border);
             FillRect(dc, &div, db);
             DeleteObject(db);
+
+            if (state.visibleCount == 0) {
+                RECT emptyRc = { px(20), px(78), client.right - px(20), px(124) };
+                HGDIOBJ o = SelectObject(dc, state.font);
+                SetTextColor(dc, muted);
+                DrawTextW(dc, L"No matching results", -1, &emptyRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(dc, o);
+            }
+
+            RECT fRule = { px(14), client.bottom - px(38), client.right - px(14), client.bottom - px(37) };
+            HBRUSH fb = CreateSolidBrush(border);
+            FillRect(dc, &fRule, fb);
+            DeleteObject(fb);
+
+            RECT footRc = { px(18), client.bottom - px(34), client.right - px(18), client.bottom - px(6) };
+            HGDIOBJ o = SelectObject(dc, state.smallFont);
+            SetTextColor(dc, muted);
+            DrawTextW(dc, L"\u2191 \u2193  Navigate", -1, &footRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            DrawTextW(dc, L"Enter  Select     Esc  Close", -1, &footRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(dc, o);
+        } else {
+            drawControlFrame(dc, GetDlgItem(state.window, idQuery), fieldBg(), inputBorder);
         }
         return;
     }
@@ -220,23 +252,63 @@ static void drawListItemRow(const DRAWITEMSTRUCT& dis) {
     textRc.right -= px(14);
 
     if (item.detail[0]) {
-        // Measure detail width for right-aligned shortcut/path
         HGDIOBJ old = SelectObject(dis.hDC, state.smallFont);
         RECT dMeas = { 0, 0, px(240), bgRc.bottom - bgRc.top };
         DrawTextW(dis.hDC, item.detail, -1, &dMeas, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-        int detailW = dMeas.right - dMeas.left + px(14);
+        const bool keycap = (state.kind == SWEEP_DIALOG_COMMAND_PALETTE);
+        const int detailW = dMeas.right - dMeas.left + px(keycap ? 20 : 14);
 
         RECT labelRc = textRc;
         labelRc.right -= detailW;
-        SelectObject(dis.hDC, selected ? state.boldFont : state.font);
-        SetTextColor(dis.hDC, ink);
-        DrawTextW(dis.hDC, item.label, -1, &labelRc, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-        RECT detailRc = textRc;
-        detailRc.left = labelRc.right + px(6);
-        SelectObject(dis.hDC, state.smallFont);
-        SetTextColor(dis.hDC, muted);
-        DrawTextW(dis.hDC, item.detail, -1, &detailRc, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS | DT_NOPREFIX);
+        const wchar_t* colon = keycap ? wcsstr(item.label, L": ") : nullptr;
+        if (colon && colon > item.label && (colon - item.label) < 28) {
+            wchar_t prefix[36] = {};
+            const size_t catLen = static_cast<size_t>(colon - item.label);
+            memcpy(prefix, item.label, catLen * sizeof(wchar_t));
+            wcscpy(prefix + catLen, L"  \u203A  ");
+            SelectObject(dis.hDC, state.font);
+            RECT catCalc = labelRc;
+            DrawTextW(dis.hDC, prefix, -1, &catCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            const int catW = catCalc.right - catCalc.left;
+            if (labelRc.left + catW + px(40) < labelRc.right) {
+                RECT catRc = labelRc;
+                catRc.right = catRc.left + catW;
+                SetTextColor(dis.hDC, muted);
+                DrawTextW(dis.hDC, prefix, -1, &catRc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+
+                RECT actRc = labelRc;
+                actRc.left += catW;
+                SelectObject(dis.hDC, selected ? state.boldFont : state.font);
+                SetTextColor(dis.hDC, ink);
+                DrawTextW(dis.hDC, colon + 2, -1, &actRc, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            } else {
+                SelectObject(dis.hDC, selected ? state.boldFont : state.font);
+                SetTextColor(dis.hDC, ink);
+                DrawTextW(dis.hDC, item.label, -1, &labelRc, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            }
+        } else {
+            SelectObject(dis.hDC, selected ? state.boldFont : state.font);
+            SetTextColor(dis.hDC, ink);
+            DrawTextW(dis.hDC, item.label, -1, &labelRc, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
+
+        if (keycap) {
+            const int midY = (bgRc.top + bgRc.bottom) / 2;
+            RECT pillRc = { textRc.right - (dMeas.right - dMeas.left + px(14)), midY - px(10), textRc.right, midY + px(10) };
+            const COLORREF pillFill = selected ? blendColor(selectionBg(), fieldBg(), 0.55f) : fieldBg();
+            const COLORREF pillBorder = toColorRef(state.palette.border);
+            fillRoundedRect(dis.hDC, pillRc, pillFill, pillBorder, static_cast<float>(px(5)));
+            SelectObject(dis.hDC, state.smallFont);
+            SetTextColor(dis.hDC, selected ? ink : muted);
+            DrawTextW(dis.hDC, item.detail, -1, &pillRc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        } else {
+            RECT detailRc = textRc;
+            detailRc.left = labelRc.right + px(6);
+            SelectObject(dis.hDC, state.smallFont);
+            SetTextColor(dis.hDC, muted);
+            DrawTextW(dis.hDC, item.detail, -1, &detailRc, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
         SelectObject(dis.hDC, old);
     } else {
         HGDIOBJ old = SelectObject(dis.hDC, selected ? state.boldFont : state.font);
@@ -365,10 +437,31 @@ static void drawButtonItem(const DRAWITEMSTRUCT& dis) {
     SelectObject(dis.hDC, old);
 }
 
+static void drawComboItem(const DRAWITEMSTRUCT& dis) {
+    RECT rc = dis.rcItem;
+    const bool selected = (dis.itemState & ODS_SELECTED) != 0;
+    const COLORREF fill = selected ? selectionBg() : fieldBg();
+    HBRUSH fb = CreateSolidBrush(fill);
+    FillRect(dis.hDC, &rc, fb);
+    DeleteObject(fb);
+    if (dis.itemID == static_cast<UINT>(-1)) return;
+    wchar_t text[256] = {};
+    SendMessageW(dis.hwndItem, CB_GETLBTEXT, dis.itemID, reinterpret_cast<LPARAM>(text));
+    rc.left += px(10);
+    rc.right -= px(10);
+    SetBkMode(dis.hDC, TRANSPARENT);
+    SetTextColor(dis.hDC, toColorRef(state.palette.text_primary));
+    HGDIOBJ old = SelectObject(dis.hDC, state.font);
+    DrawTextW(dis.hDC, text, -1, &rc, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(dis.hDC, old);
+}
+
 void drawOwnerItem(const DRAWITEMSTRUCT& dis) {
     if (dis.CtlType == ODT_LISTBOX) {
         if (dis.CtlID == idThemeGrid) drawThemeCardItem(dis);
         else drawListItemRow(dis);
+    } else if (dis.CtlType == ODT_COMBOBOX) {
+        drawComboItem(dis);
     } else if (dis.CtlType == ODT_BUTTON) {
         drawButtonItem(dis);
     }

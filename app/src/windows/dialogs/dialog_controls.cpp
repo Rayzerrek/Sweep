@@ -1,6 +1,7 @@
 #include "dialog_internal.h"
 #include <uxtheme.h>
 #include <stdio.h>
+#include <wctype.h>
 
 namespace sweep::dialog {
 
@@ -10,45 +11,40 @@ static void setDarkScrollTheme(HWND ctrl) {
 
 static LRESULT CALLBACK editSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
     if (msg == WM_KEYDOWN) {
+        if (wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+            SendMessageW(hwnd, EM_SETSEL, 0, -1);
+            return 0;
+        }
         if (wp == VK_ESCAPE) {
             closeDialogWindow(true);
             notifyEvent(SWEEP_DIALOG_EV_CANCEL);
             return 0;
         }
         if (wp == VK_RETURN) {
-            if (state.kind == SWEEP_DIALOG_FIND_REPLACE) {
-                wchar_t q[512] = {};
-                wchar_t r[512] = {};
-                GetWindowTextW(GetDlgItem(state.window, idQuery), q, ARRAYSIZE(q));
-                GetWindowTextW(GetDlgItem(state.window, idReplace), r, ARRAYSIZE(r));
-                const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-                notifyEvent(shift ? SWEEP_DIALOG_EV_FIND_PREV : SWEEP_DIALOG_EV_FIND_NEXT, 0, q, r);
-                return 0;
-            }
-            if (state.kind == SWEEP_DIALOG_QUICK_INPUT) {
-                wchar_t q[512] = {};
-                GetWindowTextW(hwnd, q, ARRAYSIZE(q));
-                closeDialogWindow(true);
-                notifyEvent(SWEEP_DIALOG_EV_CHOOSE, 0, q, nullptr);
-                return 0;
-            }
-            HWND list = GetDlgItem(state.window, idList);
-            if (list) {
-                int sel = static_cast<int>(SendMessageW(list, LB_GETCURSEL, 0, 0));
-                if (sel >= 0 && static_cast<size_t>(sel) < state.visibleCount) {
-                    const uint32_t val = state.items[state.visibleIndices[sel]].value;
-                    wchar_t q[512] = {};
-                    GetWindowTextW(hwnd, q, ARRAYSIZE(q));
-                    closeDialogWindow(true);
-                    notifyEvent(SWEEP_DIALOG_EV_CHOOSE, val, q, nullptr);
-                }
-            }
+            acceptCurrentDialog();
             return 0;
         }
         if (state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN) {
             HWND list = GetDlgItem(state.window, idList);
             if (list && navigateListFromEdit(list, wp)) return 0;
         }
+    }
+    if (msg == WM_CHAR && wp == 127) {
+        // Ctrl+Backspace deletes the preceding word cleanly instead of inserting DEL box.
+        DWORD start = 0, end = 0;
+        SendMessageW(hwnd, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+        if (start == end && start > 0) {
+            wchar_t text[1024] = {};
+            const int length = GetWindowTextW(hwnd, text, ARRAYSIZE(text));
+            if (start > static_cast<DWORD>(length)) start = static_cast<DWORD>(length);
+            while (start > 0 && iswspace(text[start - 1])) --start;
+            while (start > 0 && !iswspace(text[start - 1])) --start;
+        }
+        if (start != end) {
+            SendMessageW(hwnd, EM_SETSEL, start, end);
+            SendMessageW(hwnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L""));
+        }
+        return 0;
     }
     if (msg == WM_CHAR && (wp == '\r' || wp == '\n' || wp == 27)) {
         return 0; // suppress system beep
@@ -90,20 +86,105 @@ static LRESULT CALLBACK listSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             }
         }
     } else if (msg == WM_LBUTTONUP && (state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN)) {
-        const LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
-        const int sel = static_cast<int>(SendMessageW(hwnd, LB_GETCURSEL, 0, 0));
-        if (sel >= 0 && static_cast<size_t>(sel) < state.visibleCount) {
-            const uint32_t val = state.items[state.visibleIndices[sel]].value;
-            wchar_t q[512] = {};
-            if (HWND qEdit = GetDlgItem(state.window, idQuery)) {
-                GetWindowTextW(qEdit, q, ARRAYSIZE(q));
-            }
-            closeDialogWindow(true);
-            notifyEvent(SWEEP_DIALOG_EV_CHOOSE, val, q, nullptr);
+        const int x = static_cast<int>(static_cast<short>(LOWORD(lp)));
+        const int y = static_cast<int>(static_cast<short>(HIWORD(lp)));
+        const LRESULT res = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, MAKELPARAM(x, y));
+        const int hitIdx = (HIWORD(res) == 0) ? static_cast<int>(LOWORD(res)) : -1;
+        if (hitIdx >= 0 && static_cast<size_t>(hitIdx) < state.visibleCount) {
+            SendMessageW(hwnd, LB_SETCURSEL, hitIdx, 0);
+            acceptCurrentDialog();
+            return 0;
         }
-        return r;
     }
     return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+static LRESULT CALLBACK themedComboProc(HWND ctrl, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT || msg == WM_PRINTCLIENT) {
+        PAINTSTRUCT ps = {};
+        HDC dc = (msg == WM_PAINT) ? BeginPaint(ctrl, &ps) : reinterpret_cast<HDC>(wp);
+        if (dc) {
+            RECT bounds = {};
+            GetClientRect(ctrl, &bounds);
+            HDC memDc = CreateCompatibleDC(dc);
+            HBITMAP bmp = memDc ? CreateCompatibleBitmap(dc, bounds.right, bounds.bottom) : nullptr;
+            HGDIOBJ prev = bmp ? SelectObject(memDc, bmp) : nullptr;
+            HDC target = bmp ? memDc : dc;
+
+            HBRUSH bgBrush = CreateSolidBrush(cardBg());
+            FillRect(target, &bounds, bgBrush);
+            DeleteObject(bgBrush);
+
+            RECT field = bounds;
+            InflateRect(&field, -1, -1);
+            const COLORREF ink = toColorRef(state.palette.text_primary);
+            const COLORREF muted = toColorRef(state.palette.text_muted);
+            const COLORREF stroke = (GetFocus() == ctrl)
+                ? blendColor(fieldBg(), ink, 0.28f)
+                : toColorRef(state.palette.border);
+
+            {
+                Gdiplus::Graphics g(target);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                const float x = static_cast<float>(field.left) + 0.5f;
+                const float y = static_cast<float>(field.top) + 0.5f;
+                const float w = static_cast<float>(field.right - field.left) - 1.0f;
+                const float h = static_cast<float>(field.bottom - field.top) - 1.0f;
+                const float d = static_cast<float>(px(12));
+                Gdiplus::GraphicsPath path;
+                path.AddArc(x, y, d, d, 180.0f, 90.0f);
+                path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+                path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
+                path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
+                path.CloseFigure();
+                const COLORREF fb = fieldBg();
+                Gdiplus::SolidBrush fillB(Gdiplus::Color(255, GetRValue(fb), GetGValue(fb), GetBValue(fb)));
+                g.FillPath(&fillB, &path);
+                Gdiplus::Pen borderP(Gdiplus::Color(255, GetRValue(stroke), GetGValue(stroke), GetBValue(stroke)), 1.0f);
+                g.DrawPath(&borderP, &path);
+
+                const float cx = static_cast<float>(field.right - px(14));
+                const float cy = (field.top + field.bottom) * 0.5f;
+                const float s = state.scale;
+                Gdiplus::Pen chevP(Gdiplus::Color(255, GetRValue(muted), GetGValue(muted), GetBValue(muted)), 1.25f * s);
+                chevP.SetStartCap(Gdiplus::LineCapRound);
+                chevP.SetEndCap(Gdiplus::LineCapRound);
+                chevP.SetLineJoin(Gdiplus::LineJoinRound);
+                Gdiplus::PointF pts[3] = {
+                    Gdiplus::PointF(cx - 3.5f * s, cy - 1.5f * s),
+                    Gdiplus::PointF(cx, cy + 2.0f * s),
+                    Gdiplus::PointF(cx + 3.5f * s, cy - 1.5f * s),
+                };
+                g.DrawLines(&chevP, pts, 3);
+            }
+
+            wchar_t text[256] = {};
+            GetWindowTextW(ctrl, text, ARRAYSIZE(text));
+            RECT label = field;
+            label.left += px(10);
+            label.right -= px(26);
+            SetBkMode(target, TRANSPARENT);
+            SetTextColor(target, ink);
+            HGDIOBJ oldF = SelectObject(target, state.font);
+            DrawTextW(target, text, -1, &label, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SelectObject(target, oldF);
+
+            if (bmp) {
+                BitBlt(dc, 0, 0, bounds.right, bounds.bottom, memDc, 0, 0, SRCCOPY);
+                SelectObject(memDc, prev);
+                DeleteObject(bmp);
+            }
+            if (memDc) DeleteDC(memDc);
+        }
+        if (msg == WM_PAINT) EndPaint(ctrl, &ps);
+        return 0;
+    }
+    const LRESULT res = DefSubclassProc(ctrl, msg, wp, lp);
+    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == CB_SETCURSEL) {
+        InvalidateRect(ctrl, nullptr, FALSE);
+    }
+    return res;
 }
 
 static HWND makeEdit(int id, const wchar_t* text, const wchar_t* placeholder, bool numberOnly = false) {
@@ -134,11 +215,15 @@ static HWND makeLabel(int id, const wchar_t* text) {
 }
 
 static HWND makeCombo(int id) {
-    HWND h = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+    HWND h = CreateWindowExW(0, L"COMBOBOX", L"",
+                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL,
                              0, 0, 10, 10, state.window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
     if (h) {
         SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(state.font), TRUE);
         setDarkScrollTheme(h);
+        SendMessageW(h, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), px(26));
+        SendMessageW(h, CB_SETITEMHEIGHT, 0, px(28));
+        SetWindowSubclass(h, themedComboProc, 3, 0);
     }
     return h;
 }
@@ -292,8 +377,8 @@ void layoutDialogControls() {
     };
 
     if (state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN) {
-        place(idQuery, px(20), px(20), w - px(40), px(26));
-        place(idList, px(14), px(72), w - px(28), h - px(84));
+        place(idQuery, px(44), px(21), w - px(64), px(22));
+        place(idList, px(12), px(66), w - px(24), h - px(108));
     } else if (state.kind == SWEEP_DIALOG_QUICK_INPUT) {
         place(idTitle, px(20), px(14), w - px(40), px(20));
         place(idQuery, px(20), px(46), w - px(40), px(26));
