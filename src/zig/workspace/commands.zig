@@ -1,0 +1,97 @@
+const std = @import("std");
+
+pub const CommandId = enum(u32) {
+    new_file = 1,
+    open_file = 2,
+    open_folder = 3,
+    save_file = 4,
+    save_file_as = 5,
+    close_tab = 6,
+    quick_open = 7,
+    goto_line = 8,
+    find = 9,
+    find_replace = 10,
+    toggle_sidebar = 11,
+    toggle_terminal = 12,
+    split_editor_right = 13,
+    split_editor_down = 14,
+    split_terminal = 15,
+    toggle_zoom_pane = 16,
+    theme_studio = 17,
+    open_settings = 18,
+    density_compact = 19,
+    density_comfortable = 20,
+    density_spacious = 21,
+    toggle_line_numbers = 22,
+    toggle_cursor_blink = 23,
+    toggle_minimap = 24,
+    select_next_occurrence = 25,
+    toggle_line_comment = 26,
+    move_line_up = 27,
+    move_line_down = 28,
+    duplicate_line = 29,
+    delete_line = 30,
+    undo = 31,
+    redo = 32,
+    zoom_in = 33,
+    zoom_out = 34,
+    zoom_reset = 35,
+    next_tab = 36,
+    prev_tab = 37,
+    close_pane = 38,
+};
+
+pub const CommandDef = struct {
+    id: CommandId,
+    label: []const u8,
+    shortcut: []const u8,
+};
+
+pub const catalog = [_]CommandDef{
+    .{ .id = .new_file, .label = "File: New File", .shortcut = "Ctrl+N" },
+    .{ .id = .open_file, .label = "File: Open File...", .shortcut = "Ctrl+O" },
+    .{ .id = .open_folder, .label = "File: Open Folder...", .shortcut = "Ctrl+Shift+O" },
+    .{ .id = .save_file, .label = "File: Save", .shortcut = "Ctrl+S" },
+    .{ .id = .save_file_as, .label = "File: Save As...", .shortcut = "Ctrl+Shift+S" },
+    .{ .id = .close_tab, .label = "File: Close Tab", .shortcut = "Ctrl+W" },
+    .{ .id = .quick_open, .label = "Go: Quick Open File...", .shortcut = "Ctrl+P" },
+    .{ .id = .goto_line, .label = "Go: Go to Line...", .shortcut = "Ctrl+G" },
+    .{ .id = .find, .label = "Search: Find", .shortcut = "Ctrl+F" },
+    .{ .id = .find_replace, .label = "Search: Find and Replace", .shortcut = "Ctrl+H" },
+    .{ .id = .toggle_sidebar, .label = "View: Toggle Sidebar", .shortcut = "Ctrl+B" },
+    .{ .id = .toggle_terminal, .label = "Terminal: Toggle Integrated Terminal", .shortcut = "Ctrl+`" },
+    .{ .id = .split_terminal, .label = "Terminal: New Terminal Split", .shortcut = "Ctrl+Shift+`" },
+    .{ .id = .split_editor_right, .label = "View: Split Editor Right", .shortcut = "Ctrl+\\" },
+    .{ .id = .split_editor_down, .label = "View: Split Editor Down", .shortcut = "Ctrl+Shift+\\" },
+    .{ .id = .toggle_zoom_pane, .label = "View: Toggle Pane Zoom", .shortcut = "Ctrl+Shift+E" },
+    .{ .id = .close_pane, .label = "View: Close Active Pane", .shortcut = "" },
+    .{ .id = .next_tab, .label = "View: Next Tab", .shortcut = "Ctrl+Tab" },
+    .{ .id = .prev_tab, .label = "View: Previous Tab", .shortcut = "Ctrl+Shift+Tab" },
+    .{ .id = .theme_studio, .label = "Preferences: Theme Studio...", .shortcut = "Ctrl+Shift+M" },
+    .{ .id = .open_settings, .label = "Preferences: Settings...", .shortcut = "Ctrl+," },
+    .{ .id = .density_compact, .label = "View: Density - Compact", .shortcut = "" },
+    .{ .id = .density_comfortable, .label = "View: Density - Comfortable", .shortcut = "" },
+    .{ .id = .density_spacious, .label = "View: Density - Spacious", .shortcut = "" },
+    .{ .id = .toggle_line_numbers, .label = "View: Toggle Line Numbers", .shortcut = "" },
+    .{ .id = .toggle_cursor_blink, .label = "View: Toggle Cursor Blink", .shortcut = "" },
+    .{ .id = .toggle_minimap, .label = "View: Toggle Minimap", .shortcut = "" },
+    .{ .id = .select_next_occurrence, .label = "Selection: Add Next Occurrence", .shortcut = "Ctrl+D" },
+    .{ .id = .toggle_line_comment, .label = "Edit: Toggle Line Comment", .shortcut = "Ctrl+/" },
+    .{ .id = .move_line_up, .label = "Edit: Move Line Up", .shortcut = "Alt+Up" },
+    .{ .id = .move_line_down, .label = "Edit: Move Line Down", .shortcut = "Alt+Down" },
+    .{ .id = .duplicate_line, .label = "Edit: Duplicate Line", .shortcut = "Ctrl+Shift+D" },
+    .{ .id = .delete_line, .label = "Edit: Delete Line", .shortcut = "Ctrl+Shift+K" },
+    .{ .id = .undo, .label = "Edit: Undo", .shortcut = "Ctrl+Z" },
+    .{ .id = .redo, .label = "Edit: Redo", .shortcut = "Ctrl+Y" },
+    .{ .id = .zoom_in, .label = "View: Zoom In", .shortcut = "Ctrl+=" },
+    .{ .id = .zoom_out, .label = "View: Zoom Out", .shortcut = "Ctrl+-" },
+    .{ .id = .zoom_reset, .label = "View: Reset Font Zoom", .shortcut = "Ctrl+0" },
+};
+
+test "command catalog has unique ids" {
+    for (catalog, 0..) |a, i| {
+        for (catalog[i + 1 ..]) |b| {
+            try std.testing.expect(a.id != b.id);
+        }
+    }
+}

@@ -7,4 +7,10 @@ test {
     _ = @import("editor/syntax.zig");
     _ = @import("editor/search.zig");
     _ = @import("editor/document.zig");
+    _ = @import("workspace/fuzzy.zig");
+    _ = @import("workspace/theme.zig");
+    _ = @import("workspace/settings.zig");
+    _ = @import("workspace/commands.zig");
+    _ = @import("workspace/file_tree.zig");
+    _ = @import("workspace/pane_tree.zig");
 }
