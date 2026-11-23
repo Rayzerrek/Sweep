@@ -1,0 +1,85 @@
+const std = @import("std");
+pub const c = @import("sweep_platform");
+
+pub const Rect = c.SweepRect;
+pub const ChromePalette = c.SweepChromePalette;
+pub const UiMetrics = c.SweepUiMetrics;
+pub const DialogItem = c.SweepDialogItem;
+pub const DialogRequest = c.SweepDialogRequest;
+pub const UserSettings = c.SweepUserSettings;
+pub const WindowCallbacks = c.SweepWindowCallbacks;
+pub const Pty = c.SweepPty;
+pub const DirEntry = c.SweepDirEntry;
+
+pub fn text(slice: []const u8) c.SweepText {
+    return .{
+        .bytes = if (slice.len > 0) slice.ptr else null,
+        .length = slice.len,
+    };
+}
+
+pub fn tickMs() i64 {
+    return @intCast(c.sweep_tick_ms());
+}
+
+pub fn readFileAlloc(gpa: std.mem.Allocator, path: []const u8) ![]u8 {
+    var ptr: ?[*]u8 = null;
+    var len: usize = 0;
+    if (!c.sweep_read_file(path.ptr, path.len, @ptrCast(&ptr), &len)) {
+        return error.FileOpenFailed;
+    }
+    defer c.sweep_free_buffer(ptr);
+    if (len == 0 or ptr == null) return gpa.alloc(u8, 0);
+    return gpa.dupe(u8, ptr.?[0..len]);
+}
+
+pub fn writeFile(path: []const u8, bytes: []const u8) !void {
+    const data_ptr: [*c]const u8 = if (bytes.len > 0) bytes.ptr else null;
+    if (!c.sweep_write_file(path.ptr, path.len, data_ptr, bytes.len)) {
+        return error.FileWriteFailed;
+    }
+}
+
+pub fn readClipboardAlloc(gpa: std.mem.Allocator) ?[]u8 {
+    var ptr: ?[*]u8 = null;
+    var len: usize = 0;
+    if (!c.sweep_clipboard_read(@ptrCast(&ptr), &len)) return null;
+    defer c.sweep_clipboard_free(ptr);
+    if (len == 0 or ptr == null) return null;
+    return gpa.dupe(u8, ptr.?[0..len]) catch null;
+}
+
+pub fn writeClipboard(bytes: []const u8) void {
+    const data_ptr: [*c]const u8 = if (bytes.len > 0) bytes.ptr else null;
+    _ = c.sweep_clipboard_write(data_ptr, bytes.len);
+}
+
+pub fn drawRect(x: f32, y: f32, w: f32, h: f32, rgb: u32, alpha: u8) void {
+    c.sweep_draw_rect(x, y, w, h, rgb, alpha);
+}
+
+pub fn drawRoundedRect(x: f32, y: f32, w: f32, h: f32, radius: f32, stroke: f32, rgb: u32, alpha: u8) void {
+    c.sweep_draw_rounded_rect(x, y, w, h, radius, stroke, rgb, alpha);
+}
+
+pub fn drawLine(x1: f32, y1: f32, x2: f32, y2: f32, stroke: f32, round_caps: bool, rgb: u32, alpha: u8) void {
+    c.sweep_draw_line(x1, y1, x2, y2, stroke, round_caps, rgb, alpha);
+}
+
+pub fn drawTextUi(x: f32, y: f32, max_w: f32, h: f32, utf8: []const u8, style_flags: u32, rgb: u32, alpha: u8) void {
+    if (utf8.len == 0) return;
+    c.sweep_draw_text_ui(x, y, max_w, h, utf8.ptr, utf8.len, style_flags, rgb, alpha);
+}
+
+pub fn drawTextCode(x: f32, y: f32, max_w: f32, h: f32, utf8: []const u8, style_flags: u32, rgb: u32, alpha: u8, use_terminal_font: bool) void {
+    if (utf8.len == 0) return;
+    c.sweep_draw_text_code(x, y, max_w, h, utf8.ptr, utf8.len, style_flags, rgb, alpha, use_terminal_font);
+}
+
+pub fn pushClip(x: f32, y: f32, w: f32, h: f32) void {
+    c.sweep_push_clip(x, y, w, h);
+}
+
+pub fn popClip() void {
+    c.sweep_pop_clip();
+}
