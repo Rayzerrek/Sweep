@@ -178,6 +178,8 @@ void sweep_window_set_fonts(const uint8_t* family_utf8, size_t len, float editor
 void sweep_window_schedule_cursor_wake(uint32_t delay_ms);
 void sweep_window_toast(uint32_t kind, const uint8_t* title, size_t title_len, const uint8_t* msg, size_t msg_len);
 void sweep_window_set_caption_layout(float right_reserved_dip, float titlebar_height_dip);
+void sweep_window_set_caption_drag_region(float drag_start_x_dip, float right_reserved_dip, float titlebar_height_dip);
+bool sweep_animations_enabled(void);
 
 // Immediate GPU drawing during paint callback
 void sweep_draw_rect(float x, float y, float w, float h, uint32_t rgb, uint8_t alpha);
@@ -212,6 +214,11 @@ void sweep_free_buffer(uint8_t* ptr);
 bool sweep_write_file(const uint8_t* path_utf8, size_t path_len, const uint8_t* bytes, size_t len);
 bool sweep_path_is_dir(const uint8_t* path_utf8, size_t path_len);
 bool sweep_path_exists(const uint8_t* path_utf8, size_t path_len);
+bool sweep_create_dir(const uint8_t* path_utf8, size_t path_len);
+bool sweep_rename_path(const uint8_t* old_utf8, size_t old_len, const uint8_t* new_utf8, size_t new_len);
+bool sweep_delete_path(const uint8_t* path_utf8, size_t path_len);
+bool sweep_reveal_in_explorer(const uint8_t* path_utf8, size_t path_len);
+uint32_t sweep_sidebar_context_menu(float x_dip, float y_dip, bool has_target, bool is_dir, bool is_dark);
 bool sweep_list_dir(const uint8_t* dir_utf8, size_t dir_len, SweepDirEntry** out_entries, size_t* out_count);
 void sweep_free_dir_entries(SweepDirEntry* entries, size_t count);
 bool sweep_current_dir(uint8_t* out_utf8, size_t cap, size_t* out_len);
