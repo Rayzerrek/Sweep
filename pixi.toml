@@ -1,0 +1,16 @@
+[workspace]
+authors = ["kacper"]
+channels = ["conda-forge"]
+name = "Sweep"
+platforms = ["win-64"]
+version = "0.1.0"
+
+[tasks]
+fmt-check = "zig fmt --check build.zig src"
+build = "zig build"
+test-core = "zig build test-core"
+test = "zig build test"
+run = "zig build run"
+
+[dependencies]
+zig = "==0.17.1"
