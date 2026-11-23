@@ -21,6 +21,39 @@ pub fn tickMs() i64 {
     return @intCast(c.sweep_tick_ms());
 }
 
+extern "kernel32" fn GetFullPathNameW(path: [*:0]const u16, cap: u32, out: [*]u16, part: ?*?[*]u16) callconv(.winapi) u32;
+
+pub fn absolutePath(gpa: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
+    const wide = try std.unicode.utf8ToUtf16LeAllocZ(gpa, path);
+    defer gpa.free(wide);
+    var small: [1024]u16 = undefined;
+    const needed = GetFullPathNameW(wide, small.len, &small, null);
+    if (needed == 0) return error.InvalidPath;
+    if (needed < small.len) return decodeAbsolute(gpa, small[0..needed]);
+    const long = try gpa.alloc(u16, needed);
+    defer gpa.free(long);
+    const written = GetFullPathNameW(wide, needed, long.ptr, null);
+    if (written == 0 or written >= needed) return error.InvalidPath;
+    return decodeAbsolute(gpa, long[0..written]);
+}
+
+fn decodeAbsolute(gpa: std.mem.Allocator, wide: []const u16) ![]u8 {
+    const raw = try std.unicode.utf16LeToUtf8Alloc(gpa, wide);
+    if (std.ascii.startsWithIgnoreCase(raw, "\\\\?\\UNC\\")) {
+        defer gpa.free(raw);
+        return std.mem.concat(gpa, u8, &.{ "\\\\", raw[8..] });
+    }
+    if (std.mem.startsWith(u8, raw, "\\\\?\\") and raw.len > 5 and raw[5] == ':') {
+        defer gpa.free(raw);
+        return gpa.dupe(u8, raw[4..]);
+    }
+    for (raw) |*byte| {
+        if (byte.* == '/') byte.* = '\\';
+    }
+    return raw;
+}
+
 pub fn readFileAlloc(gpa: std.mem.Allocator, path: []const u8) ![]u8 {
     var ptr: ?[*]u8 = null;
     var len: usize = 0;

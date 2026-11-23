@@ -8,6 +8,7 @@ test {
     _ = @import("editor/search.zig");
     _ = @import("editor/document.zig");
     _ = @import("app/lsp.zig");
+    _ = @import("app/session.zig");
     _ = @import("workspace/fuzzy.zig");
     _ = @import("workspace/theme.zig");
     _ = @import("workspace/settings.zig");

@@ -445,9 +445,11 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const float scale = gDpi / 96.0f;
             gClientW = static_cast<float>(pw) / scale;
             gClientH = static_cast<float>(ph) / scale;
-            if (gRenderer.ready()) gRenderer.resize(pw, ph, gDpi);
-            if (gCallbacks.resize) {
-                gCallbacks.resize(gCallbacks.context, gClientW, gClientH, gDpi, gEditorCellW, gEditorCellH, gTermCellW, gTermCellH);
+            if (gRenderer.ready()) {
+                gRenderer.resize(pw, ph, gDpi);
+                if (gCallbacks.resize) {
+                    gCallbacks.resize(gCallbacks.context, gClientW, gClientH, gDpi, gEditorCellW, gEditorCellH, gTermCellW, gTermCellH);
+                }
             }
             repositionDialogs();
             InvalidateRect(hwnd, nullptr, FALSE);
