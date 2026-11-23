@@ -22,6 +22,13 @@ const PaneSlot = pane_tree.PaneSlot;
 const Rect = pane_tree.Rect;
 const TerminalSession = term_sess.TerminalSession;
 
+const SidebarInlineKind = enum {
+    none,
+    new_file,
+    new_folder,
+    rename,
+};
+
 const ActiveDialog = enum {
     none,
     command_palette,
@@ -100,6 +107,15 @@ pub const App = struct {
     sidebar_target_path: std.ArrayList(u8) = .empty,
     sidebar_target_is_dir: bool = false,
 
+    sidebar_inline_kind: SidebarInlineKind = .none,
+    sidebar_inline_parent_node: ?usize = null,
+    sidebar_inline_target_node: ?usize = null,
+    sidebar_inline_depth: u16 = 0,
+    sidebar_inline_insert_vis_idx: usize = 0,
+    sidebar_inline_buf: std.ArrayList(u8) = .empty,
+    sidebar_inline_cursor: usize = 0,
+    sidebar_inline_anchor: usize = 0,
+
     pub fn init(gpa: std.mem.Allocator) !*App {
         const self = try gpa.create(App);
         errdefer gpa.destroy(self);
@@ -129,6 +145,7 @@ pub const App = struct {
         self.search_query.deinit(self.gpa);
         self.replace_query.deinit(self.gpa);
         self.sidebar_target_path.deinit(self.gpa);
+        self.sidebar_inline_buf.deinit(self.gpa);
 
         for (self.terminals.items) |t| {
             t.deinit(self.gpa);
@@ -1078,25 +1095,376 @@ pub const App = struct {
         self.sidebar_target_is_dir = is_dir;
     }
 
-    fn beginSidebarNewFile(self: *App, base_dir_opt: ?[]const u8) void {
-        const base = base_dir_opt orelse self.sidebarBaseDir(null, false) orelse {
-            _ = self.newScratchDoc() catch {};
-            return;
-        };
-        self.setSidebarTarget(base, true);
-        self.openQuickInput(.sidebar_new_file, "New File", "Enter file name or relative path (e.g. src/util.zig)", "");
+    fn findNodeByPath(self: *const App, path: []const u8) ?usize {
+        for (self.tree.nodes.items, 0..) |n, idx| {
+            if (std.ascii.eqlIgnoreCase(n.full_path, path)) return idx;
+        }
+        return null;
     }
 
-    fn beginSidebarNewFolder(self: *App, base_dir_opt: ?[]const u8) void {
-        const base = base_dir_opt orelse self.sidebarBaseDir(null, false) orelse {
-            self.executeCommand(.open_folder);
+    fn beginSidebarInlineNew(self: *App, kind: SidebarInlineKind, target_node_opt: ?usize) void {
+        if (self.tree.root_path == null) {
+            if (kind == .new_file) _ = self.newScratchDoc() catch {} else self.executeCommand(.open_folder);
             return;
-        };
-        self.setSidebarTarget(base, true);
-        self.openQuickInput(.sidebar_new_folder, "New Folder", "Enter folder name or relative path", "");
+        }
+        if (!self.settings.show_sidebar) self.startSidebarToggle(true);
+
+        const seed = target_node_opt orelse self.selected_sidebar_node;
+        var parent_node: ?usize = null;
+        if (seed) |idx| {
+            if (idx < self.tree.nodes.items.len) {
+                const n = self.tree.nodes.items[idx];
+                parent_node = if (n.is_dir) idx else n.parent;
+            }
+        }
+        if (parent_node) |pid| {
+            if (pid < self.tree.nodes.items.len and !self.tree.nodes.items[pid].expanded) {
+                self.tree.nodes.items[pid].expanded = true;
+                self.tree.rebuildVisible(self.gpa) catch {};
+            }
+        }
+
+        var insert_vis: usize = 0;
+        var depth: u16 = 0;
+        if (parent_node) |pid| {
+            depth = self.tree.nodes.items[pid].depth + 1;
+            for (self.tree.visible_indices.items, 0..) |nidx, vi| {
+                if (nidx == pid) {
+                    insert_vis = vi + 1;
+                    break;
+                }
+            }
+        }
+
+        self.sidebar_inline_kind = kind;
+        self.sidebar_inline_parent_node = parent_node;
+        self.sidebar_inline_target_node = null;
+        self.sidebar_inline_depth = depth;
+        self.sidebar_inline_insert_vis_idx = insert_vis;
+        self.sidebar_inline_buf.clearRetainingCapacity();
+        self.sidebar_inline_cursor = 0;
+        self.sidebar_inline_anchor = 0;
+        self.sidebar_focused = true;
+        self.ensureSidebarVisRowVisible(insert_vis);
+        self.resetCursorBlink();
+        platform.c.sweep_window_invalidate();
+    }
+
+    fn beginSidebarInlineRename(self: *App, node_idx: usize) void {
+        if (node_idx >= self.tree.nodes.items.len) return;
+        if (!self.settings.show_sidebar) self.startSidebarToggle(true);
+
+        const node = self.tree.nodes.items[node_idx];
+        self.sidebar_inline_kind = .rename;
+        self.sidebar_inline_parent_node = node.parent;
+        self.sidebar_inline_target_node = node_idx;
+        self.sidebar_inline_depth = node.depth;
+        self.sidebar_inline_buf.clearRetainingCapacity();
+        self.sidebar_inline_buf.appendSlice(self.gpa, node.name) catch return;
+
+        // Pre-select the filename stem while keeping extension after caret (like VS Code).
+        var end_sel = node.name.len;
+        if (!node.is_dir) {
+            if (std.mem.lastIndexOfScalar(u8, node.name, '.')) |dot| {
+                if (dot > 0) end_sel = dot;
+            }
+        }
+        self.sidebar_inline_anchor = 0;
+        self.sidebar_inline_cursor = end_sel;
+        self.sidebar_focused = true;
+
+        for (self.tree.visible_indices.items, 0..) |nidx, vi| {
+            if (nidx == node_idx) {
+                self.ensureSidebarVisRowVisible(vi);
+                break;
+            }
+        }
+        self.resetCursorBlink();
+        platform.c.sweep_window_invalidate();
+    }
+
+    fn ensureSidebarVisRowVisible(self: *App, vis_idx: usize) void {
+        const sr = self.sidebarRect();
+        const view_h = @max(sr.height - 38.0, 24.0);
+        const row_top = @as(f32, @floatFromInt(vis_idx)) * 24.0;
+        if (row_top < self.sidebar_scroll) {
+            self.sidebar_scroll = row_top;
+        } else if (row_top + 24.0 > self.sidebar_scroll + view_h) {
+            self.sidebar_scroll = row_top + 24.0 - view_h;
+        }
+    }
+
+    fn cancelSidebarInline(self: *App) void {
+        self.sidebar_inline_kind = .none;
+        self.sidebar_inline_parent_node = null;
+        self.sidebar_inline_target_node = null;
+        platform.c.sweep_window_invalidate();
+    }
+
+    fn commitSidebarInline(self: *App) void {
+        const kind = self.sidebar_inline_kind;
+        if (kind == .none) return;
+        const raw_text = std.mem.trim(u8, self.sidebar_inline_buf.items, " \t\r\n");
+        const target_node_opt = self.sidebar_inline_target_node;
+        const parent_node_opt = self.sidebar_inline_parent_node;
+        self.sidebar_inline_kind = .none;
+
+        if (raw_text.len == 0) {
+            platform.c.sweep_window_invalidate();
+            return;
+        }
+
+        if (kind == .rename) {
+            if (target_node_opt) |tidx| {
+                if (tidx < self.tree.nodes.items.len) {
+                    const node = self.tree.nodes.items[tidx];
+                    const old_path = node.full_path;
+                    const is_dir = node.is_dir;
+                    if (!std.mem.eql(u8, raw_text, node.name)) {
+                        const parent_dir = std.fs.path.dirname(old_path) orelse "";
+                        const new_path_res = if (parent_dir.len > 0)
+                            std.fs.path.join(self.gpa, &.{ parent_dir, raw_text })
+                        else
+                            self.gpa.dupe(u8, raw_text);
+                        if (new_path_res) |new_path| {
+                            defer self.gpa.free(new_path);
+                            if (platform.c.sweep_rename_path(old_path.ptr, old_path.len, new_path.ptr, new_path.len)) {
+                                for (self.docs.items) |d| {
+                                    if (d.path) |dp| {
+                                        if (std.ascii.eqlIgnoreCase(dp, old_path)) {
+                                            d.setFilePath(self.gpa, new_path) catch {};
+                                        } else if (is_dir and dp.len > old_path.len and (dp[old_path.len] == '\\' or dp[old_path.len] == '/') and std.ascii.eqlIgnoreCase(dp[0..old_path.len], old_path)) {
+                                            if (std.fmt.allocPrint(self.gpa, "{s}{s}", .{ new_path, dp[old_path.len..] })) |updated| {
+                                                defer self.gpa.free(updated);
+                                                d.setFilePath(self.gpa, updated) catch {};
+                                            } else |_| {}
+                                        }
+                                    }
+                                }
+                                self.updateWindowTitle();
+                                self.refreshFileTree(null) catch {};
+                                self.selected_sidebar_node = self.findNodeByPath(new_path);
+                                self.showToast(platform.c.SWEEP_NOTICE_SUCCESS, "Renamed", baseName(new_path));
+                            } else {
+                                self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Rename Failed", raw_text);
+                            }
+                        } else |_| {}
+                    }
+                }
+            }
+            platform.c.sweep_window_invalidate();
+            return;
+        }
+
+        const base_dir = if (parent_node_opt) |pid| blk: {
+            if (pid < self.tree.nodes.items.len) break :blk self.tree.nodes.items[pid].full_path;
+            break :blk self.tree.root_path orelse return;
+        } else self.tree.root_path orelse return;
+
+        const full_path = std.fs.path.join(self.gpa, &.{ base_dir, raw_text }) catch return;
+        defer self.gpa.free(full_path);
+
+        if (kind == .new_file) {
+            if (std.fs.path.dirname(full_path)) |pdir| {
+                _ = platform.c.sweep_create_dir(pdir.ptr, pdir.len);
+            }
+            platform.writeFile(full_path, "") catch |err| {
+                self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Create Failed", @errorName(err));
+                return;
+            };
+            var expand_rel: ?[]const u8 = null;
+            if (self.tree.root_path) |root| {
+                if (full_path.len > root.len + 1) {
+                    expand_rel = std.fs.path.dirname(full_path[root.len + 1 ..]);
+                }
+            }
+            self.refreshFileTree(expand_rel) catch {};
+            self.selected_sidebar_node = self.findNodeByPath(full_path);
+            self.openFile(full_path) catch {};
+            self.sidebar_focused = false;
+            self.showToast(platform.c.SWEEP_NOTICE_SUCCESS, "Created File", baseName(full_path));
+        } else if (kind == .new_folder) {
+            if (platform.c.sweep_create_dir(full_path.ptr, full_path.len)) {
+                var expand_rel: ?[]const u8 = null;
+                if (self.tree.root_path) |root| {
+                    if (full_path.len > root.len + 1) {
+                        expand_rel = full_path[root.len + 1 ..];
+                    }
+                }
+                self.refreshFileTree(expand_rel) catch {};
+                self.selected_sidebar_node = self.findNodeByPath(full_path);
+                self.showToast(platform.c.SWEEP_NOTICE_SUCCESS, "Created Folder", baseName(full_path));
+            } else {
+                self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Create Folder Failed", raw_text);
+            }
+        }
+        platform.c.sweep_window_invalidate();
+    }
+
+    fn inlineDeleteSelection(self: *App) void {
+        const s = @min(self.sidebar_inline_anchor, self.sidebar_inline_cursor);
+        const e = @max(self.sidebar_inline_anchor, self.sidebar_inline_cursor);
+        if (e > s and e <= self.sidebar_inline_buf.items.len) {
+            const tail = self.sidebar_inline_buf.items[e..];
+            std.mem.copyForwards(u8, self.sidebar_inline_buf.items[s..], tail);
+            self.sidebar_inline_buf.items.len -= (e - s);
+            self.sidebar_inline_cursor = s;
+            self.sidebar_inline_anchor = s;
+        }
+    }
+
+    fn inlineInsertText(self: *App, text: []const u8) void {
+        // Strip newlines from pasted or typed filenames
+        for (text) |ch| {
+            if (ch == '\r' or ch == '\n') continue;
+            self.inlineDeleteSelection();
+            const c = std.math.clamp(self.sidebar_inline_cursor, 0, self.sidebar_inline_buf.items.len);
+            self.sidebar_inline_buf.insert(self.gpa, c, ch) catch return;
+            self.sidebar_inline_cursor = c + 1;
+            self.sidebar_inline_anchor = self.sidebar_inline_cursor;
+        }
+        self.resetCursorBlink();
+        platform.c.sweep_window_invalidate();
+    }
+
+    fn handleSidebarInlineKey(self: *App, vk: u32, ctrl: bool, shift: bool, alt: bool) bool {
+        if (self.sidebar_inline_kind == .none) return false;
+        if (alt) return true;
+
+        const len = self.sidebar_inline_buf.items.len;
+        self.sidebar_inline_cursor = @min(self.sidebar_inline_cursor, len);
+        self.sidebar_inline_anchor = @min(self.sidebar_inline_anchor, len);
+
+        if (ctrl) {
+            switch (vk) {
+                'A' => {
+                    self.sidebar_inline_anchor = 0;
+                    self.sidebar_inline_cursor = len;
+                },
+                'C' => {
+                    const s = @min(self.sidebar_inline_anchor, self.sidebar_inline_cursor);
+                    const e = @max(self.sidebar_inline_anchor, self.sidebar_inline_cursor);
+                    if (e > s) platform.writeClipboard(self.sidebar_inline_buf.items[s..e]);
+                },
+                'X' => {
+                    const s = @min(self.sidebar_inline_anchor, self.sidebar_inline_cursor);
+                    const e = @max(self.sidebar_inline_anchor, self.sidebar_inline_cursor);
+                    if (e > s) {
+                        platform.writeClipboard(self.sidebar_inline_buf.items[s..e]);
+                        self.inlineDeleteSelection();
+                    }
+                },
+                'V' => {
+                    platform.c.sweep_window_paste_clipboard();
+                },
+                0x08 => { // Ctrl+Backspace
+                    if (self.sidebar_inline_anchor != self.sidebar_inline_cursor) {
+                        self.inlineDeleteSelection();
+                    } else if (self.sidebar_inline_cursor > 0) {
+                        var pos = self.sidebar_inline_cursor;
+                        while (pos > 0 and self.sidebar_inline_buf.items[pos - 1] == ' ') pos -= 1;
+                        while (pos > 0 and self.sidebar_inline_buf.items[pos - 1] != ' ' and self.sidebar_inline_buf.items[pos - 1] != '.' and self.sidebar_inline_buf.items[pos - 1] != '/' and self.sidebar_inline_buf.items[pos - 1] != '\\') pos -= 1;
+                        if (pos == self.sidebar_inline_cursor and pos > 0) pos -= 1;
+                        self.sidebar_inline_anchor = pos;
+                        self.inlineDeleteSelection();
+                    }
+                },
+                0x25 => { // Ctrl+Left
+                    var pos = self.sidebar_inline_cursor;
+                    while (pos > 0 and self.sidebar_inline_buf.items[pos - 1] == ' ') pos -= 1;
+                    while (pos > 0 and self.sidebar_inline_buf.items[pos - 1] != '.' and self.sidebar_inline_buf.items[pos - 1] != '/' and self.sidebar_inline_buf.items[pos - 1] != '\\') pos -= 1;
+                    self.sidebar_inline_cursor = pos;
+                    if (!shift) self.sidebar_inline_anchor = pos;
+                },
+                0x27 => { // Ctrl+Right
+                    var pos = self.sidebar_inline_cursor;
+                    while (pos < len and (self.sidebar_inline_buf.items[pos] == '.' or self.sidebar_inline_buf.items[pos] == '/' or self.sidebar_inline_buf.items[pos] == '\\')) pos += 1;
+                    while (pos < len and self.sidebar_inline_buf.items[pos] != '.' and self.sidebar_inline_buf.items[pos] != '/' and self.sidebar_inline_buf.items[pos] != '\\') pos += 1;
+                    self.sidebar_inline_cursor = pos;
+                    if (!shift) self.sidebar_inline_anchor = pos;
+                },
+                else => return false,
+            }
+            self.resetCursorBlink();
+            platform.c.sweep_window_invalidate();
+            return true;
+        }
+
+        switch (vk) {
+            0x0D => self.commitSidebarInline(),
+            0x1B => self.cancelSidebarInline(),
+            0x08 => {
+                if (self.sidebar_inline_anchor != self.sidebar_inline_cursor) {
+                    self.inlineDeleteSelection();
+                } else if (self.sidebar_inline_cursor > 0) {
+                    var prev = self.sidebar_inline_cursor - 1;
+                    while (prev > 0 and (self.sidebar_inline_buf.items[prev] & 0xC0) == 0x80) prev -= 1;
+                    self.sidebar_inline_anchor = prev;
+                    self.inlineDeleteSelection();
+                }
+            },
+            0x2E => {
+                if (self.sidebar_inline_anchor != self.sidebar_inline_cursor) {
+                    self.inlineDeleteSelection();
+                } else if (self.sidebar_inline_cursor < len) {
+                    var next = self.sidebar_inline_cursor + 1;
+                    while (next < len and (self.sidebar_inline_buf.items[next] & 0xC0) == 0x80) next += 1;
+                    self.sidebar_inline_anchor = next;
+                    self.inlineDeleteSelection();
+                }
+            },
+            0x25 => { // Left
+                if (!shift and self.sidebar_inline_anchor != self.sidebar_inline_cursor) {
+                    const s = @min(self.sidebar_inline_anchor, self.sidebar_inline_cursor);
+                    self.sidebar_inline_cursor = s;
+                    self.sidebar_inline_anchor = s;
+                } else if (self.sidebar_inline_cursor > 0) {
+                    var prev = self.sidebar_inline_cursor - 1;
+                    while (prev > 0 and (self.sidebar_inline_buf.items[prev] & 0xC0) == 0x80) prev -= 1;
+                    self.sidebar_inline_cursor = prev;
+                    if (!shift) self.sidebar_inline_anchor = prev;
+                }
+            },
+            0x27 => { // Right
+                if (!shift and self.sidebar_inline_anchor != self.sidebar_inline_cursor) {
+                    const e = @max(self.sidebar_inline_anchor, self.sidebar_inline_cursor);
+                    self.sidebar_inline_cursor = e;
+                    self.sidebar_inline_anchor = e;
+                } else if (self.sidebar_inline_cursor < len) {
+                    var next = self.sidebar_inline_cursor + 1;
+                    while (next < len and (self.sidebar_inline_buf.items[next] & 0xC0) == 0x80) next += 1;
+                    self.sidebar_inline_cursor = next;
+                    if (!shift) self.sidebar_inline_anchor = next;
+                }
+            },
+            0x24 => { // Home
+                self.sidebar_inline_cursor = 0;
+                if (!shift) self.sidebar_inline_anchor = 0;
+            },
+            0x23 => { // End
+                self.sidebar_inline_cursor = len;
+                if (!shift) self.sidebar_inline_anchor = len;
+            },
+            else => return false,
+        }
+        self.resetCursorBlink();
+        platform.c.sweep_window_invalidate();
+        return true;
+    }
+
+    fn beginSidebarNewFile(self: *App, target_node_opt: ?usize) void {
+        self.beginSidebarInlineNew(.new_file, target_node_opt);
+    }
+
+    fn beginSidebarNewFolder(self: *App, target_node_opt: ?usize) void {
+        self.beginSidebarInlineNew(.new_folder, target_node_opt);
     }
 
     fn beginSidebarRename(self: *App, path: []const u8, is_dir: bool) void {
+        if (self.findNodeByPath(path)) |nidx| {
+            self.beginSidebarInlineRename(nidx);
+            return;
+        }
         self.setSidebarTarget(path, is_dir);
         self.openQuickInput(.sidebar_rename, "Rename", "Enter new name", baseName(path));
     }
@@ -1157,11 +1525,11 @@ pub const App = struct {
         return null;
     }
 
-    fn executeSidebarContextAction(self: *App, cmd: u32, target_path_opt: ?[]const u8, target_is_dir: bool) void {
+    fn executeSidebarContextAction(self: *App, cmd: u32, target_node_opt: ?usize, target_path_opt: ?[]const u8, target_is_dir: bool) void {
         switch (cmd) {
-            1 => self.beginSidebarNewFile(self.sidebarBaseDir(target_path_opt, target_is_dir)),
-            2 => self.beginSidebarNewFolder(self.sidebarBaseDir(target_path_opt, target_is_dir)),
-            3 => if (target_path_opt) |p| self.beginSidebarRename(p, target_is_dir),
+            1 => self.beginSidebarNewFile(target_node_opt),
+            2 => self.beginSidebarNewFolder(target_node_opt),
+            3 => if (target_node_opt) |nidx| self.beginSidebarInlineRename(nidx) else if (target_path_opt) |p| self.beginSidebarRename(p, target_is_dir),
             4 => if (target_path_opt) |p| self.beginSidebarDelete(p, target_is_dir),
             5 => if (target_path_opt) |p| {
                 platform.writeClipboard(p);
@@ -1376,7 +1744,7 @@ pub const App = struct {
 
         // Sidebar
         if (self.effectiveSidebarWidth() > 0.5) {
-            self.renderSidebar(cp, m);
+            self.renderSidebar(cp, sp, m);
         }
 
         // Workspace Panes
@@ -1403,7 +1771,7 @@ pub const App = struct {
 
     fn renderTitlebar(self: *App, cp: theme.ChromePalette, m: settings_mod.UiMetrics) void {
         platform.drawRect(0, 0, self.client_w, m.titlebar_height, cp.titlebar_bg, 228);
-        platform.drawLine(0, m.titlebar_height - 0.5, self.client_w, m.titlebar_height - 0.5, 1.0, false, cp.border, 140);
+        platform.drawLine(0, m.titlebar_height - 0.5, self.client_w, m.titlebar_height - 0.5, 1.0, false, cp.border, 130);
 
         // Sidebar toggle button
         const sb_x: f32 = 8;
@@ -1418,13 +1786,13 @@ pub const App = struct {
         platform.drawRoundedRect(sb_x + 6, sb_y + 6, 16, 14, 2.5, 1.2, cp.text_primary, 210);
         platform.drawLine(sb_x + 11, sb_y + 6, sb_x + 11, sb_y + 20, 1.2, false, cp.text_primary, 210);
 
-        // Tabs
+        // Tabs (Rex-style unified horizontal strip, no trailing '+' or caption utility icons)
         const active_doc = self.activeEditorDoc();
         const active_id = if (active_doc) |d| d.id else 0;
-        const right_reserved: f32 = 216;
+        const right_reserved: f32 = 126;
         var tx: f32 = 44;
         const max_tabs_right = @max(self.client_w - right_reserved, tx + 80);
-        const raw_w = (max_tabs_right - tx - 32) / @as(f32, @floatFromInt(@max(self.docs.items.len, 1)));
+        const raw_w = (max_tabs_right - tx) / @as(f32, @floatFromInt(@max(self.docs.items.len, 1)));
         const tab_w = std.math.clamp(raw_w, 90.0, m.tab_max_width);
         const tab_y = (m.titlebar_height - m.tab_height) * 0.5;
 
@@ -1432,9 +1800,13 @@ pub const App = struct {
             if (tx + tab_w > max_tabs_right) break;
             const is_active = doc.id == active_id;
             const is_hover = self.hovered_tab == idx;
+            const prev_active = idx > 0 and self.docs.items[idx - 1].id == active_id;
+            if (idx > 0 and !is_active and !prev_active) {
+                platform.drawLine(tx - 1.5, tab_y + 6, tx - 1.5, tab_y + m.tab_height - 6, 1.0, false, cp.border, 85);
+            }
             if (is_active) {
                 platform.drawRoundedRect(tx, tab_y, tab_w - 4, m.tab_height, 6, 0, cp.active_tab_bg, 255);
-                platform.drawRoundedRect(tx, tab_y, tab_w - 4, m.tab_height, 6, 1.0, cp.active_tab_border, 95);
+                platform.drawRoundedRect(tx, tab_y, tab_w - 4, m.tab_height, 6, 1.0, cp.active_tab_border, 90);
             } else if (is_hover) {
                 const ha: u8 = @intFromFloat(@round(215.0 * self.tab_hover_alpha));
                 if (ha > 2) {
@@ -1456,31 +1828,73 @@ pub const App = struct {
             tx += tab_w;
         }
 
-        // '+' new file button
-        const plus_y = sb_y_base + (if (self.pressed_titlebar_btn == 1) @as(f32, 1.0) else @as(f32, 0.0));
-        const plus_bg = if (self.hovered_titlebar_btn == 1) cp.active_tab_bg else cp.inactive_tab_hover_bg;
-        const plus_alpha: u8 = if (self.hovered_titlebar_btn == 1) 230 else 130;
-        platform.drawRoundedRect(tx + 2, plus_y, 26, 26, 6, 0, plus_bg, plus_alpha);
-        platform.drawLine(tx + 15, plus_y + 7, tx + 15, plus_y + 19, 1.3, true, cp.text_primary, 220);
-        platform.drawLine(tx + 9, plus_y + 13, tx + 21, plus_y + 13, 1.3, true, cp.text_primary, 220);
-
-        // Inform Win32 caption hit-testing where empty titlebar drag space starts & ends.
-        platform.c.sweep_window_set_caption_drag_region(tx + 34.0, 210.0, m.titlebar_height);
-
-        // Quick icons before Win11 caption buttons (Terminal + Command Palette)
-        const term_x = self.client_w - 138 - 34;
-        const pal_x = term_x - 32;
-        if (self.hovered_titlebar_btn == 2) {
-            platform.drawRoundedRect(pal_x, sb_y_base, 28, 26, 6, 0, cp.inactive_tab_hover_bg, 220);
-        }
-        if (self.hovered_titlebar_btn == 3) {
-            platform.drawRoundedRect(term_x, sb_y_base, 28, 26, 6, 0, cp.inactive_tab_hover_bg, 220);
-        }
-        platform.drawTextUi(term_x + 4, sb_y_base + 4, 26, 18, ">_", 1, if (self.hovered_titlebar_btn == 3) cp.text_primary else cp.text_muted, 230);
-        platform.drawTextUi(pal_x + 4, sb_y_base + 4, 26, 18, "::", 1, if (self.hovered_titlebar_btn == 2) cp.text_primary else cp.text_muted, 230);
+        // Everything between the last tab and the 120px caption buttons is draggable HTCAPTION.
+        platform.c.sweep_window_set_caption_drag_region(tx + 4.0, 120.0, m.titlebar_height);
     }
 
-    fn renderSidebar(self: *App, cp: theme.ChromePalette, m: settings_mod.UiMetrics) void {
+    fn renderSidebarInlineBox(
+        self: *const App,
+        slide_x: f32,
+        full_w: f32,
+        ry: f32,
+        depth: u16,
+        is_dir: bool,
+        cp: theme.ChromePalette,
+        sp: theme.SyntaxPalette,
+    ) void {
+        const row_h: f32 = 24;
+        const indent = 12.0 + @as(f32, @floatFromInt(depth)) * 14.0;
+        if (is_dir) {
+            const cx = slide_x + indent + 4;
+            const cy = ry + row_h * 0.5;
+            platform.drawLine(cx - 1.5, cy - 3, cx + 2, cy, 1.2, true, cp.text_muted, 220);
+            platform.drawLine(cx + 2, cy, cx - 1.5, cy + 3, 1.2, true, cp.text_muted, 220);
+        }
+
+        const box_x = slide_x + indent + 11.0;
+        const box_y = ry + 1.0;
+        const box_w = @max(full_w - indent - 18.0, 48.0);
+        const box_h: f32 = 22.0;
+
+        platform.drawRoundedRect(box_x, box_y, box_w, box_h, 4, 0, cp.pane_bg, 255);
+        platform.drawRoundedRect(box_x, box_y, box_w, box_h, 4, 1.0, cp.text_muted, 195);
+
+        platform.pushClip(box_x + 3.0, box_y + 1.0, @max(box_w - 6.0, 10.0), box_h - 2.0);
+        defer platform.popClip();
+
+        const txt = self.sidebar_inline_buf.items;
+        const inner_x = box_x + 5.0;
+        const inner_w = @max(box_w - 10.0, 8.0);
+        const text_y = box_y + 2.5;
+
+        const c_idx = @min(self.sidebar_inline_cursor, txt.len);
+        const a_idx = @min(self.sidebar_inline_anchor, txt.len);
+        const caret_w = if (c_idx > 0) platform.c.sweep_measure_text_ui(txt.ptr, c_idx, 0) else 0.0;
+        const scroll_x: f32 = if (caret_w > inner_w - 3.0) caret_w - (inner_w - 3.0) else 0.0;
+
+        if (txt.len > 0) {
+            if (a_idx != c_idx) {
+                const s_idx = @min(a_idx, c_idx);
+                const e_idx = @max(a_idx, c_idx);
+                const sx = if (s_idx > 0) platform.c.sweep_measure_text_ui(txt.ptr, s_idx, 0) else 0.0;
+                const ex = if (e_idx > 0) platform.c.sweep_measure_text_ui(txt.ptr, e_idx, 0) else 0.0;
+                if (ex > sx) {
+                    platform.drawRoundedRect(inner_x + sx - scroll_x, box_y + 3.0, ex - sx, box_h - 6.0, 2.5, 0, sp.selection_bg, 255);
+                }
+            }
+            platform.drawTextUi(inner_x - scroll_x, text_y, @max(inner_w + scroll_x + 32.0, 200.0), box_h - 4.0, txt, 0, cp.text_primary, 255);
+        } else {
+            const ph = if (self.sidebar_inline_kind == .new_folder) "folder name" else "file.ext";
+            platform.drawTextUi(inner_x, text_y, inner_w, box_h - 4.0, ph, 0, cp.text_muted, 150);
+        }
+
+        if (self.cursor_visible) {
+            const cx = std.math.clamp(inner_x + caret_w - scroll_x, inner_x, box_x + box_w - 4.0);
+            platform.drawRect(cx, box_y + 4.0, 1.5, box_h - 8.0, cp.text_primary, 240);
+        }
+    }
+
+    fn renderSidebar(self: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette, m: settings_mod.UiMetrics) void {
         const sr = self.sidebarRect();
         if (sr.width <= 0.5) return;
         const full_w = @max(m.sidebar_width, 140.0);
@@ -1523,15 +1937,12 @@ pub const App = struct {
             const cx = btn.x + 10.0;
             const cy = act_y + 10.0;
             if (btn.id == 0) {
-                // New file '+' icon
                 platform.drawLine(cx - 4, cy, cx + 4, cy, 1.2, true, ic, 230);
                 platform.drawLine(cx, cy - 4, cx, cy + 4, 1.2, true, ic, 230);
             } else if (btn.id == 1) {
-                // New folder glyph
                 platform.drawRoundedRect(cx - 5.5, cy - 3.5, 11, 8, 1.5, 1.1, ic, 225);
                 platform.drawLine(cx - 5.0, cy - 5.0, cx - 1.0, cy - 5.0, 1.2, true, ic, 225);
             } else {
-                // Collapse all glyph (minus / stacked lines)
                 platform.drawLine(cx - 4.5, cy - 2.5, cx + 4.5, cy - 2.5, 1.2, true, ic, 225);
                 platform.drawLine(cx - 4.5, cy + 2.5, cx + 4.5, cy + 2.5, 1.2, true, ic, 225);
             }
@@ -1543,13 +1954,27 @@ pub const App = struct {
         const row_h: f32 = 24;
         const top_y = sr.y + 34;
         const now_ms = platform.tickMs();
+        const inserting = (self.sidebar_inline_kind == .new_file or self.sidebar_inline_kind == .new_folder);
+
+        if (inserting) {
+            const ins_ry = top_y + @as(f32, @floatFromInt(self.sidebar_inline_insert_vis_idx)) * row_h - self.sidebar_scroll;
+            if (ins_ry + row_h >= sr.y + 28 and ins_ry <= sr.y + sr.height) {
+                self.renderSidebarInlineBox(slide_x, full_w, ins_ry, self.sidebar_inline_depth, self.sidebar_inline_kind == .new_folder, cp, sp);
+            }
+        }
 
         for (self.tree.visible_indices.items, 0..) |node_idx, vis_i| {
-            const ry = top_y + @as(f32, @floatFromInt(vis_i)) * row_h - self.sidebar_scroll;
+            const shift_row: usize = if (inserting and vis_i >= self.sidebar_inline_insert_vis_idx) vis_i + 1 else vis_i;
+            const ry = top_y + @as(f32, @floatFromInt(shift_row)) * row_h - self.sidebar_scroll;
             if (ry + row_h < sr.y + 28) continue;
             if (ry > sr.y + sr.height) break;
 
             const node = self.tree.nodes.items[node_idx];
+            if (self.sidebar_inline_kind == .rename and self.sidebar_inline_target_node == node_idx) {
+                self.renderSidebarInlineBox(slide_x, full_w, ry, node.depth, node.is_dir, cp, sp);
+                continue;
+            }
+
             const is_active_doc = if (active_path) |ap| std.ascii.eqlIgnoreCase(ap, node.full_path) else false;
             const is_selected = is_active_doc or (self.selected_sidebar_node == node_idx);
             const is_row_hover = self.hovered_sidebar_row == vis_i;
@@ -1575,7 +2000,6 @@ pub const App = struct {
                         open_t = if (node.expanded) e else (1.0 - e);
                     }
                 }
-                // Interpolate chevron endpoints between right-pointing (0.0) and down-pointing (1.0)
                 const ax = cx - 1.5 - 1.5 * open_t;
                 const ay = cy - 3.0 + 1.5 * open_t;
                 const bx = cx + 2.0 - 2.0 * open_t;
@@ -1620,6 +2044,16 @@ pub const App = struct {
                 platform.drawLine(rx_del + 5.5, ay + 5.5, rx_del + 12.5, ay + 12.5, 1.1, true, ic5, 225);
                 platform.drawLine(rx_del + 12.5, ay + 5.5, rx_del + 5.5, ay + 12.5, 1.1, true, ic5, 225);
             }
+        }
+
+        // Sleek 3px translucent overlay scrollbar for sidebar
+        const total_sb_h = @as(f32, @floatFromInt(self.tree.visible_indices.items.len)) * row_h;
+        const sb_view_h = @max(sr.height - 38.0, 24.0);
+        if (total_sb_h > sb_view_h) {
+            const max_s = total_sb_h - sb_view_h;
+            const thumb_h = std.math.clamp(sb_view_h * (sb_view_h / total_sb_h), 24.0, sb_view_h);
+            const thumb_y = (sr.y + 34.0) + (sb_view_h - thumb_h) * std.math.clamp(self.sidebar_scroll / max_s, 0.0, 1.0);
+            platform.drawRoundedRect(sr.x + sr.width - 5.5, thumb_y, 3.0, thumb_h, 1.5, 0, cp.text_muted, 85);
         }
     }
 
@@ -1780,6 +2214,16 @@ pub const App = struct {
                 }
             }
         }
+
+        // Sleek 3px overlay scrollbar thumb for editor pane
+        const total_doc_h = @as(f32, @floatFromInt(total_lines)) * self.ed_cell_h;
+        if (total_doc_h > content_h) {
+            const max_s = @max(total_doc_h - self.ed_cell_h * 2.0, 1.0);
+            const thumb_h = std.math.clamp(content_h * (content_h / total_doc_h), 24.0, content_h);
+            const thumb_y = content_y + (content_h - thumb_h) * std.math.clamp(doc.scroll_y / max_s, 0.0, 1.0);
+            const sb_right = if (self.settings.show_minimap and b.width > 240) b.x + b.width - 64.0 else b.x + b.width - 5.5;
+            platform.drawRoundedRect(sb_right, thumb_y, 3.0, thumb_h, 1.5, 0, cp.text_muted, 85);
+        }
         _ = code_w;
     }
 
@@ -1879,13 +2323,13 @@ pub const App = struct {
         const lc = doc.table.offsetToLineCol(prim.head);
         const cur_count = doc.cursors.items.items.len;
         const right_text = if (cur_count > 1)
-            std.fmt.bufPrint(&right_buf, "{d} cursors   |   {s}   |   {s}   |   UTF-8", .{
+            std.fmt.bufPrint(&right_buf, "{d} cursors   \u{00B7}   {s}   \u{00B7}   {s}   \u{00B7}   UTF-8", .{
                 cur_count,
                 doc.language.displayName(),
                 doc.table.line_ending.label(),
             }) catch ""
         else
-            std.fmt.bufPrint(&right_buf, "Ln {d}, Col {d}   |   {s}: {d}   |   {s}   |   {s}   |   UTF-8", .{
+            std.fmt.bufPrint(&right_buf, "Ln {d}, Col {d}   \u{00B7}   {s}: {d}   \u{00B7}   {s}   \u{00B7}   {s}   \u{00B7}   UTF-8", .{
                 lc.line + 1,
                 lc.col + 1,
                 if (doc.insert_spaces) "Spaces" else "Tabs",
@@ -1924,6 +2368,10 @@ pub const App = struct {
         const shift = (mods & platform.c.SWEEP_MOD_SHIFT) != 0;
         const alt = (mods & platform.c.SWEEP_MOD_ALT) != 0;
 
+        if (self.sidebar_inline_kind != .none) {
+            if (self.handleSidebarInlineKey(vk, ctrl, shift, alt)) return true;
+        }
+
         // Global shortcuts
         if (ctrl and shift and !alt) {
             switch (vk) {
@@ -1943,6 +2391,10 @@ pub const App = struct {
                     self.executeCommand(.save_file_as);
                     return true;
                 },
+                'W' => {
+                    self.executeCommand(.close_pane);
+                    return true;
+                },
                 'E' => {
                     self.executeCommand(.toggle_zoom_pane);
                     return true;
@@ -1955,9 +2407,27 @@ pub const App = struct {
                     self.executeCommand(.duplicate_line);
                     return true;
                 },
+                'L' => {
+                    if (self.activeEditorDoc()) |d| {
+                        _ = d.selectAllOccurrences(self.gpa) catch {};
+                        self.resetCursorBlink();
+                        platform.c.sweep_window_invalidate();
+                        return true;
+                    }
+                },
                 'Z' => {
                     self.executeCommand(.redo);
                     return true;
+                },
+                0x0D => { // Ctrl+Shift+Enter: insert line above
+                    if (self.activeEditorDoc()) |d| {
+                        d.insertLineAbove(self.gpa, platform.tickMs()) catch {};
+                        self.updateWindowTitle();
+                        if (self.panes.focusedLeaf()) |l| self.ensureCaretVisible(d, l);
+                        self.resetCursorBlink();
+                        platform.c.sweep_window_invalidate();
+                        return true;
+                    }
                 },
                 0xC0 => {
                     self.executeCommand(.split_terminal);
@@ -1977,7 +2447,11 @@ pub const App = struct {
         if (ctrl and !shift and !alt) {
             switch (vk) {
                 'N' => {
-                    self.executeCommand(.new_file);
+                    if (self.sidebar_focused and self.tree.root_path != null) {
+                        self.beginSidebarNewFile(self.selected_sidebar_node);
+                    } else {
+                        self.executeCommand(.new_file);
+                    }
                     return true;
                 },
                 'O' => {
@@ -1988,7 +2462,7 @@ pub const App = struct {
                     self.executeCommand(.save_file);
                     return true;
                 },
-                'W' => {
+                'W', 0x73 => { // Ctrl+W or Ctrl+F4
                     self.executeCommand(.close_tab);
                     return true;
                 },
@@ -2007,6 +2481,15 @@ pub const App = struct {
                 'H' => {
                     self.executeCommand(.find_replace);
                     return true;
+                },
+                'L' => {
+                    if (self.activeEditorDoc()) |d| {
+                        d.cursors.selectLines(self.gpa, &d.table) catch {};
+                        if (self.panes.focusedLeaf()) |l| self.ensureCaretVisible(d, l);
+                        self.resetCursorBlink();
+                        platform.c.sweep_window_invalidate();
+                        return true;
+                    }
                 },
                 'B' => {
                     self.executeCommand(.toggle_sidebar);
@@ -2036,11 +2519,83 @@ pub const App = struct {
                     self.executeCommand(.zoom_reset);
                     return true;
                 },
-                0x09 => {
+                '1'...'9' => {
+                    const tab_idx = vk - '1';
+                    if (tab_idx < self.docs.items.len) {
+                        self.assignDocToFocusedEditorPane(self.docs.items[tab_idx].id);
+                        self.updateWindowTitle();
+                        platform.c.sweep_window_invalidate();
+                    }
+                    return true;
+                },
+                0x09, 0x22 => { // Ctrl+Tab or Ctrl+PageDown
                     self.executeCommand(.next_tab);
                     return true;
-                }, // Ctrl+Tab
+                },
+                0x21 => { // Ctrl+PageUp
+                    self.executeCommand(.prev_tab);
+                    return true;
+                },
+                0x0D => { // Ctrl+Enter: insert line below
+                    if (self.activeEditorDoc()) |d| {
+                        d.insertLineBelow(self.gpa, platform.tickMs()) catch {};
+                        self.updateWindowTitle();
+                        if (self.panes.focusedLeaf()) |l| self.ensureCaretVisible(d, l);
+                        self.resetCursorBlink();
+                        platform.c.sweep_window_invalidate();
+                        return true;
+                    }
+                },
+                0x26 => { // Ctrl+Up: scroll line up
+                    if (self.panes.focusedLeaf()) |l| {
+                        if (l.kind == .editor) {
+                            const d = (if (l.active_doc_id) |id| self.findDoc(id) else null) orelse self.activeEditorDoc() orelse return true;
+                            const max_scroll = @max(0.0, @as(f32, @floatFromInt(d.table.lineCount())) * self.ed_cell_h - self.ed_cell_h * 2.0);
+                            d.target_scroll_y = std.math.clamp(d.target_scroll_y - self.ed_cell_h * 2.0, 0.0, max_scroll);
+                            platform.c.sweep_window_request_animation_frame();
+                            return true;
+                        }
+                    }
+                },
+                0x28 => { // Ctrl+Down: scroll line down
+                    if (self.panes.focusedLeaf()) |l| {
+                        if (l.kind == .editor) {
+                            const d = (if (l.active_doc_id) |id| self.findDoc(id) else null) orelse self.activeEditorDoc() orelse return true;
+                            const max_scroll = @max(0.0, @as(f32, @floatFromInt(d.table.lineCount())) * self.ed_cell_h - self.ed_cell_h * 2.0);
+                            d.target_scroll_y = std.math.clamp(d.target_scroll_y + self.ed_cell_h * 2.0, 0.0, max_scroll);
+                            platform.c.sweep_window_request_animation_frame();
+                            return true;
+                        }
+                    }
+                },
                 else => {},
+            }
+        }
+        if (ctrl and alt and !shift) {
+            if (vk == 0x26 or vk == 0x28) {
+                if (self.activeEditorDoc()) |d| {
+                    const delta: isize = if (vk == 0x26) -1 else 1;
+                    d.cursors.addCursorVertical(self.gpa, &d.table, delta) catch {};
+                    if (self.panes.focusedLeaf()) |l| self.ensureCaretVisible(d, l);
+                    self.resetCursorBlink();
+                    platform.c.sweep_window_invalidate();
+                    return true;
+                }
+            }
+        }
+        if (!ctrl and alt and shift) {
+            if (vk == 0x26) {
+                if (self.activeEditorDoc()) |d| {
+                    d.duplicateLinesUp(self.gpa, platform.tickMs()) catch {};
+                    self.updateWindowTitle();
+                    if (self.panes.focusedLeaf()) |l| self.ensureCaretVisible(d, l);
+                    self.resetCursorBlink();
+                    platform.c.sweep_window_invalidate();
+                    return true;
+                }
+            } else if (vk == 0x28) {
+                self.executeCommand(.duplicate_line);
+                return true;
             }
         }
         if (alt and !ctrl and !shift) {
@@ -2081,14 +2636,93 @@ pub const App = struct {
             }
         }
 
+        if (!ctrl and !alt and vk == 0x72) { // F3 / Shift+F3 find next/prev
+            if (self.activeEditorDoc()) |d| {
+                if (d.search.query.items.len > 0) {
+                    if (d.search.matches.items.len == 0) {
+                        d.search.findAll(self.gpa, &d.table, d.cursors.primarySelection().head) catch {};
+                    }
+                    const match_opt = if (shift) d.search.prevMatch() else d.search.nextMatch();
+                    if (match_opt) |mr| {
+                        d.cursors.setSingle(self.gpa, .{ .anchor = mr.start, .head = mr.end }) catch {};
+                        if (self.panes.focusedLeaf()) |l| self.ensureCaretVisible(d, l);
+                        self.resetCursorBlink();
+                        platform.c.sweep_window_invalidate();
+                    }
+                }
+            }
+            return true;
+        }
+
         if (!ctrl and !shift and !alt) {
             if (vk == 0x71) { // F2
                 self.executeCommand(.rename_file);
                 return true;
             }
-            if (vk == 0x2E and self.sidebar_focused) { // Delete in sidebar
-                self.executeCommand(.delete_file);
-                return true;
+            if (self.sidebar_focused) {
+                if (vk == 0x2E) { // Delete in sidebar
+                    self.executeCommand(.delete_file);
+                    return true;
+                }
+                const vis = self.tree.visible_indices.items;
+                if (vis.len > 0) {
+                    if (vk == 0x26 or vk == 0x28) { // Up / Down
+                        var cur_vis: usize = 0;
+                        if (self.selected_sidebar_node) |sel| {
+                            for (vis, 0..) |nid, idx| {
+                                if (nid == sel) {
+                                    cur_vis = idx;
+                                    break;
+                                }
+                            }
+                        }
+                        const next_vis = if (vk == 0x26)
+                            (if (cur_vis > 0) cur_vis - 1 else 0)
+                        else
+                            @min(cur_vis + 1, vis.len - 1);
+                        self.selected_sidebar_node = vis[next_vis];
+                        self.ensureSidebarVisRowVisible(next_vis);
+                        platform.c.sweep_window_invalidate();
+                        return true;
+                    } else if (vk == 0x25 or vk == 0x27) { // Left / Right
+                        if (self.selected_sidebar_node) |sel| {
+                            if (sel < self.tree.nodes.items.len) {
+                                const node = self.tree.nodes.items[sel];
+                                if (vk == 0x25) {
+                                    if (node.is_dir and node.expanded) {
+                                        self.last_toggled_dir_idx = sel;
+                                        self.dir_expand_start_ms = platform.tickMs();
+                                        self.tree.toggleDir(self.gpa, sel) catch {};
+                                    } else if (node.parent) |par| {
+                                        self.selected_sidebar_node = par;
+                                    }
+                                } else if (node.is_dir and !node.expanded) {
+                                    self.last_toggled_dir_idx = sel;
+                                    self.dir_expand_start_ms = platform.tickMs();
+                                    self.tree.toggleDir(self.gpa, sel) catch {};
+                                }
+                                platform.c.sweep_window_invalidate();
+                                return true;
+                            }
+                        }
+                    } else if (vk == 0x0D or vk == 0x20) { // Enter / Space
+                        if (self.selected_sidebar_node) |sel| {
+                            if (sel < self.tree.nodes.items.len) {
+                                const node = self.tree.nodes.items[sel];
+                                if (node.is_dir) {
+                                    self.last_toggled_dir_idx = sel;
+                                    self.dir_expand_start_ms = platform.tickMs();
+                                    self.tree.toggleDir(self.gpa, sel) catch {};
+                                } else {
+                                    self.openFile(node.full_path) catch {};
+                                    self.sidebar_focused = false;
+                                }
+                                platform.c.sweep_window_invalidate();
+                                return true;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -2152,7 +2786,14 @@ pub const App = struct {
                     } else |_| {}
                     return true;
                 },
-                'V' => {
+                'V', 0x2D => {
+                    if (vk == 0x2D) { // Ctrl+Insert: copy
+                        if (doc.copyText(self.gpa)) |txt| {
+                            defer self.gpa.free(txt);
+                            platform.writeClipboard(txt);
+                        } else |_| {}
+                        return true;
+                    }
                     platform.c.sweep_window_paste_clipboard();
                     return true;
                 },
@@ -2218,12 +2859,27 @@ pub const App = struct {
                     return true;
                 },
                 0x2E => {
+                    if (shift) {
+                        if (doc.cutText(self.gpa, now)) |txt| {
+                            defer self.gpa.free(txt);
+                            platform.writeClipboard(txt);
+                            self.updateWindowTitle();
+                            platform.c.sweep_window_invalidate();
+                        } else |_| {}
+                        return true;
+                    }
                     doc.deleteForward(self.gpa, false, now) catch {};
                     self.updateWindowTitle();
                     if (leaf) |l| self.ensureCaretVisible(doc, l);
                     self.resetCursorBlink();
                     platform.c.sweep_window_invalidate();
                     return true;
+                },
+                0x2D => {
+                    if (shift) { // Shift+Insert: paste
+                        platform.c.sweep_window_paste_clipboard();
+                        return true;
+                    }
                 },
                 0x0D => {
                     doc.insertNewline(self.gpa, now) catch {};
@@ -2303,6 +2959,11 @@ pub const App = struct {
         if (utf8 == null or len == 0) return;
         const slice = utf8[0..len];
 
+        if (self.sidebar_inline_kind != .none) {
+            self.inlineInsertText(slice);
+            return;
+        }
+
         if (self.panes.focusedLeaf()) |leaf| {
             if (leaf.kind == .terminal) {
                 if (leaf.terminal_id) |tid| {
@@ -2325,6 +2986,11 @@ pub const App = struct {
         if (utf8 == null or len == 0) return;
         const slice = utf8[0..len];
 
+        if (self.sidebar_inline_kind != .none) {
+            self.inlineInsertText(slice);
+            return;
+        }
+
         if (self.panes.focusedLeaf()) |leaf| {
             if (leaf.kind == .terminal) {
                 if (leaf.terminal_id) |tid| {
@@ -2342,12 +3008,13 @@ pub const App = struct {
         platform.c.sweep_window_invalidate();
     }
 
-    fn onScroll(ctx: ?*anyopaque, delta_y: i32, _: i32, x: f32, y: f32, _: u32) callconv(.c) void {
+    fn onScroll(ctx: ?*anyopaque, delta_y: i32, _: i32, x: f32, y: f32, mods: u32) callconv(.c) void {
         const self: *App = @ptrCast(@alignCast(ctx.?));
         const notches = @as(f32, @floatFromInt(delta_y)) / 120.0;
 
         if (self.settings.show_sidebar and self.sidebarRect().contains(x, y)) {
-            const max_s = @max(0.0, @as(f32, @floatFromInt(self.tree.visible_indices.items.len)) * 24.0 - self.sidebarRect().height + 40.0);
+            const extra: usize = if (self.sidebar_inline_kind == .new_file or self.sidebar_inline_kind == .new_folder) 1 else 0;
+            const max_s = @max(0.0, @as(f32, @floatFromInt(self.tree.visible_indices.items.len + extra)) * 24.0 - self.sidebarRect().height + 40.0);
             self.sidebar_scroll = std.math.clamp(self.sidebar_scroll - notches * 48.0, 0.0, max_s);
             platform.c.sweep_window_invalidate();
             return;
@@ -2366,6 +3033,11 @@ pub const App = struct {
                     return;
                 }
                 const doc = (if (leaf.active_doc_id) |id| self.findDoc(id) else null) orelse self.activeEditorDoc() orelse return;
+                if ((mods & platform.c.SWEEP_MOD_SHIFT) != 0) {
+                    doc.scroll_x = @max(0.0, doc.scroll_x - notches * self.ed_cell_w * 4.0);
+                    platform.c.sweep_window_invalidate();
+                    return;
+                }
                 const max_scroll = @max(0.0, @as(f32, @floatFromInt(doc.table.lineCount())) * self.ed_cell_h - self.ed_cell_h * 2.0);
                 doc.target_scroll_y = std.math.clamp(doc.target_scroll_y - notches * self.ed_cell_h * 3.5, 0.0, max_scroll);
                 platform.c.sweep_window_request_animation_frame();
@@ -2407,7 +3079,9 @@ pub const App = struct {
 
         // Sidebar right-click context menu
         if (btn == 1 and self.effectiveSidebarWidth() > 10.0 and self.sidebarRect().contains(x, y) and self.tree.root_path != null) {
+            if (self.sidebar_inline_kind != .none) self.cancelSidebarInline();
             self.sidebar_focused = true;
+            var target_node_opt: ?usize = null;
             var target_path_opt: ?[]const u8 = null;
             var target_is_dir = false;
             var has_target = false;
@@ -2418,6 +3092,7 @@ pub const App = struct {
                     const node_idx = self.tree.visible_indices.items[vis_i];
                     const node = self.tree.nodes.items[node_idx];
                     self.selected_sidebar_node = node_idx;
+                    target_node_opt = node_idx;
                     target_path_opt = node.full_path;
                     target_is_dir = node.is_dir;
                     has_target = true;
@@ -2426,11 +3101,33 @@ pub const App = struct {
             platform.c.sweep_window_invalidate();
             const is_dark = self.settings.activeTheme().is_dark;
             const cmd = platform.c.sweep_sidebar_context_menu(x, y, has_target, target_is_dir, is_dark);
-            self.executeSidebarContextAction(cmd, target_path_opt, target_is_dir);
+            self.executeSidebarContextAction(cmd, target_node_opt, target_path_opt, target_is_dir);
             return;
         }
 
         if (btn != 0) return;
+
+        // Clicking outside an active inline input box commits non-empty input or cancels empty input
+        if (self.sidebar_inline_kind != .none) {
+            var keep_inline = false;
+            if (self.sidebarRect().contains(x, y) and y >= m.titlebar_height + 34.0) {
+                const rel_y_check = y - (m.titlebar_height + 34.0) + self.sidebar_scroll;
+                if (rel_y_check >= 0) {
+                    const vis_row: usize = @intFromFloat(@floor(rel_y_check / 24.0));
+                    if (self.sidebar_inline_kind == .rename) {
+                        if (self.sidebar_inline_target_node) |tn| {
+                            if (vis_row < self.tree.visible_indices.items.len and self.tree.visible_indices.items[vis_row] == tn) {
+                                keep_inline = true;
+                            }
+                        }
+                    } else if (vis_row == self.sidebar_inline_insert_vis_idx) {
+                        keep_inline = true;
+                    }
+                }
+            }
+            if (keep_inline) return;
+            self.commitSidebarInline();
+        }
 
         // Titlebar hits
         if (y < m.titlebar_height) {
@@ -2440,23 +3137,11 @@ pub const App = struct {
                 self.executeCommand(.toggle_sidebar);
                 return;
             }
-            const term_x = self.client_w - 138 - 34;
-            const pal_x = term_x - 32;
-            if (x >= term_x and x < self.client_w - 138) {
-                self.pressed_titlebar_btn = 3;
-                self.executeCommand(.toggle_terminal);
-                return;
-            }
-            if (x >= pal_x and x < term_x) {
-                self.pressed_titlebar_btn = 2;
-                self.openCommandPalette();
-                return;
-            }
 
-            const right_reserved: f32 = 216;
+            const right_reserved: f32 = 126;
             var tx: f32 = 44;
             const max_tabs_right = @max(self.client_w - right_reserved, tx + 80);
-            const raw_w = (max_tabs_right - tx - 32) / @as(f32, @floatFromInt(@max(self.docs.items.len, 1)));
+            const raw_w = (max_tabs_right - tx) / @as(f32, @floatFromInt(@max(self.docs.items.len, 1)));
             const tab_w = std.math.clamp(raw_w, 90.0, m.tab_max_width);
             for (self.docs.items) |doc| {
                 if (tx + tab_w > max_tabs_right) break;
@@ -2471,11 +3156,6 @@ pub const App = struct {
                     return;
                 }
                 tx += tab_w;
-            }
-            if (x >= tx and x < tx + 30) {
-                self.pressed_titlebar_btn = 1;
-                _ = self.newScratchDoc() catch {};
-                platform.c.sweep_window_invalidate();
             }
             return;
         }
@@ -2516,43 +3196,50 @@ pub const App = struct {
 
             const rel_y = y - (m.titlebar_height + 34.0) + self.sidebar_scroll;
             if (rel_y >= 0) {
-                const vis_i: usize = @intFromFloat(@floor(rel_y / 24.0));
-                if (vis_i < self.tree.visible_indices.items.len) {
-                    const node_idx = self.tree.visible_indices.items[vis_i];
-                    const node = self.tree.nodes.items[node_idx];
-                    self.selected_sidebar_node = node_idx;
+                const raw_row: usize = @intFromFloat(@floor(rel_y / 24.0));
+                const inserting = (self.sidebar_inline_kind == .new_file or self.sidebar_inline_kind == .new_folder);
+                const vis_i_opt: ?usize = if (inserting) blk: {
+                    if (raw_row == self.sidebar_inline_insert_vis_idx) break :blk null;
+                    break :blk if (raw_row > self.sidebar_inline_insert_vis_idx) raw_row - 1 else raw_row;
+                } else raw_row;
+                if (vis_i_opt) |vis_i| {
+                    if (vis_i < self.tree.visible_indices.items.len) {
+                        const node_idx = self.tree.visible_indices.items[vis_i];
+                        const node = self.tree.nodes.items[node_idx];
+                        self.selected_sidebar_node = node_idx;
 
-                    // Check inline hover actions on row right edge
-                    if (self.hovered_sidebar_row == vis_i) {
-                        const full_w = @max(m.sidebar_width, 140.0);
-                        const slide_x = sb_w - full_w;
-                        const rx_del = slide_x + full_w - 26.0;
-                        const rx_ren = rx_del - 20.0;
-                        const rx_new = rx_ren - 20.0;
-                        if (x >= rx_del and x < rx_del + 18.0) {
-                            self.beginSidebarDelete(node.full_path, node.is_dir);
-                            return;
+                        // Check inline hover actions on row right edge
+                        if (self.hovered_sidebar_row == vis_i) {
+                            const full_w = @max(m.sidebar_width, 140.0);
+                            const slide_x = sb_w - full_w;
+                            const rx_del = slide_x + full_w - 26.0;
+                            const rx_ren = rx_del - 20.0;
+                            const rx_new = rx_ren - 20.0;
+                            if (x >= rx_del and x < rx_del + 18.0) {
+                                self.beginSidebarDelete(node.full_path, node.is_dir);
+                                return;
+                            }
+                            if (x >= rx_ren and x < rx_ren + 18.0) {
+                                self.beginSidebarInlineRename(node_idx);
+                                return;
+                            }
+                            if (node.is_dir and x >= rx_new and x < rx_new + 18.0) {
+                                self.beginSidebarNewFile(node_idx);
+                                return;
+                            }
                         }
-                        if (x >= rx_ren and x < rx_ren + 18.0) {
-                            self.beginSidebarRename(node.full_path, node.is_dir);
-                            return;
-                        }
-                        if (node.is_dir and x >= rx_new and x < rx_new + 18.0) {
-                            self.beginSidebarNewFile(node.full_path);
-                            return;
-                        }
-                    }
 
-                    if (node.is_dir) {
-                        self.last_toggled_dir_idx = node_idx;
-                        self.dir_expand_start_ms = platform.tickMs();
-                        self.tree.toggleDir(self.gpa, node_idx) catch {};
-                        if (platform.c.sweep_animations_enabled()) {
-                            platform.c.sweep_window_request_animation_frame();
+                        if (node.is_dir) {
+                            self.last_toggled_dir_idx = node_idx;
+                            self.dir_expand_start_ms = platform.tickMs();
+                            self.tree.toggleDir(self.gpa, node_idx) catch {};
+                            if (platform.c.sweep_animations_enabled()) {
+                                platform.c.sweep_window_request_animation_frame();
+                            }
+                            platform.c.sweep_window_invalidate();
+                        } else {
+                            self.openFile(node.full_path) catch {};
                         }
-                        platform.c.sweep_window_invalidate();
-                    } else {
-                        self.openFile(node.full_path) catch {};
                     }
                 }
             }
@@ -2574,7 +3261,10 @@ pub const App = struct {
             if (leaf.kind == .editor) {
                 const doc = (if (leaf.active_doc_id) |id| self.findDoc(id) else null) orelse self.activeEditorDoc() orelse return;
                 const off = self.editorOffsetAt(doc, leaf, x, y);
-                if (clicks >= 2) {
+                if (clicks >= 3) {
+                    const line_idx = doc.table.offsetToLineCol(off).line;
+                    doc.cursors.selectLineAt(self.gpa, &doc.table, line_idx) catch {};
+                } else if (clicks == 2) {
                     doc.cursors.selectWordAt(self.gpa, &doc.table, off) catch {};
                 } else if ((mods & platform.c.SWEEP_MOD_ALT) != 0) {
                     doc.cursors.addCursor(self.gpa, Selection.caret(off)) catch {};
@@ -2638,29 +3328,18 @@ pub const App = struct {
             if (x >= 8 and x < 36) {
                 new_tb_btn = 0;
             } else {
-                const term_x = self.client_w - 138 - 34;
-                const pal_x = term_x - 32;
-                if (x >= term_x and x < self.client_w - 138) {
-                    new_tb_btn = 3;
-                } else if (x >= pal_x and x < term_x) {
-                    new_tb_btn = 2;
-                } else {
-                    const right_reserved: f32 = 216;
-                    var tx: f32 = 44;
-                    const max_tabs_right = @max(self.client_w - right_reserved, tx + 80);
-                    const raw_w = (max_tabs_right - tx - 32) / @as(f32, @floatFromInt(@max(self.docs.items.len, 1)));
-                    const tab_w = std.math.clamp(raw_w, 90.0, m.tab_max_width);
-                    for (self.docs.items, 0..) |_, idx| {
-                        if (tx + tab_w > max_tabs_right) break;
-                        if (x >= tx and x < tx + tab_w - 4) {
-                            new_tab = idx;
-                            break;
-                        }
-                        tx += tab_w;
+                const right_reserved: f32 = 126;
+                var tx: f32 = 44;
+                const max_tabs_right = @max(self.client_w - right_reserved, tx + 80);
+                const raw_w = (max_tabs_right - tx) / @as(f32, @floatFromInt(@max(self.docs.items.len, 1)));
+                const tab_w = std.math.clamp(raw_w, 90.0, m.tab_max_width);
+                for (self.docs.items, 0..) |_, idx| {
+                    if (tx + tab_w > max_tabs_right) break;
+                    if (x >= tx and x < tx + tab_w - 4) {
+                        new_tab = idx;
+                        break;
                     }
-                    if (new_tab == null and x >= tx and x < tx + 30) {
-                        new_tb_btn = 1;
-                    }
+                    tx += tab_w;
                 }
             }
         }
@@ -2683,14 +3362,21 @@ pub const App = struct {
             } else {
                 const rel_y = y - (m.titlebar_height + 34.0) + self.sidebar_scroll;
                 if (rel_y >= 0) {
-                    const vis_i: usize = @intFromFloat(@floor(rel_y / 24.0));
-                    if (vis_i < self.tree.visible_indices.items.len) {
-                        new_sb_row = vis_i;
-                        const node = self.tree.nodes.items[self.tree.visible_indices.items[vis_i]];
-                        const rx_del = slide_x + full_w - 26.0;
-                        const rx_ren = rx_del - 20.0;
-                        const rx_new = rx_ren - 20.0;
-                        if (x >= rx_del and x < rx_del + 18.0) new_sb_action = 5 else if (x >= rx_ren and x < rx_ren + 18.0) new_sb_action = 4 else if (node.is_dir and x >= rx_new and x < rx_new + 18.0) new_sb_action = 3;
+                    const raw_row: usize = @intFromFloat(@floor(rel_y / 24.0));
+                    const inserting = (self.sidebar_inline_kind == .new_file or self.sidebar_inline_kind == .new_folder);
+                    const vis_i_opt: ?usize = if (inserting) blk: {
+                        if (raw_row == self.sidebar_inline_insert_vis_idx) break :blk null;
+                        break :blk if (raw_row > self.sidebar_inline_insert_vis_idx) raw_row - 1 else raw_row;
+                    } else raw_row;
+                    if (vis_i_opt) |vis_i| {
+                        if (vis_i < self.tree.visible_indices.items.len) {
+                            new_sb_row = vis_i;
+                            const node = self.tree.nodes.items[self.tree.visible_indices.items[vis_i]];
+                            const rx_del = slide_x + full_w - 26.0;
+                            const rx_ren = rx_del - 20.0;
+                            const rx_new = rx_ren - 20.0;
+                            if (x >= rx_del and x < rx_del + 18.0) new_sb_action = 5 else if (x >= rx_ren and x < rx_ren + 18.0) new_sb_action = 4 else if (node.is_dir and x >= rx_new and x < rx_new + 18.0) new_sb_action = 3;
+                        }
                     }
                 }
             }

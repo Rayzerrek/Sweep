@@ -541,6 +541,78 @@ pub const Document = struct {
         try self.invalidateFromOffset(gpa, r_end.end);
     }
 
+    pub fn duplicateLinesUp(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
+        const prim = self.cursors.primarySelection();
+        const start_line = self.table.offsetToLineCol(prim.start()).line;
+        const end_line = self.table.offsetToLineCol(prim.end()).line;
+        const r_start = self.table.lineRange(start_line);
+        const r_end = self.table.lineRange(end_line);
+
+        const slice = try self.table.copyRangeAlloc(gpa, r_start.start, r_end.end);
+        defer gpa.free(slice);
+        const eol = self.table.line_ending.bytes();
+        const ins = try gpa.alloc(u8, slice.len + eol.len);
+        errdefer gpa.free(ins);
+        @memcpy(ins[0..slice.len], slice);
+        @memcpy(ins[slice.len..], eol);
+
+        const before_cursors = try self.cursors.cloneSlice(gpa);
+        defer gpa.free(before_cursors);
+        try self.table.insert(gpa, r_start.start, ins);
+        const after_cursors = try self.cursors.cloneSlice(gpa);
+        defer gpa.free(after_cursors);
+
+        try self.history.record(gpa, &.{.{
+            .offset = r_start.start,
+            .deleted = &.{},
+            .inserted = ins,
+        }}, before_cursors, 0, after_cursors, 0, .other, timestamp_ms, start_line);
+        try self.invalidateFromOffset(gpa, r_start.start);
+    }
+
+    pub fn insertLineBelow(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
+        const prim = self.cursors.primarySelection();
+        const lc = self.table.offsetToLineCol(prim.head);
+        const r = self.table.lineRange(lc.line);
+        try self.cursors.setSingle(gpa, Selection.caret(r.end));
+        try self.insertNewline(gpa, timestamp_ms);
+    }
+
+    pub fn insertLineAbove(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
+        const prim = self.cursors.primarySelection();
+        const lc = self.table.offsetToLineCol(prim.head);
+        const r = self.table.lineRange(lc.line);
+        const eol = self.table.line_ending.bytes();
+
+        var indent_end = r.start;
+        while (indent_end < r.end) {
+            const b = self.table.byteAt(indent_end) orelse break;
+            if (b != ' ' and b != '\t') break;
+            indent_end += 1;
+        }
+        const indent_len = indent_end - r.start;
+        const ins = try gpa.alloc(u8, indent_len + eol.len);
+        errdefer gpa.free(ins);
+        if (indent_len > 0) {
+            _ = self.table.copyRange(r.start, indent_end, ins[0..indent_len]);
+        }
+        @memcpy(ins[indent_len..], eol);
+
+        const before_cursors = try self.cursors.cloneSlice(gpa);
+        defer gpa.free(before_cursors);
+        try self.table.insert(gpa, r.start, ins);
+        try self.cursors.setSingle(gpa, Selection.caret(r.start + indent_len));
+        const after_cursors = try self.cursors.cloneSlice(gpa);
+        defer gpa.free(after_cursors);
+
+        try self.history.record(gpa, &.{.{
+            .offset = r.start,
+            .deleted = &.{},
+            .inserted = ins,
+        }}, before_cursors, 0, after_cursors, 0, .other, timestamp_ms, lc.line);
+        try self.invalidateFromOffset(gpa, r.start);
+    }
+
     pub fn moveLinesUp(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
         const prim = self.cursors.primarySelection();
         const start_line = self.table.offsetToLineCol(prim.start()).line;
@@ -749,6 +821,10 @@ pub const Document = struct {
 
     pub fn selectNextOccurrence(self: *Document, gpa: std.mem.Allocator) !bool {
         return self.cursors.selectNextOccurrence(gpa, &self.table);
+    }
+
+    pub fn selectAllOccurrences(self: *Document, gpa: std.mem.Allocator) !usize {
+        return self.cursors.selectAllOccurrences(gpa, &self.table);
     }
 
     pub fn replaceCurrent(self: *Document, gpa: std.mem.Allocator, replacement: []const u8, timestamp_ms: i64) !bool {
