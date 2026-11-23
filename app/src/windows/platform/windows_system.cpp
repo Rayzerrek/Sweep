@@ -82,6 +82,24 @@ extern "C" uint64_t sweep_tick_ms(void) {
     return GetTickCount64();
 }
 
+extern "C" double sweep_time_ms(void) {
+    static LARGE_INTEGER freq = {};
+    static LARGE_INTEGER base = {};
+    static bool initialized = false;
+    static bool hasQpc = false;
+    if (!initialized) {
+        initialized = true;
+        hasQpc = QueryPerformanceFrequency(&freq) && freq.QuadPart > 0 && QueryPerformanceCounter(&base);
+    }
+    if (hasQpc) {
+        LARGE_INTEGER now = {};
+        if (QueryPerformanceCounter(&now)) {
+            return static_cast<double>(now.QuadPart - base.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+        }
+    }
+    return static_cast<double>(GetTickCount64());
+}
+
 extern "C" bool sweep_clipboard_read(uint8_t** out_utf8, size_t* out_len) {
     if (!out_utf8 || !out_len) return false;
     *out_utf8 = nullptr;

@@ -21,6 +21,10 @@ pub fn tickMs() i64 {
     return @intCast(c.sweep_tick_ms());
 }
 
+pub fn timeMs() f64 {
+    return c.sweep_time_ms();
+}
+
 extern "kernel32" fn GetFullPathNameW(path: [*:0]const u16, cap: u32, out: [*]u16, part: ?*?[*]u16) callconv(.winapi) u32;
 
 pub fn absolutePath(gpa: std.mem.Allocator, path: []const u8) ![]u8 {

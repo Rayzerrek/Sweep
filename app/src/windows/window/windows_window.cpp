@@ -72,7 +72,8 @@ float gTermCellW = 8.0f, gTermCellH = 18.0f;
 float gTitlebarHeight = 42.0f;
 float gCaptionReserved = 120.0f;
 float gCaptionDragStartX = 280.0f;
-bool gAnimPending = false;
+bool gAnimScheduled = false;
+bool gInRenderFrame = false;
 bool gInvalidatePosted = false;
 ULONGLONG gLspWakeDeadline = 0;
 bool gLspOutputDispatching = false;
@@ -91,15 +92,31 @@ struct ToastState {
     size_t titleLen = 0;
     uint8_t msg[256] = {};
     size_t msgLen = 0;
-    ULONGLONG createdAt = 0;
-    ULONGLONG expiresAt = 0;
+    double createdAt = 0.0;
+    double expiresAt = 0.0;
 } gToast;
 
-float easeOutCubic(float t) {
+float cubicBezier(float x1, float y1, float x2, float y2, float t) {
     if (t <= 0.0f) return 0.0f;
     if (t >= 1.0f) return 1.0f;
-    const float inv = 1.0f - t;
-    return 1.0f - inv * inv * inv;
+    const float cx = 3.0f * x1;
+    const float bx = 3.0f * (x2 - x1) - cx;
+    const float ax = 1.0f - cx - bx;
+    const float cy = 3.0f * y1;
+    const float by = 3.0f * (y2 - y1) - cy;
+    const float ay = 1.0f - cy - by;
+    float u = t;
+    for (int i = 0; i < 5; ++i) {
+        const float x = ((ax * u + bx) * u + cx) * u - t;
+        const float dx = (3.0f * ax * u + 2.0f * bx) * u + cx;
+        if (fabsf(dx) < 1e-5f) break;
+        u = fminf(1.0f, fmaxf(0.0f, u - x / dx));
+    }
+    return ((ay * u + by) * u + cy) * u;
+}
+
+float easeOutStrong(float t) {
+    return cubicBezier(0.23f, 1.0f, 0.32f, 1.0f, t);
 }
 
 bool animationsEnabledInternal() {
@@ -158,7 +175,7 @@ void drawCaptionButtons() {
 
 void drawToastOverlay() {
     if (!gToast.visible) return;
-    const ULONGLONG now = GetTickCount64();
+    const double now = sweep_time_ms();
     if (now >= gToast.expiresAt) {
         gToast.visible = false;
         return;
@@ -166,39 +183,54 @@ void drawToastOverlay() {
 
     float animAlpha = 1.0f;
     float yOffset = 0.0f;
-    if (animationsEnabledInternal()) {
-        const float enterT = static_cast<float>(now - gToast.createdAt) / 200.0f;
-        const float remain = static_cast<float>(gToast.expiresAt - now);
-        if (enterT < 1.0f) {
-            const float e = easeOutCubic(enterT);
-            animAlpha = e;
-            yOffset = (1.0f - e) * 10.0f;
-            sweep_window_request_animation_frame();
-        } else if (remain < 160.0f) {
-            const float exitE = easeOutCubic(remain / 160.0f);
-            animAlpha = exitE;
-            yOffset = (1.0f - exitE) * 6.0f;
-            sweep_window_request_animation_frame();
+    float cardScale = 1.0f;
+    const bool animEnabled = animationsEnabledInternal();
+    const float enterT = static_cast<float>((now - gToast.createdAt) / 220.0);
+    const float remain = static_cast<float>(gToast.expiresAt - now);
+    if (enterT < 1.0f) {
+        const float e = easeOutStrong(enterT);
+        animAlpha = e;
+        if (animEnabled) {
+            yOffset = (1.0f - e) * 12.0f;
+            cardScale = 0.96f + 0.04f * e;
         }
+        sweep_window_request_animation_frame();
+    } else if (remain < 160.0f) {
+        const float exitE = easeOutStrong(remain / 160.0f);
+        animAlpha = exitE;
+        if (animEnabled) {
+            yOffset = (1.0f - exitE) * 8.0f;
+            cardScale = 0.97f + 0.03f * exitE;
+        }
+        sweep_window_request_animation_frame();
     }
 
-    const float w = 310.0f;
-    const float h = gToast.msgLen > 0 ? 58.0f : 40.0f;
-    const float x = gClientW - w - 14.0f;
-    const float y = gClientH - h - 14.0f + yOffset;
+    const float baseW = 310.0f;
+    const float baseH = gToast.msgLen > 0 ? 58.0f : 40.0f;
+    const float baseX = gClientW - baseW - 14.0f;
+    const float baseY = gClientH - baseH - 14.0f + yOffset;
+    const float cx = baseX + baseW * 0.5f;
+    const float cy = baseY + baseH * 0.5f;
+    const float w = baseW * cardScale;
+    const float h = baseH * cardScale;
+    const float x = cx - w * 0.5f;
+    const float y = cy - h * 0.5f;
+
     const uint8_t bgA = static_cast<uint8_t>(244.0f * animAlpha);
     const uint8_t fgA = static_cast<uint8_t>(255.0f * animAlpha);
     const uint32_t kindColor = (gToast.kind == SWEEP_NOTICE_SUCCESS) ? 0x5FB878u :
                                (gToast.kind == SWEEP_NOTICE_WARNING) ? 0xDDB15Bu :
                                (gToast.kind == SWEEP_NOTICE_ERROR) ? 0xE06C75u : gPalette.text_muted;
+    gRenderer.ui.drawRounded(x - 3.0f, y - 2.0f, x + w + 3.0f, y + h + 4.0f, 11.0f, 0.0f, 0x000000u, static_cast<uint8_t>(28.0f * animAlpha));
+    gRenderer.ui.drawRounded(x - 1.5f, y - 0.5f, x + w + 1.5f, y + h + 2.0f, 9.5f, 0.0f, 0x000000u, static_cast<uint8_t>(48.0f * animAlpha));
     gRenderer.ui.drawRounded(x, y, x + w, y + h, 8.0f, 0.0f, gPalette.titlebar_bg, bgA);
     gRenderer.ui.drawRounded(x, y, x + w, y + h, 8.0f, 1.0f, gPalette.border, static_cast<uint8_t>(200.0f * animAlpha));
     gRenderer.ui.drawRounded(x + 12.0f, y + 14.0f, x + 18.0f, y + 20.0f, 3.0f, 0.0f, kindColor, fgA);
     if (gToast.titleLen > 0) {
-        sweep_draw_text_ui(x + 26.0f, y + 8.0f, w - 38.0f, 18.0f, gToast.title, gToast.titleLen, 1, gPalette.text_primary, fgA);
+        sweep_draw_text_ui(x + 26.0f, y + 8.0f, fmaxf(1.0f, w - 38.0f), 18.0f, gToast.title, gToast.titleLen, 1, gPalette.text_primary, fgA);
     }
     if (gToast.msgLen > 0) {
-        sweep_draw_text_ui(x + 26.0f, y + 28.0f, w - 38.0f, 20.0f, gToast.msg, gToast.msgLen, 4, gPalette.text_muted, fgA);
+        sweep_draw_text_ui(x + 26.0f, y + 28.0f, fmaxf(1.0f, w - 38.0f), 20.0f, gToast.msg, gToast.msgLen, 4, gPalette.text_muted, fgA);
     }
 }
 
@@ -280,13 +312,27 @@ void updateCursorShape() {
 void renderCurrentFrame() {
     if (!gRenderer.ready()) return;
     gInvalidatePosted = false;
-    gAnimPending = false;
+    gInRenderFrame = true;
+    const bool runTick = gAnimScheduled;
+    gAnimScheduled = false;
+    if (runTick && gCallbacks.tick) gCallbacks.tick(gCallbacks.context);
     const uint8_t bgOpacity = gRenderer.composition() ? 228 : 255;
-    if (FAILED(gRenderer.beginFrame(gPalette.window_bg, bgOpacity))) return;
+    if (FAILED(gRenderer.beginFrame(gPalette.window_bg, bgOpacity))) {
+        gInRenderFrame = false;
+        return;
+    }
     if (gCallbacks.paint) gCallbacks.paint(gCallbacks.context);
     drawCaptionButtons();
     drawToastOverlay();
-    gRenderer.endFrame();
+    const HRESULT presentHr = gRenderer.endFrame();
+    gInRenderFrame = false;
+    if (gAnimScheduled && !gSmokeTestMode && mainHwnd) {
+        if (gRenderer.isWarp() || presentHr == DXGI_STATUS_OCCLUDED || IsIconic(mainHwnd)) {
+            SetTimer(mainHwnd, kTickTimerId, 16, nullptr);
+        } else {
+            sweep_window_invalidate();
+        }
+    }
 }
 
 void dispatchLspOutput(HWND hwnd) {
@@ -664,12 +710,8 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_TIMER:
         if (wp == kTickTimerId) {
-            if (!gAnimPending) {
-                KillTimer(hwnd, kTickTimerId);
-            } else {
-                if (gCallbacks.tick) gCallbacks.tick(gCallbacks.context);
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
+            KillTimer(hwnd, kTickTimerId);
+            if (gAnimScheduled) sweep_window_invalidate();
             return 0;
         }
         if (wp == kCursorTimerId) {
@@ -811,10 +853,13 @@ extern "C" void sweep_window_invalidate(void) {
 }
 
 extern "C" void sweep_window_request_animation_frame(void) {
-    if (!mainHwnd) return;
-    if (!gAnimPending) {
-        gAnimPending = true;
-        SetTimer(mainHwnd, kTickTimerId, 16, nullptr);
+    gAnimScheduled = true;
+    if (!gInRenderFrame && mainHwnd) {
+        if (gRenderer.isWarp() || IsIconic(mainHwnd)) {
+            SetTimer(mainHwnd, kTickTimerId, 16, nullptr);
+        } else {
+            sweep_window_invalidate();
+        }
     }
 }
 
@@ -879,15 +924,20 @@ extern "C" void sweep_window_schedule_lsp_wake(uint32_t delay_ms) {
 }
 
 extern "C" void sweep_window_toast(uint32_t kind, const uint8_t* title, size_t title_len, const uint8_t* msg, size_t msg_len) {
+    const double now = sweep_time_ms();
+    const bool wasVisible = gToast.visible && now < gToast.expiresAt;
     gToast.visible = true;
     gToast.kind = kind;
     gToast.titleLen = title && title_len ? (title_len < sizeof(gToast.title) ? title_len : sizeof(gToast.title)) : 0;
     if (gToast.titleLen) memcpy(gToast.title, title, gToast.titleLen);
     gToast.msgLen = msg && msg_len ? (msg_len < sizeof(gToast.msg) ? msg_len : sizeof(gToast.msg)) : 0;
     if (gToast.msgLen) memcpy(gToast.msg, msg, gToast.msgLen);
-    const ULONGLONG now = GetTickCount64();
-    gToast.createdAt = now;
-    gToast.expiresAt = now + 2600;
+    if (!wasVisible) {
+        gToast.createdAt = now;
+    } else if (now - gToast.createdAt >= 220.0) {
+        gToast.createdAt = now - 220.0;
+    }
+    gToast.expiresAt = now + 2600.0;
     if (mainHwnd) {
         SetTimer(mainHwnd, kToastTimerId, 2650, nullptr);
         sweep_window_invalidate();

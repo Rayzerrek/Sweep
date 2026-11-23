@@ -3,11 +3,19 @@ const builtin = @import("builtin");
 const lua = @import("lua");
 const Settings = @import("../workspace/settings.zig").Settings;
 
+pub const lsp_search_paths_capacity = 4096;
+
 pub const Config = struct {
     editor: Settings = .{},
     restore_session: bool = true,
     lsp_enabled: bool = true,
     workspace_tools: bool = true,
+    lsp_search_paths: [lsp_search_paths_capacity]u8 = undefined,
+    lsp_search_paths_len: usize = 0,
+
+    pub fn lspSearchPaths(self: *const Config) []const u8 {
+        return self.lsp_search_paths[0..self.lsp_search_paths_len];
+    }
 };
 
 const max_source = 64 * 1024;
@@ -88,10 +96,46 @@ fn readLsp(state: *State, config: *Config) !void {
     if (lua.lua_type(state, -1) != lua.LUA_TTABLE) return error.InvalidConfigValue;
     var fields = FieldIterator.init(state);
     while (fields.next()) |key| {
-        switch (std.meta.stringToEnum(enum { enabled, workspace_tools }, key) orelse continue) {
+        switch (std.meta.stringToEnum(enum { enabled, workspace_tools, search_paths }, key) orelse continue) {
             .enabled => config.lsp_enabled = try readBool(state),
             .workspace_tools => config.workspace_tools = try readBool(state),
+            .search_paths => try readSearchPaths(state, config),
         }
+    }
+}
+
+fn readSearchPaths(state: *State, config: *Config) !void {
+    if (lua.lua_type(state, -1) != lua.LUA_TTABLE) return error.InvalidConfigValue;
+    const table = lua.lua_gettop(state);
+    const count = lua.lua_rawlen(state, table);
+    if (count > lsp_search_paths_capacity) return error.InvalidConfigValue;
+
+    // Reject non-array keys and holes, including keys outside Lua's raw length.
+    lua.lua_pushnil(state);
+    var seen: usize = 0;
+    while (lua.lua_next(state, table) != 0) : (seen += 1) {
+        if (lua.lua_isinteger(state, -2) == 0) return error.InvalidConfigValue;
+        const index = lua.lua_tointegerx(state, -2, null);
+        if (index < 1 or index > @as(lua.lua_Integer, @intCast(count))) return error.InvalidConfigValue;
+        lua.lua_settop(state, -2);
+    }
+    if (seen != count) return error.InvalidConfigValue;
+
+    for (0..count) |i| {
+        if (lua.lua_rawgeti(state, table, @intCast(i + 1)) != lua.LUA_TSTRING) return error.InvalidConfigValue;
+        const path = readString(state, -1);
+        if (path.len == 0 or !std.unicode.utf8ValidateSlice(path)) return error.InvalidConfigValue;
+        for (path) |byte| {
+            if (byte < 32 or byte == ';' or byte == '"') return error.InvalidConfigValue;
+        }
+        const start = config.lsp_search_paths_len + @intFromBool(i != 0);
+        if (start > lsp_search_paths_capacity or path.len > lsp_search_paths_capacity - start) {
+            return error.InvalidConfigValue;
+        }
+        if (i != 0) config.lsp_search_paths[start - 1] = ';';
+        @memcpy(config.lsp_search_paths[start..][0..path.len], path);
+        config.lsp_search_paths_len = start + path.len;
+        lua.lua_settop(state, -2);
     }
 }
 
@@ -167,6 +211,19 @@ test "Lua overrides application settings and preserves omitted defaults" {
     try std.testing.expectEqual(@as(f32, 240.5), config.editor.sidebar_width);
     try std.testing.expect(!config.editor.show_line_numbers and !config.editor.cursor_blink);
     try std.testing.expect(config.editor.insert_spaces and config.editor.highlight_active_line and config.editor.show_sidebar);
+}
+
+test "Lua reads LSP search paths in array order" {
+    const config = try evaluate(
+        \\return { lsp = { search_paths = { [2] = [[C:\tools for Sweep]], [1] = 'tools/bin', [3] = 'é/bin' } } }
+    );
+    try std.testing.expectEqualStrings("tools/bin;C:\\tools for Sweep;é/bin", config.lspSearchPaths());
+    try std.testing.expect(config.workspace_tools);
+    const defaults = try evaluate("return {}");
+    try std.testing.expectEqualStrings("", defaults.lspSearchPaths());
+    try std.testing.expectError(error.InvalidConfigValue, evaluate("return { lsp = { search_paths = { [2] = 'bin' } } }"));
+    try std.testing.expectError(error.InvalidConfigValue, evaluate("return { lsp = { search_paths = { 'one;two' } } }"));
+    try std.testing.expectError(error.InvalidConfigValue, evaluate("return { lsp = { search_paths = { 'one\\0two' } } }"));
 }
 
 test "Lua rejects malformed configuration and cannot access standard libraries" {

@@ -196,16 +196,22 @@ bool createDialogControls() {
 
         HWND fontCb = makeCombo(idSetFontFamily);
         complete = complete && fontCb;
-        const wchar_t* fontChoices[] = { L"Cascadia Code", L"Cascadia Mono", L"Consolas", L"JetBrains Mono", L"Courier New" };
+        const wchar_t* fontChoices[] = {
+            L"IoskeleyMono Nerd Font", L"Cascadia Code", L"Cascadia Mono",
+            L"JetBrains Mono", L"Fira Code", L"Consolas", L"Courier New",
+        };
         wchar_t curFont[128] = {};
         MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(state.settings.font_family), -1, curFont, ARRAYSIZE(curFont));
-        int fontSel = 0;
+        int fontSel = -1;
         if (fontCb) {
             for (int i = 0; i < static_cast<int>(ARRAYSIZE(fontChoices)); ++i) {
                 if (SendMessageW(fontCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(fontChoices[i])) < 0) complete = false;
                 if (_wcsicmp(curFont, fontChoices[i]) == 0) fontSel = i;
             }
-            SendMessageW(fontCb, CB_SETCURSEL, fontSel, 0);
+            if (fontSel < 0 && curFont[0]) {
+                if (SendMessageW(fontCb, CB_INSERTSTRING, 0, reinterpret_cast<LPARAM>(curFont)) >= 0) fontSel = 0;
+            }
+            SendMessageW(fontCb, CB_SETCURSEL, fontSel >= 0 ? fontSel : 0, 0);
         }
 
         wchar_t numBuf[16] = {};
@@ -286,7 +292,7 @@ void layoutDialogControls() {
     };
 
     if (state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN) {
-        place(idQuery, px(20), px(18), w - px(40), px(24));
+        place(idQuery, px(38), px(18), w - px(58), px(24));
         place(idList, px(12), px(54), w - px(24), h - px(96));
     } else if (state.kind == SWEEP_DIALOG_QUICK_INPUT) {
         place(idTitle, px(20), px(14), w - px(40), px(20));

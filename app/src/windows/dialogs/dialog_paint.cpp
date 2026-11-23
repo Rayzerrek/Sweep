@@ -98,6 +98,27 @@ void paintDialogBackground(HDC dc, RECT client) {
 
     if (state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN) {
         drawEditFrame(dc, idQuery);
+        if (HWND edit = GetDlgItem(state.window, idQuery)) {
+            const RECT frame = editFrame(edit);
+            const float cy = (frame.top + frame.bottom) * 0.5f;
+            const float s = state.scale;
+            Gdiplus::Graphics g(dc);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            Gdiplus::Pen pen(Gdiplus::Color(255, GetRValue(muted), GetGValue(muted), GetBValue(muted)), 1.3f * s);
+            pen.SetStartCap(Gdiplus::LineCapRound);
+            pen.SetEndCap(Gdiplus::LineCapRound);
+            if (state.kind == SWEEP_DIALOG_COMMAND_PALETTE) {
+                const float x = static_cast<float>(frame.left) + 12.0f * s;
+                const Gdiplus::PointF chevron[] = {
+                    { x, cy - 3.5f * s }, { x + 4.0f * s, cy }, { x, cy + 3.5f * s },
+                };
+                g.DrawLines(&pen, chevron, ARRAYSIZE(chevron));
+            } else {
+                const float cx = static_cast<float>(frame.left) + 14.0f * s;
+                g.DrawEllipse(&pen, cx - 4.0f * s, cy - 4.5f * s, 7.5f * s, 7.5f * s);
+                g.DrawLine(&pen, cx + 2.5f * s, cy + 2.0f * s, cx + 5.5f * s, cy + 5.0f * s);
+            }
+        }
         if (state.visibleCount == 0) {
             RECT emptyRc = { px(20), px(64), client.right - px(20), px(110) };
             HGDIOBJ old = SelectObject(dc, state.font);
@@ -225,10 +246,20 @@ static void drawListItemRow(const DRAWITEMSTRUCT& dis) {
         GetTextExtentPoint32W(dis.hDC, item.detail, static_cast<int>(wcslen(item.detail)), &size);
         RECT detail = label;
         const LONG maxWidth = (detail.right - detail.left) / 2;
-        detail.left = detail.right - (size.cx < maxWidth ? size.cx : maxWidth);
-        SetTextColor(dis.hDC, toColorRef(state.palette.text_muted));
-        DrawTextW(dis.hDC, item.detail, -1, &detail, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS | DT_NOPREFIX);
-        label.right = detail.left - px(14);
+        const LONG textW = size.cx < maxWidth ? size.cx : maxWidth;
+        if (state.kind == SWEEP_DIALOG_COMMAND_PALETTE) {
+            RECT cap = { detail.right - textW - px(12), dis.rcItem.top + px(6), detail.right, dis.rcItem.bottom - px(6) };
+            fillRoundedRect(dis.hDC, cap, fieldBg(), toColorRef(state.palette.border), static_cast<float>(px(4)));
+            detail = cap;
+            SetTextColor(dis.hDC, toColorRef(state.palette.text_muted));
+            DrawTextW(dis.hDC, item.detail, -1, &detail, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            label.right = cap.left - px(12);
+        } else {
+            detail.left = detail.right - textW;
+            SetTextColor(dis.hDC, toColorRef(state.palette.text_muted));
+            DrawTextW(dis.hDC, item.detail, -1, &detail, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS | DT_NOPREFIX);
+            label.right = detail.left - px(14);
+        }
     }
     SelectObject(dis.hDC, selected ? state.boldFont : state.font);
     SetTextColor(dis.hDC, toColorRef(state.palette.text_primary));

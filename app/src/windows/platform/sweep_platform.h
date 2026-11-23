@@ -186,6 +186,7 @@ bool sweep_save_file_dialog(const uint8_t* default_name, size_t default_len, uin
 // System, clipboard, filesystem, args, and libghostty-vt loader
 void* sweep_terminal_symbol(const char* name);
 uint64_t sweep_tick_ms(void);
+double sweep_time_ms(void);
 bool sweep_clipboard_read(uint8_t** out_utf8, size_t* out_len);
 void sweep_clipboard_free(uint8_t* ptr);
 bool sweep_clipboard_write(const uint8_t* utf8, size_t len);
@@ -218,11 +219,13 @@ bool sweep_pty_resize(SweepPty* pty, uint16_t cols, uint16_t rows);
 void sweep_pty_close(SweepPty* pty);
 void sweep_pty_drain_closed(void);
 
-// Language servers (0 TypeScript/JavaScript, 1 Python, 2 Java, 3 Zig).
+// Language servers (0 TypeScript/JavaScript, 1 Python, 2 Java, 3 Zig, 4 C/C++).
 // Window-thread calls. Launch and stop are asynchronous; stop consumes the handle.
-SweepLsp* sweep_lsp_start(uint32_t server_kind, uint32_t token, const uint8_t* root, size_t root_len, bool workspace_tools);
+SweepLsp* sweep_lsp_start(uint32_t kind, uint32_t token, const uint8_t* root, size_t root_len, bool workspace_tools,
+    const uint8_t* search_paths, size_t search_paths_len);
 // Copies one UTF-8 JSON payload (up to 8 MiB); returns false if the queue is full or closed.
 bool sweep_lsp_send(SweepLsp* server, const uint8_t* json, size_t len);
+size_t sweep_lsp_server_name(SweepLsp* server, uint8_t* out_utf8, size_t cap);
 void sweep_lsp_stop(SweepLsp* server);
 
 #ifdef __cplusplus
