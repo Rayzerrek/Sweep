@@ -28,11 +28,11 @@ jobs:
       - name: Run Zig core unit tests
         run: pixi run test-core
 
-      - name: Build Sweep (ReleaseSafe)
+      - name: Build Sweep (Debug)
         run: pixi run build
 
-      - name: Build Sweep (Debug)
-        run: pixi run zig build -Doptimize=debug
+      - name: Build Sweep (ReleaseSafe)
+        run: pixi run zig build -Drelease
 
       - name: Run test suite
         run: pixi run test
