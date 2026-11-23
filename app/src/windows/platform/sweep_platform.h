@@ -10,6 +10,7 @@ extern "C" {
 #endif
 
 typedef struct SweepPty SweepPty;
+typedef struct SweepLsp SweepLsp;
 
 typedef struct {
     float x;
@@ -136,6 +137,9 @@ typedef struct {
     void (*cursor_wake)(void* ctx);
     bool (*close_requested)(void* ctx);
     void (*dialog_event)(void* ctx, uint32_t ev, uint32_t value, const uint8_t* text, size_t len, const uint8_t* text2, size_t len2, SweepUserSettings settings);
+    // Runs on the window thread. bytes is borrowed; NULL means launch failure or exit.
+    void (*lsp_message)(void* ctx, uint32_t token, const uint8_t* bytes, size_t len);
+    void (*lsp_wake)(void* ctx);
 } SweepWindowCallbacks;
 
 typedef struct {
@@ -153,6 +157,7 @@ void sweep_window_set_title(const uint8_t* utf8, size_t len);
 void sweep_window_set_chrome_palette(SweepChromePalette palette);
 void sweep_window_set_fonts(const uint8_t* family_utf8, size_t len, float editor_size, float terminal_size, float* out_ed_w, float* out_ed_h, float* out_term_w, float* out_term_h);
 void sweep_window_schedule_cursor_wake(uint32_t delay_ms);
+void sweep_window_schedule_lsp_wake(uint32_t delay_ms);
 void sweep_window_toast(uint32_t kind, const uint8_t* title, size_t title_len, const uint8_t* msg, size_t msg_len);
 void sweep_window_set_caption_drag_region(float drag_start_x_dip, float right_reserved_dip, float titlebar_height_dip);
 bool sweep_animations_enabled(void);
@@ -208,6 +213,13 @@ int sweep_pty_write(SweepPty* pty, const uint8_t* bytes, size_t len);
 bool sweep_pty_resize(SweepPty* pty, uint16_t cols, uint16_t rows);
 void sweep_pty_close(SweepPty* pty);
 void sweep_pty_drain_closed(void);
+
+// Language servers (0 TypeScript/JavaScript, 1 Python, 2 Java, 3 Zig).
+// Window-thread calls. Launch and stop are asynchronous; stop consumes the handle.
+SweepLsp* sweep_lsp_start(uint32_t server_kind, uint32_t token, const uint8_t* root, size_t root_len);
+// Copies one UTF-8 JSON payload (up to 8 MiB); returns false if the queue is full or closed.
+bool sweep_lsp_send(SweepLsp* server, const uint8_t* json, size_t len);
+void sweep_lsp_stop(SweepLsp* server);
 
 #ifdef __cplusplus
 }

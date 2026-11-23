@@ -9,6 +9,7 @@ A fast, native Windows code editor built for Sublime Text speed with a native Wi
 - **Native Windows UI & dialogs**: Borderless window with Windows caption gestures and owned Win32 dialogs. Command Palette, Quick Open, Go to Line, and Settings block editor input; floating Find & Replace lets you keep editing.
 - **Integrated terminal**: Embedded ConPTY + `libghostty-vt` terminal panes living inside the unified split-pane tree alongside editor panes.
 - **Graphite workspace**: Neutral selection and focus states, stable tabs with overflow arrows, and color reserved for syntax and terminal output.
+- **Language-aware completion**: Lazy LSP sessions for TypeScript/JavaScript, Python, Java, and Zig. Servers are installed separately.
 
 ## Project Layout
 
@@ -44,6 +45,44 @@ Launch with a file or workspace directory:
 .\app\zig-out\bin\sweep.exe app\src\zig\main.zig
 ```
 
+## Language Servers
+
+Open the project root as a folder so the server can use its build and dependency configuration. Type to request suggestions after a short pause, or press `Ctrl+Space` to request them immediately. Use `↑`/`↓` and `Enter`/`Tab`, click a suggestion to apply it, or press `Esc` to dismiss it. Completion is available at a single caret in saved or unsaved named files.
+
+Sweep applies plain-text suggestions and any additional edits included in the completion response as one undo step. Snippet expansion and server-side resolution of additional edits are not supported.
+
+| Language | Server on `PATH` | Executable override |
+| --- | --- | --- |
+| TypeScript / JavaScript (including TSX and JSX) | `typescript-language-server` (`npm install -g typescript typescript-language-server`) | `SWEEP_LSP_TYPESCRIPT` |
+| Python (including stubs) | `pyright-langserver` (`npm install -g pyright`) | `SWEEP_LSP_PYTHON` |
+| Java | [`jdtls`](https://github.com/eclipse-jdtls/eclipse.jdt.ls), with the JDK required by your release | `SWEEP_LSP_JAVA` |
+| Zig | [`zls`](https://github.com/zigtools/zls), matching your Zig toolchain | `SWEEP_LSP_ZIG` |
+
+Overrides are absolute executable paths (`.exe` or `.cmd`), without command-line arguments. The TypeScript and Python launchers receive `--stdio` automatically. Start Sweep from the environment containing these settings. Language servers are external processes that may load project build configuration; use them with projects you trust.
+
+### Java without a `jdtls.exe` or `jdtls.cmd` launcher
+
+For an extracted JDT LS distribution, point Sweep at `java.exe` and pass absolute paths to the launcher JAR and Windows configuration:
+
+```powershell
+$jdtls = 'C:\tools\jdtls'
+$launcher = (Get-ChildItem "$jdtls\plugins\org.eclipse.equinox.launcher_*.jar" | Select-Object -First 1).FullName
+$env:SWEEP_LSP_JAVA = "$env:JAVA_HOME\bin\java.exe"
+$env:SWEEP_LSP_JAVA_ARGS = @(
+    '-Declipse.application=org.eclipse.jdt.ls.core.id1'
+    '-Dosgi.bundles.defaultStartLevel=4'
+    '-Declipse.product=org.eclipse.jdt.ls.core.product'
+    '-Xmx1G'
+    '--add-modules=ALL-SYSTEM'
+    '--add-opens java.base/java.util=ALL-UNNAMED'
+    '--add-opens java.base/java.lang=ALL-UNNAMED'
+    "-jar `"$launcher`""
+    "-configuration `"$jdtls\config_win`""
+) -join ' '
+```
+
+When launching `java.exe` without `-data`, Sweep assigns a workspace-specific data directory under `%LOCALAPPDATA%\Sweep\jdtls`. If you supply `-data` or use another launcher, make sure each workspace has a separate data directory. Leave JDT LS in stdio mode (do not set `CLIENT_PORT`).
+
 ## Tabs and Context Menus
 
 Drag tabs to reorder them, middle-click to close, or use the arrows to reach hidden tabs.
@@ -57,6 +96,7 @@ Open the context menu with a right click, the Menu key, or `Shift+F10`. Use `↑
 | `Ctrl+Shift+P` | Command Palette |
 | `Ctrl+P` | Quick Open (`file:line`) |
 | `Ctrl+G` | Go to Line (`line:col`) |
+| `Ctrl+Space` | Request language server completion |
 | `Ctrl+F` / `Ctrl+H` | Find / Find and Replace |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / Previous Tab |
 | `Ctrl+,` | Settings |

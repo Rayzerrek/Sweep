@@ -8,6 +8,7 @@ pub const Language = enum {
     go,
     ts_js,
     python,
+    java,
     json,
     html_css,
     markdown,
@@ -23,6 +24,7 @@ pub const Language = enum {
             .go => "Go",
             .ts_js => "TypeScript / JS",
             .python => "Python",
+            .java => "Java",
             .json => "JSON",
             .html_css => "HTML / CSS",
             .markdown => "Markdown",
@@ -33,7 +35,7 @@ pub const Language = enum {
 
     pub fn lineCommentPrefix(self: Language) ?[]const u8 {
         return switch (self) {
-            .zig, .c_cpp, .rust, .go, .ts_js, .hlsl => "//",
+            .zig, .c_cpp, .rust, .go, .ts_js, .java, .hlsl => "//",
             .python, .shell => "#",
             .plain, .json, .html_css, .markdown => null,
         };
@@ -44,7 +46,7 @@ pub const Language = enum {
         if (eqlIgnoreCase(base, "Dockerfile") or eqlIgnoreCase(base, "Makefile")) return .shell;
         const dot = std.mem.lastIndexOfScalar(u8, base, '.') orelse return .plain;
         const ext = base[dot + 1 ..];
-        if (eqlIgnoreCase(ext, "zig")) return .zig;
+        if (eqlIgnoreCase(ext, "zig") or eqlIgnoreCase(ext, "zon")) return .zig;
         if (eqlIgnoreCase(ext, "c") or eqlIgnoreCase(ext, "h") or
             eqlIgnoreCase(ext, "cpp") or eqlIgnoreCase(ext, "hpp") or
             eqlIgnoreCase(ext, "cc") or eqlIgnoreCase(ext, "cxx") or
@@ -52,9 +54,11 @@ pub const Language = enum {
         if (eqlIgnoreCase(ext, "rs")) return .rust;
         if (eqlIgnoreCase(ext, "go")) return .go;
         if (eqlIgnoreCase(ext, "ts") or eqlIgnoreCase(ext, "tsx") or
+            eqlIgnoreCase(ext, "mts") or eqlIgnoreCase(ext, "cts") or
             eqlIgnoreCase(ext, "js") or eqlIgnoreCase(ext, "jsx") or
             eqlIgnoreCase(ext, "mjs") or eqlIgnoreCase(ext, "cjs")) return .ts_js;
-        if (eqlIgnoreCase(ext, "py") or eqlIgnoreCase(ext, "pyw")) return .python;
+        if (eqlIgnoreCase(ext, "py") or eqlIgnoreCase(ext, "pyw") or eqlIgnoreCase(ext, "pyi")) return .python;
+        if (eqlIgnoreCase(ext, "java")) return .java;
         if (eqlIgnoreCase(ext, "json") or eqlIgnoreCase(ext, "jsonc") or eqlIgnoreCase(ext, "toml")) return .json;
         if (eqlIgnoreCase(ext, "html") or eqlIgnoreCase(ext, "htm") or
             eqlIgnoreCase(ext, "css") or eqlIgnoreCase(ext, "scss") or
@@ -259,7 +263,7 @@ pub fn tokenizeLine(
             try out_tokens.append(gpa, .{ .start = @intCast(s), .len = @intCast(i - s), .kind = .preprocessor });
             continue;
         }
-        if ((lang == .zig or lang == .python or lang == .ts_js) and ch == '@') {
+        if ((lang == .zig or lang == .python or lang == .ts_js or lang == .java) and ch == '@') {
             const s = i;
             i += 1;
             while (i < line.len and isIdentChar(line[i])) : (i += 1) {}
@@ -267,9 +271,10 @@ pub fn tokenizeLine(
             continue;
         }
 
-        // Python triple-quoted strings
-        if (lang == .python and i + 2 < line.len and ((ch == '"' and line[i + 1] == '"' and line[i + 2] == '"') or
-            (ch == '\'' and line[i + 1] == '\'' and line[i + 2] == '\'')))
+        // Python triple-quoted strings and Java text blocks
+        if ((lang == .python or lang == .java) and i + 2 < line.len and
+            (std.mem.eql(u8, line[i .. i + 3], "\"\"\"") or
+                (lang == .python and std.mem.eql(u8, line[i .. i + 3], "'''"))))
         {
             const quote_seq = line[i .. i + 3];
             if (std.mem.indexOfPos(u8, line, i + 3, quote_seq)) |close_pos| {
@@ -368,14 +373,14 @@ fn tokenizeMarkdown(
 
 fn hasLineCommentSlash(lang: Language) bool {
     return switch (lang) {
-        .zig, .c_cpp, .rust, .go, .ts_js, .hlsl, .json => true,
+        .zig, .c_cpp, .rust, .go, .ts_js, .java, .hlsl, .json => true,
         else => false,
     };
 }
 
 fn hasBlockCommentSlash(lang: Language) bool {
     return switch (lang) {
-        .c_cpp, .rust, .go, .ts_js, .hlsl, .html_css => true,
+        .c_cpp, .rust, .go, .ts_js, .java, .hlsl, .html_css => true,
         else => false,
     };
 }
@@ -391,6 +396,10 @@ fn findBlockCommentEnd(lang: Language, line: []const u8, from: usize) ?usize {
 }
 
 fn findMultilineStringEnd(lang: Language, line: []const u8, from: usize) ?usize {
+    if (lang == .java) {
+        const pos = std.mem.indexOfPos(u8, line, from, "\"\"\"") orelse return null;
+        return pos + 3;
+    }
     if (lang == .python) {
         if (std.mem.indexOfPos(u8, line, from, "\"\"\"")) |pos| return pos + 3;
         if (std.mem.indexOfPos(u8, line, from, "'''")) |pos| return pos + 3;
@@ -470,6 +479,7 @@ fn isBuiltinType(lang: Language, word: []const u8) bool {
         }),
         .ts_js => eqlAny(word, &.{ "string", "number", "boolean", "void", "any", "never", "unknown", "object" }),
         .python => eqlAny(word, &.{ "int", "float", "str", "bool", "list", "dict", "set", "tuple", "bytes" }),
+        .java => eqlAny(word, &.{ "boolean", "byte", "char", "double", "float", "int", "long", "short", "void" }),
         .hlsl => eqlAny(word, &.{ "float", "float2", "float3", "float4", "uint", "int", "bool", "Texture2D", "SamplerState" }),
         else => false,
     };
@@ -515,6 +525,13 @@ fn isKeyword(lang: Language, word: []const u8) bool {
             "break",   "continue", "pass",     "import", "from",  "as",    "with", "try", "except",
             "finally", "raise",    "yield",    "lambda", "async", "await", "and",  "or",  "not",
             "is",      "global",   "nonlocal", "assert", "del",
+        }),
+        .java => eqlAny(word, &.{
+            "abstract",     "assert", "break",      "case",      "catch",  "class",   "continue", "default",
+            "do",           "else",   "enum",       "extends",   "final",  "finally", "for",      "if",
+            "implements",   "import", "instanceof", "interface", "native", "new",     "package",  "private",
+            "protected",    "public", "record",     "return",    "sealed", "static",  "super",    "switch",
+            "synchronized", "throw",  "throws",     "transient", "try",    "var",     "volatile", "while",
         }),
         .shell => eqlAny(word, &.{
             "if",    "then", "else", "elif",     "fi",     "for",   "in",     "do",    "done",

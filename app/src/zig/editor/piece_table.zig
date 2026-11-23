@@ -53,6 +53,18 @@ pub const PieceTable = struct {
     total_line_breaks: usize,
     line_ending: LineEnding,
     last_insert_end: ?usize,
+    revision: u64 = 0,
+    change_observer: ?ChangeObserver = null,
+
+    pub const ChangeObserver = struct {
+        context: *anyopaque,
+        // Runs immediately before a committed mutation, with the old positions.
+        before: *const fn (*anyopaque, *const PieceTable, usize, usize, []const u8) void,
+    };
+
+    fn notifyChange(self: *PieceTable, start: usize, end: usize, text: []const u8) void {
+        if (self.change_observer) |observer| observer.before(observer.context, self, start, end, text);
+    }
 
     pub fn initEmpty() PieceTable {
         return .{
@@ -182,6 +194,8 @@ pub const PieceTable = struct {
                 var pos: usize = 0;
                 for (self.pieces.items) |*piece| {
                     if (pos + piece.len == offset and piece.source == .add and piece.start + piece.len == add_start) {
+                        self.notifyChange(offset, offset, text);
+                        self.revision +%= 1;
                         piece.len += text.len;
                         piece.line_breaks += added_breaks;
                         self.total_bytes += text.len;
@@ -202,6 +216,11 @@ pub const PieceTable = struct {
         };
 
         const loc = self.locateOffset(offset);
+        if (self.change_observer != null) {
+            const extra: usize = if (loc.piece_idx == self.pieces.items.len or loc.in_piece == 0) 1 else 2;
+            try self.pieces.ensureUnusedCapacity(gpa, extra);
+            self.notifyChange(offset, offset, text);
+        }
         if (loc.piece_idx == self.pieces.items.len) {
             try self.pieces.append(gpa, new_piece);
         } else if (loc.in_piece == 0) {
@@ -213,6 +232,7 @@ pub const PieceTable = struct {
             const replacement = [_]Piece{ left, new_piece, right };
             try self.pieces.replaceRange(gpa, loc.piece_idx, 1, &replacement);
         }
+        self.revision +%= 1;
 
         self.total_bytes += text.len;
         self.total_line_breaks += added_breaks;
@@ -256,6 +276,9 @@ pub const PieceTable = struct {
                 buf[count] = s;
                 count += 1;
             }
+            // Replacing one piece by two is the only delete path that can grow the list.
+            if (self.change_observer != null and count == 2) try self.pieces.ensureUnusedCapacity(gpa, 1);
+            if (self.change_observer != null) self.notifyChange(start, end, "");
             try self.pieces.replaceRange(gpa, start_loc.piece_idx, 1, buf[0..count]);
         } else {
             var replace_start = start_loc.piece_idx;
@@ -295,11 +318,13 @@ pub const PieceTable = struct {
                 buf[count] = s;
                 count += 1;
             }
+            if (self.change_observer != null) self.notifyChange(start, end, "");
             try self.pieces.replaceRange(gpa, replace_start, replace_end - replace_start, buf[0..count]);
         }
 
         self.total_bytes -= del_len;
         self.total_line_breaks -= removed_breaks;
+        self.revision +%= 1;
     }
 
     pub fn byteAt(self: *const PieceTable, offset: usize) ?u8 {

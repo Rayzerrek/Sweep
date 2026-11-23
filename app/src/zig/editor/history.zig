@@ -102,9 +102,6 @@ pub const History = struct {
         timestamp_ms: i64,
         line_hint: usize,
     ) !void {
-        for (self.redo_stack.items) |*g| g.deinit(gpa);
-        self.redo_stack.clearRetainingCapacity();
-
         // Coalesce contiguous single-op typing within 500ms on the same line, never across a save point.
         if (kind == .typing and self.current_seq != self.saved_seq and ops_in.len == 1 and self.undo_stack.items.len > 0) {
             var last = &self.undo_stack.items[self.undo_stack.items.len - 1];
@@ -116,6 +113,8 @@ pub const History = struct {
                     new_op.offset == prev_op.offset + prev_op.inserted.len and
                     !std.mem.containsAtLeast(u8, new_op.inserted, 1, "\n"))
                 {
+                    const after = try gpa.dupe(Selection, after_cursors);
+                    errdefer gpa.free(after);
                     const combined = try gpa.alloc(u8, prev_op.inserted.len + new_op.inserted.len);
                     @memcpy(combined[0..prev_op.inserted.len], prev_op.inserted);
                     @memcpy(combined[prev_op.inserted.len..], new_op.inserted);
@@ -124,32 +123,48 @@ pub const History = struct {
                     gpa.free(new_op.inserted);
 
                     if (last.after_cursors.len > 0) gpa.free(last.after_cursors);
-                    last.after_cursors = try gpa.dupe(Selection, after_cursors);
+                    last.after_cursors = after;
                     last.after_primary = after_primary;
                     last.timestamp_ms = timestamp_ms;
+                    self.clearRedo(gpa);
                     return;
                 }
             }
         }
 
         var ops: std.ArrayList(EditOp) = .empty;
-        errdefer {
-            for (ops.items) |op| op.deinit(gpa);
-            ops.deinit(gpa);
-        }
+        errdefer ops.deinit(gpa);
         try ops.appendSlice(gpa, ops_in);
+        try self.recordOwned(gpa, ops, before_cursors, before_primary, after_cursors, after_primary, kind, timestamp_ms, line_hint);
+    }
 
+    // The caller transfers the operation array and its texts only on success.
+    pub fn recordOwned(
+        self: *History,
+        gpa: std.mem.Allocator,
+        ops: std.ArrayList(EditOp),
+        before_cursors: []const Selection,
+        before_primary: usize,
+        after_cursors: []const Selection,
+        after_primary: usize,
+        kind: EditKind,
+        timestamp_ms: i64,
+        line_hint: usize,
+    ) !void {
         const bc = try gpa.dupe(Selection, before_cursors);
         errdefer gpa.free(bc);
         const ac = try gpa.dupe(Selection, after_cursors);
         errdefer gpa.free(ac);
+
+        try self.undo_stack.ensureUnusedCapacity(gpa, 1);
+        self.clearRedo(gpa);
 
         const before_seq = self.current_seq;
         const after_seq = self.next_seq;
         self.next_seq += 1;
         self.current_seq = after_seq;
 
-        try self.undo_stack.append(gpa, .{
+        self.undo_stack.appendAssumeCapacity(.{
             .ops = ops,
             .before_cursors = bc,
             .before_primary = before_primary,
@@ -166,6 +181,11 @@ pub const History = struct {
             var evicted = self.undo_stack.orderedRemove(0);
             evicted.deinit(gpa);
         }
+    }
+
+    fn clearRedo(self: *History, gpa: std.mem.Allocator) void {
+        for (self.redo_stack.items) |*group| group.deinit(gpa);
+        self.redo_stack.clearRetainingCapacity();
     }
 
     pub fn undo(self: *History, gpa: std.mem.Allocator, table: *PieceTable, cursors: *CursorSet) !bool {
