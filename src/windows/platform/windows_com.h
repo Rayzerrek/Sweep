@@ -1,12 +1,13 @@
 #pragma once
 #include <windows.h>
 #include <unknwn.h>
+#include <stddef.h>
 
 template <class T>
 class SweepComPtr {
 public:
     SweepComPtr() = default;
-    SweepComPtr(std::nullptr_t) {}
+    SweepComPtr(decltype(nullptr)) {}
     SweepComPtr(const SweepComPtr& other) : ptr(other.ptr) {
         if (ptr) ptr->AddRef();
     }
@@ -15,7 +16,7 @@ public:
     }
     ~SweepComPtr() { Reset(); }
 
-    SweepComPtr& operator=(std::nullptr_t) {
+    SweepComPtr& operator=(decltype(nullptr)) {
         Reset();
         return *this;
     }

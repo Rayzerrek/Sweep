@@ -191,7 +191,8 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
             if (IsZoomed(hwnd)) {
                 HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                MONITORINFO mi = { sizeof(mi) };
+                MONITORINFO mi = {};
+                mi.cbSize = sizeof(mi);
                 if (GetMonitorInfoW(mon, &mi)) {
                     params->rgrc[0] = mi.rcWork;
                 }
