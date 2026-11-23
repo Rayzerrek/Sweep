@@ -44,9 +44,9 @@ pub const Api = struct {
 
     pub fn load() !Api {
         var loaded: Api = undefined;
-        inline for (@typeInfo(Api).@"struct".fields) |field| {
-            const ptr = platform.c.sweep_terminal_symbol("ghostty_" ++ field.name) orelse return error.MissingTerminalSymbol;
-            @field(loaded, field.name) = @ptrCast(ptr);
+        inline for (@typeInfo(Api).@"struct".field_names) |field_name| {
+            const ptr = platform.c.sweep_terminal_symbol("ghostty_" ++ field_name) orelse return error.MissingTerminalSymbol;
+            @field(loaded, field_name) = @ptrCast(ptr);
         }
         return loaded;
     }

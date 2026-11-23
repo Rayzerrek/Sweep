@@ -189,7 +189,7 @@ pub const TerminalSession = struct {
 
     pub fn scrollLines(self: *TerminalSession, delta_rows: c_int) void {
         const behav: c.GhosttyTerminalScrollViewport = .{
-            .tag = c.GHOSTTY_SCROLL_VIEWPORT_DELTA,
+            .tag = c.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA,
             .value = .{ .delta = delta_rows },
         };
         _ = self.api.terminal_scroll_viewport(self.handle, behav);
@@ -242,11 +242,13 @@ pub const TerminalSession = struct {
         try check(self.api.render_state_update(self.render_state, self.handle));
 
         var raw_cursor: c.GhosttyRenderStateCursor = .{ .size = @sizeOf(c.GhosttyRenderStateCursor) };
+        const cursor_fields = [_]c.GhosttyRenderStateData{c.GHOSTTY_RENDER_STATE_DATA_CURSOR};
+        var cursor_vals = [_]?*anyopaque{&raw_cursor};
         if (self.api.render_state_get_multi(
             self.render_state,
             1,
-            &[_]c.GhosttyRenderStateData{c.GHOSTTY_RENDER_STATE_DATA_CURSOR},
-            &[_]?*anyopaque{&raw_cursor},
+            &cursor_fields,
+            &cursor_vals,
             null,
         ) == c.GHOSTTY_SUCCESS) {
             self.cursor = .{
@@ -403,9 +405,9 @@ pub const TerminalSession = struct {
             0x28 => c.GHOSTTY_KEY_ARROW_DOWN,
             0x2d => c.GHOSTTY_KEY_INSERT,
             0x2e => c.GHOSTTY_KEY_DELETE,
-            '0'...'9' => @as(c.GhosttyKey, c.GHOSTTY_KEY_DIGIT_0) + @as(c_int, @intCast(vk - '0')),
-            'A'...'Z' => @as(c.GhosttyKey, c.GHOSTTY_KEY_A) + @as(c_int, @intCast(vk - 'A')),
-            0x70...0x87 => @as(c.GhosttyKey, c.GHOSTTY_KEY_F1) + @as(c_int, @intCast(vk - 0x70)),
+            '0'...'9' => @as(c.GhosttyKey, c.GHOSTTY_KEY_DIGIT_0) + (vk - '0'),
+            'A'...'Z' => @as(c.GhosttyKey, c.GHOSTTY_KEY_A) + (vk - 'A'),
+            0x70...0x87 => @as(c.GhosttyKey, c.GHOSTTY_KEY_F1) + (vk - 0x70),
             else => null,
         };
     }

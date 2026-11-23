@@ -67,6 +67,8 @@ pub fn build(b: *std.Build) void {
         "-std=c++23",
         "-fno-exceptions",
         "-fno-rtti",
+        "-DUNICODE",
+        "-D_UNICODE",
         "-Wall",
         "-Wextra",
         "-Werror",
