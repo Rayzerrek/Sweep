@@ -39,6 +39,12 @@ pub const CommandId = enum(u32) {
     next_tab = 36,
     prev_tab = 37,
     close_pane = 38,
+    new_file_in_workspace = 39,
+    new_folder_in_workspace = 40,
+    rename_file = 41,
+    delete_file = 42,
+    reveal_in_explorer = 43,
+    collapse_folders = 44,
 };
 
 pub const CommandDef = struct {
@@ -86,6 +92,12 @@ pub const catalog = [_]CommandDef{
     .{ .id = .zoom_in, .label = "View: Zoom In", .shortcut = "Ctrl+=" },
     .{ .id = .zoom_out, .label = "View: Zoom Out", .shortcut = "Ctrl+-" },
     .{ .id = .zoom_reset, .label = "View: Reset Font Zoom", .shortcut = "Ctrl+0" },
+    .{ .id = .new_file_in_workspace, .label = "File: New File in Workspace...", .shortcut = "" },
+    .{ .id = .new_folder_in_workspace, .label = "File: New Folder in Workspace...", .shortcut = "" },
+    .{ .id = .rename_file, .label = "File: Rename Selected / Current File...", .shortcut = "F2" },
+    .{ .id = .delete_file, .label = "File: Delete Selected / Current File", .shortcut = "" },
+    .{ .id = .reveal_in_explorer, .label = "File: Reveal in File Explorer", .shortcut = "" },
+    .{ .id = .collapse_folders, .label = "File: Collapse All Folders", .shortcut = "" },
 };
 
 test "command catalog has unique ids" {

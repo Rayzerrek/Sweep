@@ -2,6 +2,7 @@
 #include "windows_com.h"
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <shobjidl.h>
 #include <stdlib.h>
 #include <string.h>
@@ -200,6 +201,136 @@ extern "C" bool sweep_path_exists(const uint8_t* path_utf8, size_t path_len) {
     wchar_t wpath[4096];
     if (!utf8ToWide(path_utf8, path_len, wpath, ARRAYSIZE(wpath))) return false;
     return GetFileAttributesW(wpath) != INVALID_FILE_ATTRIBUTES;
+}
+
+static bool deleteRecursiveFallback(const wchar_t* path) {
+    DWORD attr = GetFileAttributesW(path);
+    if (attr == INVALID_FILE_ATTRIBUTES) return false;
+    if ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        return DeleteFileW(path) != FALSE;
+    }
+    wchar_t pattern[4096] = {};
+    size_t len = wcslen(path);
+    if (len + 4 >= ARRAYSIZE(pattern)) return false;
+    memcpy(pattern, path, len * sizeof(wchar_t));
+    if (len > 0 && pattern[len - 1] != L'\\' && pattern[len - 1] != L'/') pattern[len++] = L'\\';
+    pattern[len++] = L'*';
+    pattern[len] = 0;
+
+    WIN32_FIND_DATAW fd = {};
+    HANDLE h = FindFirstFileExW(pattern, FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            wchar_t child[4096] = {};
+            size_t baseLen = len - 1;
+            if (baseLen + wcslen(fd.cFileName) + 2 < ARRAYSIZE(child)) {
+                memcpy(child, pattern, baseLen * sizeof(wchar_t));
+                wcscpy(child + baseLen, fd.cFileName);
+                deleteRecursiveFallback(child);
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    return RemoveDirectoryW(path) != FALSE;
+}
+
+extern "C" bool sweep_create_dir(const uint8_t* path_utf8, size_t path_len) {
+    if (!path_utf8 || path_len == 0) return false;
+    wchar_t wpath[4096];
+    if (!utf8ToWide(path_utf8, path_len, wpath, ARRAYSIZE(wpath))) return false;
+    // Create missing parent directories iteratively.
+    for (wchar_t* p = wpath; *p; ++p) {
+        if ((*p == L'\\' || *p == L'/') && p > wpath && *(p - 1) != L':') {
+            wchar_t saved = *p;
+            *p = 0;
+            CreateDirectoryW(wpath, nullptr);
+            *p = saved;
+        }
+    }
+    if (CreateDirectoryW(wpath, nullptr)) return true;
+    return GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+extern "C" bool sweep_rename_path(const uint8_t* old_utf8, size_t old_len, const uint8_t* new_utf8, size_t new_len) {
+    if (!old_utf8 || old_len == 0 || !new_utf8 || new_len == 0) return false;
+    wchar_t wold[4096], wnew[4096];
+    if (!utf8ToWide(old_utf8, old_len, wold, ARRAYSIZE(wold))) return false;
+    if (!utf8ToWide(new_utf8, new_len, wnew, ARRAYSIZE(wnew))) return false;
+    return MoveFileExW(wold, wnew, MOVEFILE_COPY_ALLOWED) != FALSE;
+}
+
+extern "C" bool sweep_delete_path(const uint8_t* path_utf8, size_t path_len) {
+    if (!path_utf8 || path_len == 0) return false;
+    wchar_t wpath[4096] = {};
+    int wlen = 0;
+    if (!utf8ToWide(path_utf8, path_len, wpath, ARRAYSIZE(wpath) - 2, &wlen) || wlen <= 0) return false;
+    wpath[wlen] = 0;
+    wpath[wlen + 1] = 0; // Double null terminator required by SHFILEOPSTRUCTW
+
+    SHFILEOPSTRUCTW op = {};
+    op.hwnd = sweep_native_window();
+    op.wFunc = FO_DELETE;
+    op.pFrom = wpath;
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+    if (SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted) {
+        return true;
+    }
+    return deleteRecursiveFallback(wpath);
+}
+
+extern "C" bool sweep_reveal_in_explorer(const uint8_t* path_utf8, size_t path_len) {
+    if (!path_utf8 || path_len == 0) return false;
+    wchar_t wpath[4096] = {};
+    if (!utf8ToWide(path_utf8, path_len, wpath, ARRAYSIZE(wpath))) return false;
+    PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(wpath);
+    if (!pidl) return false;
+    HRESULT hr = SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
+    ILFree(pidl);
+    return SUCCEEDED(hr);
+}
+
+extern "C" uint32_t sweep_sidebar_context_menu(float x_dip, float y_dip, bool has_target, bool is_dir, bool is_dark) {
+    (void)is_dir;
+    HWND hwnd = sweep_native_window();
+    if (!hwnd) return 0;
+
+    if (HMODULE ux = GetModuleHandleW(L"uxtheme.dll")) {
+        using FnSetPreferredAppMode = int(WINAPI*)(int);
+        using FnFlushMenuThemes = void(WINAPI*)();
+        auto setMode = reinterpret_cast<FnSetPreferredAppMode>(GetProcAddress(ux, MAKEINTRESOURCEA(135)));
+        auto flush = reinterpret_cast<FnFlushMenuThemes>(GetProcAddress(ux, MAKEINTRESOURCEA(136)));
+        if (setMode) setMode(is_dark ? 2 : 3); // 2 = ForceDark, 3 = ForceLight
+        if (flush) flush();
+    }
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return 0;
+
+    AppendMenuW(menu, MF_STRING, 1, L"New File...");
+    AppendMenuW(menu, MF_STRING, 2, L"New Folder...");
+    if (has_target) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, 3, L"Rename...");
+        AppendMenuW(menu, MF_STRING, 4, L"Delete");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, 5, L"Copy Path");
+    } else {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    }
+    AppendMenuW(menu, MF_STRING, 6, L"Reveal in File Explorer");
+    AppendMenuW(menu, MF_STRING, 7, L"Collapse All Folders");
+
+    const float scale = static_cast<float>(GetDpiForWindow(hwnd)) / 96.0f;
+    POINT pt = {
+        static_cast<LONG>(x_dip * scale + 0.5f),
+        static_cast<LONG>(y_dip * scale + 0.5f)
+    };
+    ClientToScreen(hwnd, &pt);
+    SetForegroundWindow(hwnd);
+    const UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, hwnd, nullptr);
+    DestroyMenu(menu);
+    return static_cast<uint32_t>(cmd);
 }
 
 extern "C" bool sweep_list_dir(const uint8_t* dir_utf8, size_t dir_len, SweepDirEntry** out_entries, size_t* out_count) {
