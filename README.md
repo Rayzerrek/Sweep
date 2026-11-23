@@ -47,18 +47,20 @@ Launch with a file or workspace directory:
 
 ## Language Servers
 
-Open the project root as a folder so the server can use its build and dependency configuration. Type to request suggestions after a short pause, or press `Ctrl+Space` to request them immediately. Use `↑`/`↓` and `Enter`/`Tab`, click a suggestion to apply it, or press `Esc` to dismiss it. Completion is available at a single caret in saved or unsaved named files.
+Sweep automatically finds and starts an installed language server when a supported file becomes active. Open the project root as a folder so the server can use its build and dependency configuration. Suggestions appear as you type in a themed list beside the caret; `Ctrl+Space` is optional. Navigate with `↑`/`↓` or the mouse wheel, accept with `Enter`, `Tab` or a click, and dismiss with `Esc`. Completion requires a single caret in a named file.
 
 Sweep applies plain-text suggestions and any additional edits included in the completion response as one undo step. Snippet expansion and server-side resolution of additional edits are not supported.
 
 | Language | Server on `PATH` | Executable override |
 | --- | --- | --- |
-| TypeScript / JavaScript (including TSX and JSX) | `typescript-language-server` (`npm install -g typescript typescript-language-server`) | `SWEEP_LSP_TYPESCRIPT` |
+| TypeScript / JavaScript (including TSX and JSX) | `typescript-language-server` (`npm install -g typescript@5.9 typescript-language-server`) | `SWEEP_LSP_TYPESCRIPT` |
 | Python (including stubs) | `pyright-langserver` (`npm install -g pyright`) | `SWEEP_LSP_PYTHON` |
 | Java | [`jdtls`](https://github.com/eclipse-jdtls/eclipse.jdt.ls), with the JDK required by your release | `SWEEP_LSP_JAVA` |
 | Zig | [`zls`](https://github.com/zigtools/zls), matching your Zig toolchain | `SWEEP_LSP_ZIG` |
 
-Overrides are absolute executable paths (`.exe` or `.cmd`), without command-line arguments. The TypeScript and Python launchers receive `--stdio` automatically. Start Sweep from the environment containing these settings. Language servers are external processes that may load project build configuration; use them with projects you trust.
+Sweep checks explicit overrides first, then installed workspace tools (active Pixi, `.pixi/envs/default`, `node_modules/.bin`, and Python `.venv/Scripts`), then the inherited `PATH` and common user install locations such as Pixi global, npm, uv, WinGet, Scoop, and Chocolatey. Non-default and detached Pixi environments are supported when launching Sweep from their activated shell. Sweep does not install dependencies or run workspace activation scripts.
+
+Overrides are absolute executable paths (`.exe`, `.cmd`, or `.bat`) without arguments. The TypeScript and Python launchers receive `--stdio` automatically. Language servers may load project build configuration. For untrusted projects, disable workspace tool discovery or LSP entirely in Lua.
 
 ### Java without a `jdtls.exe` or `jdtls.cmd` launcher
 
@@ -82,6 +84,25 @@ $env:SWEEP_LSP_JAVA_ARGS = @(
 ```
 
 When launching `java.exe` without `-data`, Sweep assigns a workspace-specific data directory under `%LOCALAPPDATA%\Sweep\jdtls`. If you supply `-data` or use another launcher, make sure each workspace has a separate data directory. Leave JDT LS in stdio mode (do not set `CLIENT_PORT`).
+
+## Configuration and Session
+
+Create `%LOCALAPPDATA%\Sweep\config.lua` to override defaults. The file is read at startup and returns a Lua table; standard libraries and project-local Lua files are not loaded.
+
+```lua
+return {
+  restore_session = true,
+  lsp = { enabled = true, workspace_tools = true },
+  editor = {
+    font_family = "Cascadia Code",
+    editor_font_size = 14,
+    tab_size = 4,
+    show_line_numbers = true,
+  },
+}
+```
+
+On normal exit, Sweep stores the workspace folder, named tabs in order, the active tab, and their caret positions in `%LOCALAPPDATA%\Sweep\session.json`. Launch without a file or folder argument to restore it. Unsaved text, terminal processes, and split layouts are not restored.
 
 ## Tabs and Context Menus
 

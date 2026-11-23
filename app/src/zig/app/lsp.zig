@@ -1,6 +1,7 @@
 const std = @import("std");
 const editor = @import("../editor/document.zig");
 const platform = @import("../windows/platform.zig").c;
+const absolutePath = @import("../windows/platform.zig").absolutePath;
 
 const Document = editor.Document;
 const PieceTable = editor.PieceTable;
@@ -66,6 +67,7 @@ pub fn supports(path: []const u8) bool {
 }
 
 pub const Item = struct {
+    kind: u8,
     label: []const u8,
     edits: []const Edit,
     primary: usize,
@@ -199,7 +201,10 @@ pub const Manager = struct {
     display_context: ?Context = null,
     pending: ?Pending = null,
     failure: ?ServerKind = null,
-    auto_start_blocked: [4]bool = @splat(false),
+    failure_text: [192]u8 = undefined,
+    failure_text_len: usize = 0,
+    blocked_roots: [4]?[]u8 = @splat(null),
+    workspace_tools: bool = true,
     sessions: std.ArrayList(Session) = .empty,
     docs: std.ArrayList(*OpenDoc) = .empty,
     token: u32 = 0,
@@ -211,6 +216,7 @@ pub const Manager = struct {
         self.docs.deinit(gpa);
         for (self.sessions.items) |*session| session.deinit(gpa);
         self.sessions.deinit(gpa);
+        for (self.blocked_roots) |root| if (root) |path| gpa.free(path);
         self.items.deinit(gpa);
         self.outbound.deinit(gpa);
         self.* = .{};
@@ -222,9 +228,14 @@ pub const Manager = struct {
     }
 
     pub fn takeFailure(self: *Manager) ?ServerKind {
+        defer self.failure_text_len = 0;
         const failure = self.failure;
         self.failure = null;
         return failure;
+    }
+
+    pub fn failureMessage(self: *const Manager) []const u8 {
+        return self.failure_text[0..self.failure_text_len];
     }
 
     fn hide(self: *Manager) void {
@@ -280,6 +291,14 @@ pub const Manager = struct {
         }) catch {};
     }
 
+    pub fn activate(self: *Manager, gpa: Allocator, doc: *Document, workspace: ?[]const u8) void {
+        const path = doc.path orelse return;
+        const lang = language(path) orelse return;
+        const opened = self.ensureDoc(gpa, doc, path, workspace, lang, false) catch return;
+        const session = self.findSession(opened.token) orelse return;
+        if (session.phase == .ready) self.open(gpa, session, opened) catch {};
+    }
+
     pub fn request(self: *Manager, gpa: Allocator, doc: *Document, workspace: ?[]const u8, trigger: ?[]const u8) !void {
         try self.beginRequest(gpa, doc, workspace, trigger, false);
     }
@@ -325,11 +344,28 @@ pub const Manager = struct {
         switch (session.phase) {
             .starting => {
                 if (id != initialize_id) return false;
-                const result = envelope.result orelse return self.lose(gpa, token, active_doc);
+                const result = envelope.result orelse {
+                    const active = if (active_doc) |doc| self.findDoc(doc) else null;
+                    if (active != null and active.?.token == token) {
+                        if (envelope.failure) |raw| self.recordInitializeError(tmp, session.kind, raw);
+                    }
+                    return self.lose(gpa, token, active_doc);
+                };
                 session.caps = parseCapabilities(gpa, tmp, result) catch return self.lose(gpa, token, active_doc);
                 self.notify(gpa, session.handle, "initialized", struct {}{}) catch return self.lose(gpa, token, active_doc);
                 session.phase = .ready;
-                self.auto_start_blocked[@backingInt(session.kind)] = false;
+                const blocked = &self.blocked_roots[@backingInt(session.kind)];
+                if (blocked.*) |root| {
+                    if (sameRoot(root, session.root)) {
+                        gpa.free(root);
+                        blocked.* = null;
+                    }
+                }
+                if (active_doc) |doc| {
+                    if (self.findDoc(doc)) |opened| {
+                        if (opened.token == token) self.open(gpa, session, opened) catch {};
+                    }
+                }
                 const pending = self.pending orelse return false;
                 if (pending.context.token != token) return false;
                 const doc = active_doc orelse {
@@ -378,6 +414,18 @@ pub const Manager = struct {
         }
     }
 
+    fn recordInitializeError(self: *Manager, tmp: Allocator, kind: ServerKind, raw: []const u8) void {
+        const details = objectFields(tmp, raw, struct { message: ?[]const u8 = null }) catch return;
+        const message = optionalString(tmp, details.message, 4096) orelse return;
+        if (message.len == 0) return;
+        var len: usize = @min(message.len, self.failure_text.len);
+        len = std.mem.indexOfAny(u8, message[0..len], "\x00\r\n") orelse len;
+        while (len != 0 and len < message.len and isContinuation(message[len])) len -= 1;
+        @memcpy(self.failure_text[0..len], message[0..len]);
+        self.failure_text_len = len;
+        self.failure = kind;
+    }
+
     fn findDoc(self: *Manager, doc: *const Document) ?*OpenDoc {
         for (self.docs.items) |opened| {
             if (opened.doc == doc) return opened;
@@ -423,8 +471,11 @@ pub const Manager = struct {
             if (session.kind == kind and (session.phase == .starting or session.phase == .ready) and sameRoot(session.root, root))
                 return session.token;
         }
-        const blocked = &self.auto_start_blocked[@backingInt(kind)];
-        if (blocked.* and !explicit) return error.LanguageServerUnavailable;
+        if (!explicit) {
+            if (self.blocked_roots[@backingInt(kind)]) |blocked| {
+                if (sameRoot(blocked, root)) return error.LanguageServerUnavailable;
+            }
+        }
         if (self.sessions.items.len >= max_sessions) {
             for (self.sessions.items, 0..) |session, index| {
                 if (session.phase == .shutdown or session.phase == .exiting) {
@@ -443,12 +494,10 @@ pub const Manager = struct {
         self.token +%= 1;
         if (self.token == 0) self.token = 1;
         const token = self.token;
-        const handle = platform.sweep_lsp_start(@backingInt(kind), token, root.ptr, root.len) orelse {
-            blocked.* = true;
-            return error.LanguageServerStartFailed;
-        };
+        const handle = platform.sweep_lsp_start(@backingInt(kind), token, root.ptr, root.len, self.workspace_tools) orelse return error.LanguageServerStartFailed;
         errdefer platform.sweep_lsp_stop(handle);
-        self.send(gpa, handle, .{
+        const TsOptions = struct { disableAutomaticTypingAcquisition: bool = true };
+        try self.send(gpa, handle, .{
             .jsonrpc = "2.0",
             .id = initialize_id,
             .method = "initialize",
@@ -456,6 +505,7 @@ pub const Manager = struct {
                 .processId = ExplicitNull{},
                 .clientInfo = .{ .name = "Sweep" },
                 .rootUri = root_uri,
+                .initializationOptions = @as(?TsOptions, if (kind == .typescript) .{} else null),
                 .workspaceFolders = &.{.{ .uri = root_uri, .name = folderName(root) }},
                 .capabilities = .{
                     .general = .{ .positionEncodings = &.{"utf-16"} },
@@ -466,10 +516,7 @@ pub const Manager = struct {
                     },
                 },
             },
-        }) catch |err| {
-            blocked.* = true;
-            return err;
-        };
+        });
         self.sessions.appendAssumeCapacity(.{ .kind = kind, .token = token, .handle = handle, .root = owned_root, .root_uri = root_uri });
         return token;
     }
@@ -498,7 +545,13 @@ pub const Manager = struct {
 
     fn lose(self: *Manager, gpa: Allocator, token: u32, active_doc: ?*Document) bool {
         const session = self.findSession(token).?;
-        if (session.phase == .starting) self.auto_start_blocked[@backingInt(session.kind)] = true;
+        if (session.phase == .starting) {
+            if (gpa.dupe(u8, session.root)) |path| {
+                const blocked = &self.blocked_roots[@backingInt(session.kind)];
+                if (blocked.*) |previous| gpa.free(previous);
+                blocked.* = path;
+            } else |_| {}
+        }
         var repaint = false;
         if (self.pending) |pending| {
             if (pending.context.token == token) {
@@ -651,7 +704,12 @@ pub const Manager = struct {
             if (needed > max_retained_text - text_bytes) continue;
             const edits = try owned.dupe(Edit, candidate.edits[0..candidate.edit_count]);
             for (edits) |*edit| edit.text = try owned.dupe(u8, edit.text);
-            self.items.appendAssumeCapacity(.{ .label = try owned.dupe(u8, candidate.label), .edits = edits, .primary = candidate.primary });
+            self.items.appendAssumeCapacity(.{
+                .kind = candidate.kind,
+                .label = try owned.dupe(u8, candidate.label),
+                .edits = edits,
+                .primary = candidate.primary,
+            });
             text_bytes += needed;
         }
         self.display_context = context;
@@ -848,39 +906,6 @@ const PositionCache = struct {
     }
 };
 
-extern "kernel32" fn GetFullPathNameW(path: [*:0]const u16, cap: u32, out: [*]u16, part: ?*?[*]u16) callconv(.winapi) u32;
-
-fn absolutePath(gpa: Allocator, path: []const u8) ![]u8 {
-    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
-    const wide = try std.unicode.utf8ToUtf16LeAllocZ(gpa, path);
-    defer gpa.free(wide);
-    var small: [1024]u16 = undefined;
-    const needed = GetFullPathNameW(wide, small.len, &small, null);
-    if (needed == 0) return error.InvalidPath;
-    if (needed < small.len) return decodeAbsolute(gpa, small[0..needed]);
-    const long = try gpa.alloc(u16, needed);
-    defer gpa.free(long);
-    const written = GetFullPathNameW(wide, needed, long.ptr, null);
-    if (written == 0 or written >= needed) return error.InvalidPath;
-    return decodeAbsolute(gpa, long[0..written]);
-}
-
-fn decodeAbsolute(gpa: Allocator, wide: []const u16) ![]u8 {
-    const raw = try std.unicode.utf16LeToUtf8Alloc(gpa, wide);
-    if (std.ascii.startsWithIgnoreCase(raw, "\\\\?\\UNC\\")) {
-        defer gpa.free(raw);
-        return std.mem.concat(gpa, u8, &.{ "\\\\", raw[8..] });
-    }
-    if (std.mem.startsWith(u8, raw, "\\\\?\\") and raw.len > 5 and raw[5] == ':') {
-        defer gpa.free(raw);
-        return gpa.dupe(u8, raw[4..]);
-    }
-    for (raw) |*c| {
-        if (c.* == '/') c.* = '\\';
-    }
-    return raw;
-}
-
 fn sameWorkspace(a: ?[]const u8, b: ?[]const u8) bool {
     if (a) |first| {
         return std.ascii.eqlIgnoreCase(first, b orelse return false);
@@ -1025,6 +1050,7 @@ const Envelope = struct {
     id: ?[]const u8 = null,
     method: ?[]const u8 = null,
     result: ?[]const u8 = null,
+    failure: ?[]const u8 = null,
     params: ?[]const u8 = null,
 };
 
@@ -1050,6 +1076,8 @@ fn readEnvelope(tmp: Allocator, bytes: []const u8) !Envelope {
             }
         } else if (std.mem.eql(u8, key, "result")) {
             result.result = try json.value(true);
+        } else if (std.mem.eql(u8, key, "error")) {
+            result.failure = try json.value(true);
         } else if (std.mem.eql(u8, key, "params")) {
             result.params = try json.value(true);
         } else {
@@ -1165,6 +1193,7 @@ const WireEdit = struct {
 };
 
 const Candidate = struct {
+    kind: u8,
     label: []const u8,
     sort_text: []const u8,
     edit_count: usize,
@@ -1200,6 +1229,7 @@ const Ranked = struct {
         @memmove(self.order[at + 1 .. self.len], self.order[at .. self.len - 1]);
         self.order[at] = slot;
         const entry = &self.items[slot];
+        entry.kind = candidate.kind;
         entry.label = candidate.label;
         entry.sort_text = candidate.sort_text;
         entry.edit_count = candidate.edit_count;
@@ -1254,6 +1284,7 @@ fn bestCompletions(tmp: Allocator, response: []const u8, table: *const PieceTabl
         if (raw[0] != '{') continue;
         const fields = try objectFields(tmp, raw, struct {
             label: ?[]const u8 = null,
+            kind: ?[]const u8 = null,
             sortText: ?[]const u8 = null,
             filterText: ?[]const u8 = null,
             insertText: ?[]const u8 = null,
@@ -1283,7 +1314,14 @@ fn bestCompletions(tmp: Allocator, response: []const u8, table: *const PieceTabl
             const insertion = if (defaults.range != null) fields.textEditText orelse fields.insertText else fields.insertText;
             text = if (insertion) |value| jsonString(tmp, value, max_edit_text) orelse continue else label;
         }
-        var candidate: Candidate = .{ .label = label, .sort_text = sort_text, .edit_count = 1, .primary = 0, .edits = undefined };
+        var candidate: Candidate = .{
+            .kind = @intCast(@min(optionalUInt(fields.kind) orelse 0, 255)),
+            .label = label,
+            .sort_text = sort_text,
+            .edit_count = 1,
+            .primary = 0,
+            .edits = undefined,
+        };
         candidate.edits[0] = .{ .start = range.start, .end = range.end, .text = text };
         if (fields.additionalTextEdits) |extra| {
             if (!try addEdits(tmp, &positions, extra, &candidate)) continue;
@@ -1415,7 +1453,7 @@ test "LSP completion normalizes replace ranges and additional edits" {
         \\  {"label":"foobar","sortText":"03"},
         \\  {"label":"fooSnippet","sortText":"00","insertText":"foo${1}","insertTextFormat":2},
         \\  {"label":"wrong","sortText":"01"},
-        \\  {"label":"fooImport","sortText":"02","textEdit":{"newText":"fooImport",
+        \\  {"label":"fooImport","kind":3,"sortText":"02","textEdit":{"newText":"fooImport",
         \\    "insert":{"start":{"line":1,"character":0},"end":{"line":1,"character":3}},
         \\    "replace":{"start":{"line":1,"character":0},"end":{"line":1,"character":9}}},
         \\    "additionalTextEdits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"using\r\n"}]}
@@ -1425,6 +1463,7 @@ test "LSP completion normalizes replace ranges and additional edits" {
     try std.testing.expectEqual(@as(usize, 2), ranked.len);
     const first = &ranked.items[ranked.order[0]];
     try std.testing.expectEqualStrings("fooImport", first.label);
+    try std.testing.expectEqual(@as(u8, 3), first.kind);
     try std.testing.expectEqual(@as(usize, 2), first.edit_count);
     try std.testing.expectEqual(@as(usize, 1), first.primary);
     try std.testing.expectEqualStrings("using\r\n", first.edits[0].text);

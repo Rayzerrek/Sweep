@@ -81,6 +81,7 @@ struct SweepLsp {
     bool exited;
     bool terminal;
     bool readBlocked;
+    bool workspaceTools;
 };
 
 namespace {
@@ -233,6 +234,11 @@ wchar_t* copyPath(wchar_t* out, const wchar_t* path, size_t len) {
     return out + len;
 }
 
+// Windows Conda/Pixi activation puts these directories before the inherited PATH.
+constexpr const wchar_t* prefixBins[] = {
+    L"", L"\\Library\\mingw-w64\\bin", L"\\Library\\usr\\bin", L"\\Library\\bin", L"\\Scripts", L"\\bin",
+};
+
 struct LaunchEnvironment {
     wchar_t* source = GetEnvironmentStringsW();
     wchar_t* block = nullptr;
@@ -283,14 +289,19 @@ struct LaunchEnvironment {
         return out;
     }
 
-    bool build() {
+    bool build(const wchar_t* prefix) {
         if (!source) return false;
         constexpr wchar_t noCwd[] = L"NoDefaultCurrentDirectoryInExePath";
         constexpr wchar_t pathKey[] = L"PATH=";
         const wchar_t* rawPath = get(L"PATH");
         const wchar_t* end = source;
         while (*end) end += wcslen(end) + 1;
-        block = static_cast<wchar_t*>(malloc((end - source + ARRAYSIZE(noCwd) + ARRAYSIZE(pathKey) + 4) * sizeof(wchar_t)));
+        size_t prefixSpace = 0;
+        const size_t prefixLen = wcslen(prefix);
+        if (prefixLen) {
+            for (const wchar_t* suffix : prefixBins) prefixSpace += prefixLen + wcslen(suffix) + 1;
+        }
+        block = static_cast<wchar_t*>(malloc((end - source + ARRAYSIZE(noCwd) + ARRAYSIZE(pathKey) + 4 + prefixSpace) * sizeof(wchar_t)));
         if (!block) return false;
         wchar_t* out = block;
         bool insertedNoCwd = false;
@@ -306,7 +317,15 @@ struct LaunchEnvironment {
             if (!path && (!*entry || CompareStringOrdinal(entry, -1, pathKey, -1, TRUE) != CSTR_LESS_THAN)) {
                 out = copy(out, pathKey, ARRAYSIZE(pathKey) - 1);
                 path = out;
+                if (prefixLen) {
+                    for (const wchar_t* suffix : prefixBins) {
+                        out = copy(out, prefix, prefixLen);
+                        out = copy(out, suffix, wcslen(suffix));
+                        *out++ = L';';
+                    }
+                }
                 out = filteredPath(out, rawPath);
+                if (prefixLen && out[-1] == L';') --out;
                 *out++ = L'\0';
             }
             if (!*entry) break;
@@ -327,32 +346,124 @@ bool fileExists(const wchar_t* path) {
     return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-bool resolveImage(const LaunchEnvironment& env, const ServerSpec& spec, wchar_t* path, bool* cmd) {
-    if (const wchar_t* overridePath = env.get(spec.overrideEnv)) {
-        const size_t len = wcslen(overridePath);
-        if (len >= kCommandChars || len < 4 || !absolutePath(overridePath, len)) return false;
-        const wchar_t* suffix = overridePath + len - 4;
-        *cmd = _wcsicmp(suffix, L".cmd") == 0;
-        if (!*cmd && _wcsicmp(suffix, L".exe") != 0) return false;
-        *copyPath(path, overridePath, len) = L'\0';
-        return fileExists(path);
+bool resolveOverride(const wchar_t* overridePath, wchar_t* path, bool* cmd) {
+    const size_t len = wcslen(overridePath);
+    if (len >= kCommandChars || len < 4 || !absolutePath(overridePath, len)) return false;
+    const wchar_t* suffix = overridePath + len - 4;
+    *cmd = _wcsicmp(suffix, L".cmd") == 0 || _wcsicmp(suffix, L".bat") == 0;
+    if (!*cmd && _wcsicmp(suffix, L".exe") != 0) return false;
+    *copyPath(path, overridePath, len) = L'\0';
+    return fileExists(path);
+}
+
+wchar_t* joinDirectory(wchar_t* out, const wchar_t* base, size_t len, const wchar_t* relative) {
+    if (!absolutePath(base, len) || len + wcslen(relative) + 2 >= kCommandChars) return nullptr;
+    wchar_t* end = copyPath(out, base, len);
+    if (*relative) {
+        if (!separator(end[-1])) *end++ = L'\\';
+        end = LaunchEnvironment::copy(end, relative, wcslen(relative));
+    }
+    *end = L'\0';
+    return end;
+}
+
+bool findLauncher(const wchar_t* base, size_t len, const wchar_t* relative, const ServerSpec& spec, wchar_t* image, bool* cmd) {
+    const size_t nameLen = wcslen(spec.name);
+    if (len + wcslen(relative) + nameLen + 8 >= kCommandChars) return false;
+    wchar_t* out = joinDirectory(image, base, len, relative);
+    if (!out) return false;
+    if (!separator(out[-1])) *out++ = L'\\';
+    out = LaunchEnvironment::copy(out, spec.name, nameLen);
+    constexpr const wchar_t* extensions[] = { L".exe", L".cmd", L".bat" };
+    for (size_t i = 0; i < ARRAYSIZE(extensions); ++i) {
+        memcpy(out, extensions[i], 5 * sizeof(wchar_t));
+        if (fileExists(image)) {
+            *cmd = i != 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool findPixiLauncher(const wchar_t* prefix, const ServerSpec& spec, wchar_t* image, bool* cmd) {
+    const size_t len = wcslen(prefix);
+    if (!joinDirectory(image, prefix, len, L"conda-meta\\pixi") || !fileExists(image)) return false;
+    for (const wchar_t* suffix : prefixBins) {
+        if (findLauncher(prefix, len, *suffix ? suffix + 1 : suffix, spec, image, cmd)) return true;
+    }
+    return false;
+}
+
+bool containsDirectory(const wchar_t* base, const wchar_t* path, size_t len) {
+    size_t baseLen = wcslen(base);
+    while (baseLen && separator(base[baseLen - 1])) --baseLen;
+    return baseLen && len >= baseLen && _wcsnicmp(base, path, baseLen) == 0 &&
+        (len == baseLen || separator(path[baseLen]));
+}
+
+bool resolveWorkspace(const SweepLsp& server, const LaunchEnvironment& env, const ServerSpec& spec,
+    wchar_t* prefix, wchar_t* image, bool* cmd) {
+    if (!server.rootLen) return false;
+    wchar_t root[kCommandChars];
+    const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, reinterpret_cast<const char*>(&server + 1),
+        static_cast<int>(server.rootLen), root, ARRAYSIZE(root) - 1);
+    if (!count) return false;
+    root[count] = L'\0';
+    size_t len = count;
+    if (const wchar_t* active = env.get(L"PIXI_PROJECT_ROOT"); active && containsDirectory(active, root, len)) {
+        if (const wchar_t* conda = env.get(L"CONDA_PREFIX")) {
+            if (!wcschr(conda, L';') && findPixiLauncher(conda, spec, image, cmd)) {
+                *copyPath(prefix, conda, wcslen(conda)) = L'\0';
+                return true;
+            }
+        }
     }
 
-    const size_t nameLen = wcslen(spec.name);
+    // Single-file opens start at the file's parent. Stop at the drive/share root.
+    for (unsigned depth = 0; depth < 32 && absolutePath(root, len); ++depth) {
+        if (joinDirectory(prefix, root, len, L".pixi\\envs\\default") &&
+            !wcschr(prefix, L';') && findPixiLauncher(prefix, spec, image, cmd)) return true;
+        if (((server.kind == 0 || server.kind == 1) &&
+                findLauncher(root, len, L"node_modules\\.bin", spec, image, cmd)) ||
+            (server.kind == 1 && findLauncher(root, len, L".venv\\Scripts", spec, image, cmd))) {
+            *prefix = L'\0';
+            return true;
+        }
+
+        wchar_t* last = wcsrchr(root, L'\\');
+        if (!last || (last == root + 2 && root[1] == L':' && !last[1])) break;
+        if (last == root + 2 && root[1] == L':') ++last;
+        *last = L'\0';
+        len = last - root;
+    }
+    *prefix = L'\0';
+    return false;
+}
+
+bool resolveInstalled(const LaunchEnvironment& env, const ServerSpec& spec, wchar_t* image, bool* cmd) {
     for (const wchar_t* part = env.path; *part;) {
         const wchar_t* end = wcschr(part, L';');
         const size_t len = end ? static_cast<size_t>(end - part) : wcslen(part);
-        if (len + nameLen + 6 < kCommandChars) {
-            wchar_t* out = LaunchEnvironment::copy(path, part, len);
-            if (!separator(out[-1])) *out++ = L'\\';
-            out = LaunchEnvironment::copy(out, spec.name, nameLen);
-            memcpy(out, L".exe", sizeof(L".exe"));
-            if (fileExists(path)) { *cmd = false; return true; }
-            memcpy(out, L".cmd", sizeof(L".cmd"));
-            if (fileExists(path)) { *cmd = true; return true; }
-        }
+        if (findLauncher(part, len, L"", spec, image, cmd)) return true;
         if (!end) break;
         part = end + 1;
+    }
+    // These common user-level locations need not be on Explorer's inherited PATH.
+    constexpr struct { const wchar_t* key; const wchar_t* relative; } locations[] = {
+        { L"PIXI_HOME", L"bin" },
+        { L"USERPROFILE", L".pixi\\bin" },
+        { L"NPM_CONFIG_PREFIX", L"" },
+        { L"APPDATA", L"npm" },
+        { L"UV_TOOL_BIN_DIR", L"" },
+        { L"USERPROFILE", L".local\\bin" },
+        { L"LOCALAPPDATA", L"Microsoft\\WinGet\\Links" },
+        { L"SCOOP", L"shims" },
+        { L"USERPROFILE", L"scoop\\shims" },
+        { L"ChocolateyInstall", L"bin" },
+    };
+    for (const auto& location : locations) {
+        const wchar_t* base = env.get(location.key);
+        if (base && findLauncher(base, wcslen(base), location.relative, spec, image, cmd)) return true;
     }
     return false;
 }
@@ -485,11 +596,19 @@ struct Child {
     bool launch(SweepLsp* server) {
         const uint32_t kind = server->kind;
         LaunchEnvironment env;
-        if (!env.build()) return false;
+        if (!env.source) return false;
         const ServerSpec& spec = servers[kind];
         wchar_t image[kCommandChars];
+        wchar_t prefix[kCommandChars] = {};
         bool cmd = false;
-        if (!resolveImage(env, spec, image, &cmd)) return false;
+        bool found = false;
+        if (const wchar_t* path = env.get(spec.overrideEnv)) {
+            if (!resolveOverride(path, image, &cmd)) return false;
+            found = true;
+        } else if (server->workspaceTools) {
+            found = resolveWorkspace(*server, env, spec, prefix, image, &cmd);
+        }
+        if (!env.build(prefix) || (!found && !resolveInstalled(env, spec, image, &cmd))) return false;
         const wchar_t* basename = wcsrchr(image, L'\\') + 1;
         const wchar_t* args = kind == 2 ? env.get(L"SWEEP_LSP_JAVA_ARGS") : nullptr;
         wchar_t system[MAX_PATH];
@@ -517,7 +636,7 @@ struct Child {
         if (kind == 2 && !hasData && _wcsicmp(basename, L"java.exe") == 0 &&
             !appendJavaData(command, env, server, directory)) return false;
 
-        // Launch outside the workspace so it cannot supply executables or DLLs via cwd.
+        // Do not use the project root as the process working directory.
         // cmd.exe does not support a UNC current directory.
         const wchar_t* cwd = directory;
         if (cmd && separator(image[0])) {
@@ -862,10 +981,9 @@ void CALLBACK runServer(PTP_CALLBACK_INSTANCE instance, void* context) {
 
 } // namespace
 
-extern "C" SweepLsp* sweep_lsp_start(uint32_t server_kind, uint32_t token, const uint8_t* root, size_t root_len) {
+extern "C" SweepLsp* sweep_lsp_start(uint32_t server_kind, uint32_t token, const uint8_t* root, size_t root_len, bool workspace_tools) {
     const HWND window = sweep_native_window();
     if (!window || server_kind >= ARRAYSIZE(servers)) return nullptr;
-    if (server_kind != 2) root_len = 0;
     if (root_len && (!root || root_len > kCommandChars * 4)) return nullptr;
     auto* server = static_cast<SweepLsp*>(calloc(1, sizeof(SweepLsp) + root_len));
     if (!server) return nullptr;
@@ -873,6 +991,7 @@ extern "C" SweepLsp* sweep_lsp_start(uint32_t server_kind, uint32_t token, const
     if (root_len) memcpy(server + 1, root, root_len);
     server->kind = server_kind;
     server->token = token;
+    server->workspaceTools = workspace_tools;
     server->refs = 2;
     AcquireSRWLockExclusive(&queueLock);
     outputWindow = window;

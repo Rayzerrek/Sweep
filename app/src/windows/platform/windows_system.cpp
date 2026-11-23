@@ -6,6 +6,7 @@
 #include <shobjidl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 HWND sweep_native_window();
 
@@ -36,6 +37,26 @@ bool wideToUtf8(const wchar_t* wide, uint8_t* out, size_t cap, size_t* out_len) 
     if (written <= 0) return false;
     if (out_len) *out_len = static_cast<size_t>(written - 1);
     return true;
+}
+
+constexpr size_t kSessionPathChars = 32768;
+constexpr wchar_t kSessionFile[] = L"\\session.json";
+constexpr wchar_t kTempSuffix[] = L".tmp";
+constexpr int kGuidChars = 39; // Braces and NUL.
+
+size_t sessionDirectory(wchar_t (&path)[kSessionPathChars]) {
+    size_t len = GetEnvironmentVariableW(L"LOCALAPPDATA", path, ARRAYSIZE(path));
+    if (len < 3 || len >= ARRAYSIZE(path)) return 0;
+    const auto isSeparator = [](wchar_t c) { return c == L'\\' || c == L'/'; };
+    const bool drive = path[1] == L':' && isSeparator(path[2]);
+    const bool unc = isSeparator(path[0]) && isSeparator(path[1]);
+    if (!drive && !unc) return 0;
+    if (isSeparator(path[len - 1])) --len;
+    constexpr wchar_t subdir[] = L"\\Sweep";
+    // Keep room for either filename; the temporary name is longer.
+    if (len + ARRAYSIZE(subdir) + kGuidChars + ARRAYSIZE(kTempSuffix) > ARRAYSIZE(path)) return 0;
+    wmemcpy(path + len, subdir, ARRAYSIZE(subdir));
+    return len + ARRAYSIZE(subdir) - 1;
 }
 
 HMODULE ghosttyModule = nullptr;
@@ -188,6 +209,74 @@ extern "C" bool sweep_write_file(const uint8_t* path_utf8, size_t path_len, cons
     }
     CloseHandle(file);
     return true;
+}
+
+extern "C" int sweep_read_session(uint8_t** out_bytes, size_t* out_len) {
+    if (!out_bytes || !out_len) return -1;
+    *out_bytes = nullptr;
+    *out_len = 0;
+
+    wchar_t path[kSessionPathChars];
+    const size_t dirLen = sessionDirectory(path);
+    if (!dirLen) return -1;
+    wmemcpy(path + dirLen, kSessionFile, ARRAYSIZE(kSessionFile));
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        const DWORD err = GetLastError();
+        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? 0 : -1;
+    }
+
+    LARGE_INTEGER size = {};
+    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || size.QuadPart > SWEEP_SESSION_MAX_BYTES) {
+        CloseHandle(file);
+        return -1;
+    }
+    const DWORD len = static_cast<DWORD>(size.QuadPart);
+    auto* bytes = static_cast<uint8_t*>(malloc(len ? len : 1));
+    if (!bytes) {
+        CloseHandle(file);
+        return -1;
+    }
+    DWORD got = 0;
+    const bool read = len == 0 || (ReadFile(file, bytes, len, &got, nullptr) && got == len);
+    CloseHandle(file);
+    if (!read) {
+        free(bytes);
+        return -1;
+    }
+    *out_bytes = bytes;
+    *out_len = len;
+    return 1;
+}
+
+extern "C" bool sweep_write_session(const uint8_t* bytes, size_t len) {
+    if (!bytes || len == 0 || len > SWEEP_SESSION_MAX_BYTES) return false;
+    wchar_t path[kSessionPathChars];
+    const size_t dirLen = sessionDirectory(path);
+    if (!dirLen) return false;
+    if (!CreateDirectoryW(path, nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
+
+    GUID guid;
+    if (FAILED(CoCreateGuid(&guid))) return false;
+    wchar_t temp[kSessionPathChars];
+    wmemcpy(temp, path, dirLen);
+    temp[dirLen] = L'\\';
+    if (StringFromGUID2(guid, temp + dirLen + 1, kGuidChars) != kGuidChars) return false;
+    wmemcpy(temp + dirLen + kGuidChars, kTempSuffix, ARRAYSIZE(kTempSuffix));
+    wmemcpy(path + dirLen, kSessionFile, ARRAYSIZE(kSessionFile));
+
+    HANDLE file = CreateFileW(temp, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD wrote = 0;
+    const bool flushed = WriteFile(file, bytes, static_cast<DWORD>(len), &wrote, nullptr) &&
+                         wrote == len && FlushFileBuffers(file);
+    const bool closed = CloseHandle(file) != FALSE;
+    if (flushed && closed && MoveFileExW(temp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        return true;
+    }
+    DeleteFileW(temp);
+    return false;
 }
 
 extern "C" bool sweep_path_is_dir(const uint8_t* path_utf8, size_t path_len) {

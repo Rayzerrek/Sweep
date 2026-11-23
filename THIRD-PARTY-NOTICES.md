@@ -9,12 +9,14 @@ Included third-party components retain their own licenses.
 | libghostty-vt 1.0.1 | `vendor/libghostty/ghostty-vt.dll`, `vendor/include/ghostty/` | MIT — [Ghostty](https://github.com/ghostty-org/ghostty) |
 | Microsoft Windows Console ConPTY 1.24.261001001 | `vendor/conpty/conpty.dll`, `OpenConsole.exe` | MIT — [Microsoft Terminal](https://github.com/microsoft/terminal) |
 | Microsoft Terminal DirectWrite blending | `src/windows/renderer/sweep_shaders.hlsl`, `src/windows/renderer/sweep_shaders.generated.h` | MIT — [Atlas renderer helpers](https://github.com/microsoft/terminal/tree/main/src/renderer/atlas) |
+| Lua 5.4.8 | Statically linked Lua core and auxiliary library | MIT — [Lua](https://www.lua.org/ftp/lua-5.4.8.tar.gz) |
 
 Copyright notices:
 
 - Ghostty: Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors.
 - ConPTY: Copyright (c) Microsoft Corporation. All rights reserved.
 - DirectWrite blending: Copyright (c) Microsoft Corporation.
+- Lua: Copyright (C) 1994-2025 Lua.org, PUC-Rio.
 
 The Ghostty DLL and matched ConPTY DLL/host pair are redistributed unmodified.
 See [vendor/conpty/README.md](vendor/conpty/README.md) and [vendor/conpty/LICENSE](vendor/conpty/LICENSE).

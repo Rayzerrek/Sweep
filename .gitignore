@@ -1,6 +1,7 @@
 .pixi/
 **/.zig-cache/
 **/zig-out/
+/app/zig-pkg/
 *.pdb
 *.obj
 *.exe

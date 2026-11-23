@@ -194,6 +194,10 @@ void sweep_window_paste_clipboard(void);
 bool sweep_read_file(const uint8_t* path_utf8, size_t path_len, uint8_t** out_bytes, size_t* out_len);
 void sweep_free_buffer(uint8_t* ptr);
 bool sweep_write_file(const uint8_t* path_utf8, size_t path_len, const uint8_t* bytes, size_t len);
+// Per-user session storage; read returns 1 (free with sweep_free_buffer), 0 if absent, or -1 on failure.
+#define SWEEP_SESSION_MAX_BYTES (1024 * 1024)
+int sweep_read_session(uint8_t** out_bytes, size_t* out_len);
+bool sweep_write_session(const uint8_t* bytes, size_t len);
 bool sweep_path_is_dir(const uint8_t* path_utf8, size_t path_len);
 bool sweep_path_exists(const uint8_t* path_utf8, size_t path_len);
 bool sweep_create_dir(const uint8_t* path_utf8, size_t path_len);
@@ -216,7 +220,7 @@ void sweep_pty_drain_closed(void);
 
 // Language servers (0 TypeScript/JavaScript, 1 Python, 2 Java, 3 Zig).
 // Window-thread calls. Launch and stop are asynchronous; stop consumes the handle.
-SweepLsp* sweep_lsp_start(uint32_t server_kind, uint32_t token, const uint8_t* root, size_t root_len);
+SweepLsp* sweep_lsp_start(uint32_t server_kind, uint32_t token, const uint8_t* root, size_t root_len, bool workspace_tools);
 // Copies one UTF-8 JSON payload (up to 8 MiB); returns false if the queue is full or closed.
 bool sweep_lsp_send(SweepLsp* server, const uint8_t* json, size_t len);
 void sweep_lsp_stop(SweepLsp* server);
