@@ -118,6 +118,47 @@ void closeDialogWindow(bool restoreFocus) {
     }
 }
 
+void acceptCurrentDialog() {
+    if (!state.active || !IsWindow(state.window)) return;
+    if (state.kind == SWEEP_DIALOG_FIND_REPLACE) {
+        wchar_t q[512] = {}, r[512] = {};
+        if (HWND qh = GetDlgItem(state.window, idQuery)) GetWindowTextW(qh, q, ARRAYSIZE(q));
+        if (HWND rh = GetDlgItem(state.window, idReplace)) GetWindowTextW(rh, r, ARRAYSIZE(r));
+        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        notifyEvent(shift ? SWEEP_DIALOG_EV_FIND_PREV : SWEEP_DIALOG_EV_FIND_NEXT, 0, q, r);
+        return;
+    }
+    if (state.kind == SWEEP_DIALOG_QUICK_INPUT) {
+        wchar_t q[512] = {};
+        if (HWND qh = GetDlgItem(state.window, idQuery)) GetWindowTextW(qh, q, ARRAYSIZE(q));
+        closeDialogWindow(true);
+        notifyEvent(SWEEP_DIALOG_EV_CHOOSE, 0, q, nullptr);
+        return;
+    }
+    if (state.kind == SWEEP_DIALOG_SETTINGS || state.kind == SWEEP_DIALOG_CONFIRM_CLOSE) {
+        if (state.kind == SWEEP_DIALOG_CONFIRM_CLOSE) {
+            closeDialogWindow(true);
+            notifyEvent(SWEEP_DIALOG_EV_SAVE_CLOSE);
+        } else {
+            closeDialogWindow(true);
+            notifyEvent(SWEEP_DIALOG_EV_CANCEL);
+        }
+        return;
+    }
+    HWND list = GetDlgItem(state.window, state.kind == SWEEP_DIALOG_THEME_STUDIO ? idThemeGrid : idList);
+    if (list) {
+        int sel = static_cast<int>(SendMessageW(list, LB_GETCURSEL, 0, 0));
+        if (sel < 0 && state.visibleCount > 0) sel = 0;
+        if (sel >= 0 && static_cast<size_t>(sel) < state.visibleCount) {
+            const uint32_t val = state.items[state.visibleIndices[sel]].value;
+            wchar_t q[512] = {};
+            if (HWND qh = GetDlgItem(state.window, idQuery)) GetWindowTextW(qh, q, ARRAYSIZE(q));
+            closeDialogWindow(true);
+            notifyEvent(SWEEP_DIALOG_EV_CHOOSE, val, q, nullptr);
+        }
+    }
+}
+
 void computeDialogBounds(RECT& outRect) {
     RECT ownerRc = {};
     GetWindowRect(state.owner, &ownerRc);
@@ -127,8 +168,8 @@ void computeDialogBounds(RECT& outRect) {
     switch (state.kind) {
     case SWEEP_DIALOG_COMMAND_PALETTE:
     case SWEEP_DIALOG_QUICK_OPEN:
-        state.width = 620.0f;
-        state.height = 410.0f;
+        state.width = 580.0f;
+        state.height = 424.0f;
         break;
     case SWEEP_DIALOG_QUICK_INPUT:
         state.width = 440.0f;
@@ -232,12 +273,19 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DRAWITEM:
         drawOwnerItem(*reinterpret_cast<const DRAWITEMSTRUCT*>(lp));
         return TRUE;
+    case DM_GETDEFID:
+        SetWindowLongPtrW(hwnd, DWLP_MSGRESULT, MAKELRESULT(IDOK, DC_HASDEFID));
+        return TRUE;
     case WM_COMMAND: {
         if (state.synchronizing) return 0;
         const int id = LOWORD(wp);
         const int code = HIWORD(wp);
 
-        if (id == idClose && code == BN_CLICKED) {
+        if (id == IDOK && code == BN_CLICKED) {
+            acceptCurrentDialog();
+            return 0;
+        }
+        if ((id == IDCANCEL || id == idClose) && code == BN_CLICKED) {
             closeDialogWindow(true);
             notifyEvent(SWEEP_DIALOG_EV_CANCEL);
             return 0;
@@ -366,26 +414,39 @@ bool routeDialogMessage(MSG& message) {
     using namespace sweep::dialog;
     if (!state.active || !IsWindow(state.window)) return false;
 
-    if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE) {
-        if (GetAncestor(message.hwnd, GA_ROOT) == state.window || message.hwnd == state.window) {
+    const bool forDialog = (GetAncestor(message.hwnd, GA_ROOT) == state.window || message.hwnd == state.window);
+    if (message.message == WM_KEYDOWN && forDialog) {
+        if (message.wParam == VK_ESCAPE) {
             closeDialogWindow(true);
             notifyEvent(SWEEP_DIALOG_EV_CANCEL);
             return true;
         }
-    }
-    if (message.message == WM_KEYDOWN && message.wParam == VK_RETURN && state.kind == SWEEP_DIALOG_THEME_STUDIO) {
-        if (GetAncestor(message.hwnd, GA_ROOT) == state.window) {
-            HWND grid = GetDlgItem(state.window, idThemeGrid);
-            int sel = static_cast<int>(SendMessageW(grid, LB_GETCURSEL, 0, 0));
-            if (sel >= 0 && static_cast<size_t>(sel) < state.visibleCount) {
-                const uint32_t val = state.items[state.visibleIndices[sel]].value;
+        if (message.wParam == VK_RETURN) {
+            acceptCurrentDialog();
+            return true;
+        }
+        const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        if (ctrl && !alt) {
+            const uint32_t vk = static_cast<uint32_t>(message.wParam);
+            const bool isGlobalShortcut =
+                vk == 'P' || vk == 'M' || vk == 'O' || vk == 'S' || vk == 'G' ||
+                vk == 'F' || vk == 'H' || vk == 'B' || vk == 'N' || vk == 'W' ||
+                vk == 0xBC || vk == 0xC0 || vk == 0xDC;
+            if (isGlobalShortcut && !(vk == 'F' && state.kind == SWEEP_DIALOG_FIND_REPLACE && !shift)) {
                 closeDialogWindow(true);
-                notifyEvent(SWEEP_DIALOG_EV_CHOOSE, val);
+                notifyEvent(SWEEP_DIALOG_EV_CANCEL);
+                if (state.callbacks.key) {
+                    const uint32_t mods = SWEEP_MOD_CTRL | (shift ? SWEEP_MOD_SHIFT : 0u);
+                    const uint32_t scan = (static_cast<uint32_t>(message.lParam) >> 16) & 0xFFu;
+                    (void)state.callbacks.key(state.callbacks.context, vk, scan, mods, true);
+                }
                 return true;
             }
         }
     }
-    if (GetAncestor(message.hwnd, GA_ROOT) == state.window || message.hwnd == state.window) {
+    if (forDialog) {
         return IsDialogMessageW(state.window, &message) != FALSE;
     }
     return false;
