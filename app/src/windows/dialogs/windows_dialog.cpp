@@ -2,6 +2,7 @@
 #include <dwmapi.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
@@ -20,7 +21,7 @@ namespace sweep::dialog {
 
 DialogState state;
 
-void decodeUtf8(SweepText text, wchar_t* out, int cap) {
+static void decodeUtf8(SweepText text, wchar_t* out, int cap) {
     if (!out || cap <= 0) return;
     if (!text.bytes || text.length == 0) {
         out[0] = 0;
@@ -30,7 +31,7 @@ void decodeUtf8(SweepText text, wchar_t* out, int cap) {
     out[n > 0 ? n : 0] = 0;
 }
 
-void encodeUtf8(const wchar_t* wide, uint8_t* out, size_t cap, size_t* outLen) {
+static void encodeUtf8(const wchar_t* wide, uint8_t* out, size_t cap, size_t* outLen) {
     if (!wide || !wide[0]) {
         if (cap > 0) out[0] = 0;
         if (outLen) *outLen = 0;
@@ -40,11 +41,11 @@ void encodeUtf8(const wchar_t* wide, uint8_t* out, size_t cap, size_t* outLen) {
     if (outLen) *outLen = n > 0 ? static_cast<size_t>(n - 1) : 0;
 }
 
-bool isBlockingModal() {
+static bool isBlockingModal() {
     return state.kind != SWEEP_DIALOG_FIND_REPLACE;
 }
 
-void copyItemList(const SweepDialogItem* inItems, size_t count) {
+static void copyItemList(const SweepDialogItem* inItems, size_t count) {
     state.itemCount = count < maxItems ? count : maxItems;
     state.visibleCount = 0;
     for (size_t i = 0; i < state.itemCount; ++i) {
@@ -52,44 +53,51 @@ void copyItemList(const SweepDialogItem* inItems, size_t count) {
         dst.value = inItems[i].value;
         decodeUtf8(inItems[i].label, dst.label, ARRAYSIZE(dst.label));
         decodeUtf8(inItems[i].detail, dst.detail, ARRAYSIZE(dst.detail));
-        dst.bg = toColorRef(inItems[i].background);
-        dst.fg = toColorRef(inItems[i].foreground);
-        dst.accent = toColorRef(inItems[i].accent);
-        for (int s = 0; s < 5; ++s) dst.swatches[s] = toColorRef(inItems[i].swatches[s]);
-        dst.isDark = inItems[i].is_dark;
         state.visibleIndices[state.visibleCount++] = i;
     }
 }
 
-void rebuildVisibleThemeItems() {
-    state.visibleCount = 0;
-    for (size_t i = 0; i < state.itemCount; ++i) {
-        if (state.items[i].isDark == state.themeShowDark) {
-            state.visibleIndices[state.visibleCount++] = i;
-        }
-    }
-}
-
-void releaseGdiResources() {
+static void releaseGdiResources() {
     if (state.font) { DeleteObject(state.font); state.font = nullptr; }
     if (state.boldFont) { DeleteObject(state.boldFont); state.boldFont = nullptr; }
     if (state.smallFont) { DeleteObject(state.smallFont); state.smallFont = nullptr; }
     if (state.headingFont) { DeleteObject(state.headingFont); state.headingFont = nullptr; }
-    if (state.symbolFont) { DeleteObject(state.symbolFont); state.symbolFont = nullptr; }
     if (state.bgBrush) { DeleteObject(state.bgBrush); state.bgBrush = nullptr; }
     if (state.fieldBrush) { DeleteObject(state.fieldBrush); state.fieldBrush = nullptr; }
 }
 
-void rebuildGdiResources() {
-    releaseGdiResources();
-    const wchar_t* uiFont = L"Segoe UI";
-    state.font = CreateFontW(-px(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, uiFont);
-    state.boldFont = CreateFontW(-px(13), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, uiFont);
-    state.smallFont = CreateFontW(-px(11.5f), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, uiFont);
-    state.headingFont = CreateFontW(-px(18), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, uiFont);
-    state.symbolFont = CreateFontW(-px(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe Fluent Icons");
-    state.bgBrush = CreateSolidBrush(surfaceBg());
-    state.fieldBrush = CreateSolidBrush(fieldBg());
+static HFONT makeUiFont(float size, int weight) {
+    return CreateFontW(-px(size), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0,
+                       CLEARTYPE_QUALITY, 0, L"Segoe UI");
+}
+
+static bool rebuildGdiResources() {
+    const HFONT font = makeUiFont(13, FW_NORMAL);
+    const HFONT bold = makeUiFont(13, FW_SEMIBOLD);
+    const HFONT small = makeUiFont(11.5f, FW_NORMAL);
+    const HFONT heading = makeUiFont(18, FW_SEMIBOLD);
+    const HBRUSH bg = CreateSolidBrush(surfaceBg());
+    const HBRUSH field = CreateSolidBrush(fieldBg());
+    if (!font || !bold || !small || !heading || !bg || !field) {
+        const HGDIOBJ incomplete[] = { font, bold, small, heading, bg, field };
+        for (HGDIOBJ object : incomplete) {
+            if (object) DeleteObject(object);
+        }
+        return false;
+    }
+
+    const HGDIOBJ previous[] = { state.font, state.boldFont, state.smallFont, state.headingFont, state.bgBrush, state.fieldBrush };
+    state.font = font;
+    state.boldFont = bold;
+    state.smallFont = small;
+    state.headingFont = heading;
+    state.bgBrush = bg;
+    state.fieldBrush = field;
+    if (state.window) refreshDialogControlMetrics();
+    for (HGDIOBJ object : previous) {
+        if (object) DeleteObject(object);
+    }
+    return true;
 }
 
 void notifyEvent(uint32_t ev, uint32_t value, const wchar_t* t1, const wchar_t* t2) {
@@ -103,18 +111,23 @@ void notifyEvent(uint32_t ev, uint32_t value, const wchar_t* t1, const wchar_t* 
 }
 
 void closeDialogWindow(bool restoreFocus) {
-    if (!state.active) return;
+    const HWND dlg = state.window;
+    const HWND focus = state.previousFocus;
+    const bool restore = restoreFocus && (state.ownerDisabled || (dlg && GetActiveWindow() == dlg));
     state.active = false;
-    HWND dlg = state.window;
     state.window = nullptr;
+    state.previousFocus = nullptr;
+    state.lastDialogFocus = nullptr;
+    state.hoveredControl = nullptr;
+    if (state.ownerDisabled && IsWindow(state.owner)) EnableWindow(state.owner, TRUE);
+    state.ownerDisabled = false;
+    if (IsWindow(dlg)) DestroyWindow(dlg);
     if (IsWindow(state.backdrop)) DestroyWindow(state.backdrop);
     state.backdrop = nullptr;
-    if (IsWindow(state.owner)) EnableWindow(state.owner, TRUE);
-    if (IsWindow(dlg)) DestroyWindow(dlg);
     releaseGdiResources();
-    if (restoreFocus && IsWindow(state.owner)) {
+    if (restore && IsWindow(state.owner) && IsWindowEnabled(state.owner)) {
         SetActiveWindow(state.owner);
-        SetFocus(state.owner);
+        SetFocus(IsWindow(focus) ? focus : state.owner);
     }
 }
 
@@ -135,17 +148,7 @@ void acceptCurrentDialog() {
         notifyEvent(SWEEP_DIALOG_EV_CHOOSE, 0, q, nullptr);
         return;
     }
-    if (state.kind == SWEEP_DIALOG_SETTINGS || state.kind == SWEEP_DIALOG_CONFIRM_CLOSE) {
-        if (state.kind == SWEEP_DIALOG_CONFIRM_CLOSE) {
-            closeDialogWindow(true);
-            notifyEvent(SWEEP_DIALOG_EV_SAVE_CLOSE);
-        } else {
-            closeDialogWindow(true);
-            notifyEvent(SWEEP_DIALOG_EV_CANCEL);
-        }
-        return;
-    }
-    HWND list = GetDlgItem(state.window, state.kind == SWEEP_DIALOG_THEME_STUDIO ? idThemeGrid : idList);
+    HWND list = GetDlgItem(state.window, idList);
     if (list) {
         int sel = static_cast<int>(SendMessageW(list, LB_GETCURSEL, 0, 0));
         if (sel < 0 && state.visibleCount > 0) sel = 0;
@@ -159,9 +162,15 @@ void acceptCurrentDialog() {
     }
 }
 
-void computeDialogBounds(RECT& outRect) {
-    RECT ownerRc = {};
-    GetWindowRect(state.owner, &ownerRc);
+static RECT ownerClientBounds() {
+    RECT rc = {};
+    GetClientRect(state.owner, &rc);
+    MapWindowPoints(state.owner, nullptr, reinterpret_cast<POINT*>(&rc), 2);
+    return rc;
+}
+
+static void computeDialogBounds(RECT& outRect) {
+    const RECT ownerRc = ownerClientBounds();
     const int ow = ownerRc.right - ownerRc.left;
     const int oh = ownerRc.bottom - ownerRc.top;
 
@@ -178,10 +187,6 @@ void computeDialogBounds(RECT& outRect) {
     case SWEEP_DIALOG_FIND_REPLACE:
         state.width = 516.0f;
         state.height = state.findReplaceMode ? 92.0f : 52.0f;
-        break;
-    case SWEEP_DIALOG_THEME_STUDIO:
-        state.width = 634.0f;
-        state.height = 440.0f;
         break;
     case SWEEP_DIALOG_SETTINGS:
         state.width = 620.0f;
@@ -200,22 +205,27 @@ void computeDialogBounds(RECT& outRect) {
     const int dw = px(state.width);
     const int dh = px(state.height);
 
+    int left = ownerRc.left + (ow - dw) / 2;
+    int top = ownerRc.top + (oh - dh) / 2;
     if (state.kind == SWEEP_DIALOG_FIND_REPLACE) {
-        outRect.right = ownerRc.right - px(18);
-        outRect.left = outRect.right - dw;
-        outRect.top = ownerRc.top + px(48);
-        outRect.bottom = outRect.top + dh;
+        left = ownerRc.right - px(18) - dw;
+        top = ownerRc.top + px(48);
     } else if (state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN || state.kind == SWEEP_DIALOG_QUICK_INPUT) {
-        outRect.left = ownerRc.left + (ow - dw) / 2;
-        outRect.top = ownerRc.top + px(46);
-        outRect.right = outRect.left + dw;
-        outRect.bottom = outRect.top + dh;
-    } else {
-        outRect.left = ownerRc.left + (ow - dw) / 2;
-        outRect.top = ownerRc.top + (oh - dh) / 2;
-        outRect.right = outRect.left + dw;
-        outRect.bottom = outRect.top + dh;
+        top = ownerRc.top + px(46);
     }
+
+    MONITORINFO monitor = {};
+    monitor.cbSize = sizeof(monitor);
+    if (GetMonitorInfoW(MonitorFromWindow(state.owner, MONITOR_DEFAULTTONEAREST), &monitor)) {
+        const RECT& work = monitor.rcWork;
+        const int maxLeft = work.right - dw;
+        const int maxTop = work.bottom - dh;
+        if (left > maxLeft) left = maxLeft;
+        if (left < work.left) left = work.left;
+        if (top > maxTop) top = maxTop;
+        if (top < work.top) top = work.top;
+    }
+    outRect = { left, top, left + dw, top + dh };
 }
 
 static LRESULT CALLBACK backdropProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -239,6 +249,9 @@ static void applyWindowDecor(HWND hwnd) {
 
 static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_SETFOCUS:
+        if (state.active && IsWindowVisible(state.lastDialogFocus)) SetFocus(state.lastDialogFocus);
+        return 0;
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT: {
@@ -246,45 +259,33 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HDC dc = BeginPaint(hwnd, &ps);
         RECT rc = {};
         GetClientRect(hwnd, &rc);
-        HDC memDc = CreateCompatibleDC(dc);
-        HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
-        HGDIOBJ prev = SelectObject(memDc, bmp);
-        paintDialogBackground(memDc, rc);
-        BitBlt(dc, 0, 0, rc.right, rc.bottom, memDc, 0, 0, SRCCOPY);
-        SelectObject(memDc, prev);
-        DeleteObject(bmp);
-        DeleteDC(memDc);
+        paintDialogBackground(dc, rc);
         EndPaint(hwnd, &ps);
         return 0;
     }
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORLISTBOX: {
+        const bool list = reinterpret_cast<HWND>(lp) == GetDlgItem(hwnd, idList);
         HDC hdc = reinterpret_cast<HDC>(wp);
         SetTextColor(hdc, toColorRef(state.palette.text_primary));
-        SetBkColor(hdc, fieldBg());
-        return reinterpret_cast<LRESULT>(state.fieldBrush);
+        SetBkColor(hdc, list ? surfaceBg() : fieldBg());
+        return reinterpret_cast<LRESULT>(list ? state.bgBrush : state.fieldBrush);
     }
     case WM_CTLCOLORSTATIC: {
         HDC hdc = reinterpret_cast<HDC>(wp);
-        SetTextColor(hdc, toColorRef(state.palette.text_muted));
+        const bool title = GetDlgCtrlID(reinterpret_cast<HWND>(lp)) == idTitle;
+        SetTextColor(hdc, toColorRef(title ? state.palette.text_primary : state.palette.text_muted));
         SetBkColor(hdc, surfaceBg());
         return reinterpret_cast<LRESULT>(state.bgBrush);
     }
     case WM_DRAWITEM:
         drawOwnerItem(*reinterpret_cast<const DRAWITEMSTRUCT*>(lp));
         return TRUE;
-    case DM_GETDEFID:
-        SetWindowLongPtrW(hwnd, DWLP_MSGRESULT, MAKELRESULT(IDOK, DC_HASDEFID));
-        return TRUE;
     case WM_COMMAND: {
-        if (state.synchronizing) return 0;
+        if (!state.active) return 0;
         const int id = LOWORD(wp);
         const int code = HIWORD(wp);
 
-        if (id == IDOK && code == BN_CLICKED) {
-            acceptCurrentDialog();
-            return 0;
-        }
         if ((id == IDCANCEL || id == idClose) && code == BN_CLICKED) {
             closeDialogWindow(true);
             notifyEvent(SWEEP_DIALOG_EV_CANCEL);
@@ -306,18 +307,8 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             notifyEvent(SWEEP_DIALOG_EV_QUERY, 0, q, nullptr);
             return 0;
         }
-        if ((id == idList || id == idThemeGrid) && (code == LBN_SELCHANGE || code == LBN_DBLCLK)) {
-            HWND list = GetDlgItem(hwnd, id);
-            int sel = static_cast<int>(SendMessageW(list, LB_GETCURSEL, 0, 0));
-            if (sel >= 0 && static_cast<size_t>(sel) < state.visibleCount) {
-                const uint32_t val = state.items[state.visibleIndices[sel]].value;
-                if (code == LBN_DBLCLK) {
-                    closeDialogWindow(true);
-                    notifyEvent(SWEEP_DIALOG_EV_CHOOSE, val);
-                } else if (state.kind == SWEEP_DIALOG_THEME_STUDIO) {
-                    notifyEvent(SWEEP_DIALOG_EV_PREVIEW, val);
-                }
-            }
+        if (id == idList && code == LBN_DBLCLK) {
+            acceptCurrentDialog();
             return 0;
         }
         if (state.kind == SWEEP_DIALOG_FIND_REPLACE && code == BN_CLICKED) {
@@ -335,20 +326,13 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        if (state.kind == SWEEP_DIALOG_THEME_STUDIO && code == BN_CLICKED) {
-            if (id == idThemeTabDark || id == idThemeTabLight) {
-                state.themeShowDark = (id == idThemeTabDark);
-                rebuildVisibleThemeItems();
-                populateDialogList(state.selected);
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
-            return 0;
-        }
         if (state.kind == SWEEP_DIALOG_SETTINGS) {
-            if (code == BN_CLICKED && (id == idPageEditor || id == idPageAppearance || id == idPageTerminal)) {
-                state.settingsPage = (id == idPageEditor) ? 0 : (id == idPageAppearance ? 1 : 2);
+            if (code == BN_CLICKED && (id == idPageEditor || id == idPageTerminal)) {
+                state.settingsPage = (id == idPageEditor) ? 0 : 1;
                 refreshSettingsVisibility();
                 InvalidateRect(hwnd, nullptr, FALSE);
+                InvalidateRect(GetDlgItem(hwnd, idPageEditor), nullptr, FALSE);
+                InvalidateRect(GetDlgItem(hwnd, idPageTerminal), nullptr, FALSE);
                 return 0;
             }
             bool changed = false;
@@ -357,25 +341,31 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 else if (id == idSetLineNumbers) { state.settings.show_line_numbers = !state.settings.show_line_numbers; changed = true; }
                 else if (id == idSetActiveLine) { state.settings.highlight_active_line = !state.settings.highlight_active_line; changed = true; }
                 else if (id == idSetCursorBlink) { state.settings.cursor_blink = !state.settings.cursor_blink; changed = true; }
-                else if (id == idSetSidebar) { state.settings.show_sidebar = !state.settings.show_sidebar; changed = true; }
-                else if (id == idSetMinimap) { state.settings.show_minimap = !state.settings.show_minimap; changed = true; }
                 if (changed) InvalidateRect(GetDlgItem(hwnd, id), nullptr, FALSE);
-            } else if (code == CBN_SELCHANGE) {
-                int sel = static_cast<int>(SendMessageW(GetDlgItem(hwnd, id), CB_GETCURSEL, 0, 0));
-                if (sel >= 0) {
-                    if (id == idSetFontFamily) {
-                        wchar_t buf[128] = {};
-                        SendMessageW(GetDlgItem(hwnd, id), CB_GETLBTEXT, sel, reinterpret_cast<LPARAM>(buf));
-                        memset(state.settings.font_family, 0, sizeof(state.settings.font_family));
-                        encodeUtf8(buf, state.settings.font_family, sizeof(state.settings.font_family), nullptr);
-                        changed = true;
-                    } else if (id == idSetTheme && static_cast<size_t>(sel) < state.itemCount) {
-                        state.settings.theme_index = state.items[sel].value;
-                        changed = true;
-                    } else if (id == idSetDensity) {
-                        state.settings.ui_density = static_cast<uint32_t>(sel);
-                        changed = true;
+            } else if (id == idSetFontFamily) {
+                const HWND combo = reinterpret_cast<HWND>(lp);
+                const int selection = static_cast<int>(SendMessageW(combo, CB_GETCURSEL, 0, 0));
+                if (code == CBN_DROPDOWN) {
+                    state.fontSelectionOnOpen = selection;
+                    InvalidateRect(combo, nullptr, FALSE);
+                } else if (code == CBN_SELENDCANCEL && state.fontSelectionOnOpen >= 0) {
+                    SendMessageW(combo, CB_SETCURSEL, state.fontSelectionOnOpen, 0);
+                } else if (code == CBN_CLOSEUP) {
+                    state.fontSelectionOnOpen = -1;
+                    InvalidateRect(combo, nullptr, FALSE);
+                } else if (selection >= 0 && (code == CBN_SELENDOK ||
+                           (code == CBN_SELCHANGE && !SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0)))) {
+                    wchar_t name[128] = {};
+                    if (SendMessageW(combo, CB_GETLBTEXT, selection, reinterpret_cast<LPARAM>(name)) != CB_ERR) {
+                        uint8_t family[sizeof(state.settings.font_family)] = {};
+                        encodeUtf8(name, family, sizeof(family), nullptr);
+                        if (strcmp(reinterpret_cast<const char*>(state.settings.font_family),
+                                   reinterpret_cast<const char*>(family)) != 0) {
+                            memcpy(state.settings.font_family, family, sizeof(family));
+                            changed = true;
+                        }
                     }
+                    InvalidateRect(combo, nullptr, FALSE);
                 }
             } else if (code == EN_CHANGE) {
                 wchar_t buf[16] = {};
@@ -412,42 +402,77 @@ void initializeDialogs(HWND owner, SweepWindowCallbacks callbacks) {
 
 bool routeDialogMessage(MSG& message) {
     using namespace sweep::dialog;
-    if (!state.active || !IsWindow(state.window)) return false;
+    if (!state.active || !IsWindow(state.window) ||
+        message.message < WM_KEYFIRST || message.message > WM_KEYLAST) return false;
 
-    const bool forDialog = (GetAncestor(message.hwnd, GA_ROOT) == state.window || message.hwnd == state.window);
-    if (message.message == WM_KEYDOWN && forDialog) {
-        if (message.wParam == VK_ESCAPE) {
-            closeDialogWindow(true);
-            notifyEvent(SWEEP_DIALOG_EV_CANCEL);
-            return true;
-        }
-        if (message.wParam == VK_RETURN) {
-            acceptCurrentDialog();
-            return true;
-        }
-        const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-        const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
-        if (ctrl && !alt) {
-            const uint32_t vk = static_cast<uint32_t>(message.wParam);
-            const bool isGlobalShortcut =
-                vk == 'P' || vk == 'M' || vk == 'O' || vk == 'S' || vk == 'G' ||
-                vk == 'F' || vk == 'H' || vk == 'B' || vk == 'N' || vk == 'W' ||
-                vk == 0xBC || vk == 0xC0 || vk == 0xDC;
-            if (isGlobalShortcut && !(vk == 'F' && state.kind == SWEEP_DIALOG_FIND_REPLACE && !shift)) {
-                closeDialogWindow(true);
-                notifyEvent(SWEEP_DIALOG_EV_CANCEL);
-                if (state.callbacks.key) {
-                    const uint32_t mods = SWEEP_MOD_CTRL | (shift ? SWEEP_MOD_SHIFT : 0u);
-                    const uint32_t scan = (static_cast<uint32_t>(message.lParam) >> 16) & 0xFFu;
-                    (void)state.callbacks.key(state.callbacks.context, vk, scan, mods, true);
+    const bool blocking = isBlockingModal();
+    const HWND root = GetAncestor(message.hwnd, GA_ROOT);
+    const bool forDialog = root == state.window;
+    const bool keydown = message.message == WM_KEYDOWN;
+    const WPARAM key = message.wParam;
+
+    if (state.kind == SWEEP_DIALOG_SETTINGS && keydown && (key == VK_ESCAPE || key == VK_RETURN)) {
+        if (HWND combo = GetDlgItem(state.window, idSetFontFamily)) {
+            if (SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0)) {
+                COMBOBOXINFO info = {};
+                info.cbSize = sizeof(info);
+                if (forDialog || (GetComboBoxInfo(combo, &info) && message.hwnd == info.hwndList)) {
+                    // Let the native combo commit or roll back and close its own list first.
+                    SendMessageW(combo, WM_KEYDOWN, key, message.lParam);
+                    return true;
                 }
-                return true;
             }
         }
     }
-    if (forDialog) {
-        return IsDialogMessageW(state.window, &message) != FALSE;
+    if (!forDialog) return blocking && root == state.owner;
+    if (!keydown) return false;
+
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    const bool repeated = (message.lParam & (1L << 30)) != 0;
+    if (key == VK_ESCAPE) {
+        if (!repeated) {
+            closeDialogWindow(true);
+            notifyEvent(SWEEP_DIALOG_EV_CANCEL);
+        }
+        return true;
+    }
+    if (key == VK_RETURN) {
+        const HWND focused = GetFocus();
+        if (IsChild(state.window, focused) &&
+            (SendMessageW(focused, WM_GETDLGCODE, 0, 0) & DLGC_BUTTON)) {
+            if (!repeated) SendMessageW(focused, BM_CLICK, 0, 0);
+        } else if (!repeated || !blocking) {
+            acceptCurrentDialog();
+        }
+        return true;
+    }
+    if (key == VK_TAB) {
+        const HWND focused = GetFocus();
+        if (HWND next = GetNextDlgTabItem(state.window, IsChild(state.window, focused) ? focused : nullptr, shift)) {
+            SetFocus(next);
+            if (SendMessageW(next, WM_GETDLGCODE, 0, 0) & DLGC_HASSETSEL) {
+                SendMessageW(next, EM_SETSEL, 0, -1);
+            }
+        }
+        return true;
+    }
+    if (!blocking && (GetKeyState(VK_CONTROL) & 0x8000) != 0 && (GetKeyState(VK_MENU) & 0x8000) == 0) {
+        const uint32_t vk = static_cast<uint32_t>(key);
+        const bool isGlobalShortcut =
+            vk == 'P' || vk == 'O' || vk == 'S' || vk == 'G' ||
+            vk == 'F' || vk == 'H' || vk == 'B' || vk == 'N' || vk == 'W' ||
+            vk == 0xBC || vk == 0xC0 || vk == 0xDC;
+        if (isGlobalShortcut && !(vk == 'F' && !shift)) {
+            const auto callbacks = state.callbacks;
+            closeDialogWindow(true);
+            notifyEvent(SWEEP_DIALOG_EV_CANCEL);
+            if (callbacks.key) {
+                const uint32_t mods = SWEEP_MOD_CTRL | (shift ? SWEEP_MOD_SHIFT : 0u);
+                const uint32_t scan = (static_cast<uint32_t>(message.lParam) >> 16) & 0xFFu;
+                (void)callbacks.key(callbacks.context, vk, scan, mods, true);
+            }
+            return true;
+        }
     }
     return false;
 }
@@ -455,18 +480,26 @@ bool routeDialogMessage(MSG& message) {
 void repositionDialogs() {
     using namespace sweep::dialog;
     if (!state.active || !IsWindow(state.window)) return;
+    const float scale = static_cast<float>(GetDpiForWindow(state.owner)) / 96.0f;
+    bool dpiChanged = false;
+    if (scale > 0.0f && state.scale != scale) {
+        const float previous = state.scale;
+        state.scale = scale;
+        dpiChanged = rebuildGdiResources();
+        if (!dpiChanged) state.scale = previous;
+    }
     if (IsWindow(state.backdrop)) {
-        RECT client = {};
-        GetClientRect(state.owner, &client);
-        POINT tl = { client.left, client.top };
-        POINT br = { client.right, client.bottom };
-        ClientToScreen(state.owner, &tl);
-        ClientToScreen(state.owner, &br);
-        SetWindowPos(state.backdrop, nullptr, tl.x, tl.y, br.x - tl.x, br.y - tl.y, SWP_NOACTIVATE | SWP_NOZORDER);
+        const RECT client = ownerClientBounds();
+        SetWindowPos(state.backdrop, nullptr, client.left, client.top, client.right - client.left, client.bottom - client.top,
+                     SWP_NOACTIVATE | SWP_NOZORDER);
     }
     RECT rc = {};
     computeDialogBounds(rc);
     SetWindowPos(state.window, nullptr, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOACTIVATE | SWP_NOZORDER);
+    if (dpiChanged) {
+        layoutDialogControls();
+        RedrawWindow(state.window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
 }
 
 void destroyDialogs() {
@@ -478,18 +511,17 @@ void destroyDialogs() {
     }
 }
 
-HWND activeDialogWindow() {
-    return sweep::dialog::state.window;
-}
-
 extern "C" int sweep_dialog_open(SweepDialogRequest req) {
     using namespace sweep::dialog;
     if (!IsWindow(state.owner)) return ERROR_INVALID_WINDOW_HANDLE;
-    if (state.active) closeDialogWindow(false);
+    if (state.active) closeDialogWindow(true);
+    const HWND focus = GetFocus();
+    state.previousFocus = (focus == state.owner || IsChild(state.owner, focus)) ? focus : nullptr;
 
     state.kind = req.kind;
     state.selected = req.selected;
     state.hoveredListIndex = -1;
+    state.fontSelectionOnOpen = -1;
     state.palette = req.palette;
     state.settings = req.settings;
     state.findReplaceMode = req.find_replace_mode;
@@ -505,7 +537,10 @@ extern "C" int sweep_dialog_open(SweepDialogRequest req) {
 
     state.scale = static_cast<float>(GetDpiForWindow(state.owner)) / 96.0f;
     if (state.scale <= 0.0f) state.scale = 1.0f;
-    rebuildGdiResources();
+    if (!rebuildGdiResources()) {
+        closeDialogWindow(false);
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
 
     const HINSTANCE inst = GetModuleHandleW(nullptr);
     WNDCLASSW bwc = {};
@@ -523,48 +558,49 @@ extern "C" int sweep_dialog_open(SweepDialogRequest req) {
     RegisterClassW(&wc);
 
     if (isBlockingModal()) {
-        RECT cr = {};
-        GetClientRect(state.owner, &cr);
-        POINT tl = { cr.left, cr.top };
-        POINT br = { cr.right, cr.bottom };
-        ClientToScreen(state.owner, &tl);
-        ClientToScreen(state.owner, &br);
+        const RECT client = ownerClientBounds();
         state.backdrop = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             L"SweepDialogBackdrop", L"", WS_POPUP,
-            tl.x, tl.y, br.x - tl.x, br.y - tl.y,
+            client.left, client.top, client.right - client.left, client.bottom - client.top,
             state.owner, nullptr, inst, nullptr
         );
-        if (state.backdrop) {
-            SetLayeredWindowAttributes(state.backdrop, 0, 88, LWA_ALPHA);
-            ShowWindow(state.backdrop, SW_SHOWNA);
-        }
-        EnableWindow(state.owner, FALSE);
+        if (state.backdrop) SetLayeredWindowAttributes(state.backdrop, 0, 72, LWA_ALPHA);
     }
 
     RECT rc = {};
     computeDialogBounds(rc);
     state.window = CreateWindowExW(
-        WS_EX_TOOLWINDOW, L"SweepModalDialog", state.title, WS_POPUP,
+        WS_EX_TOOLWINDOW, L"SweepModalDialog", state.title, WS_POPUP | WS_CLIPCHILDREN,
         rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
         state.owner, nullptr, inst, nullptr
     );
-    if (!state.window) {
-        closeDialogWindow(true);
-        return static_cast<int>(GetLastError());
+    if (!state.window || !createDialogControls()) {
+        const DWORD error = state.window ? ERROR_NOT_ENOUGH_MEMORY : GetLastError();
+        closeDialogWindow(false);
+        return static_cast<int>(error);
     }
 
     applyWindowDecor(state.window);
     state.active = true;
-    createDialogControls();
+    if (isBlockingModal()) {
+        state.ownerDisabled = IsWindowEnabled(state.owner) != FALSE;
+        if (state.ownerDisabled) EnableWindow(state.owner, FALSE);
+        if (state.backdrop) ShowWindow(state.backdrop, SW_SHOWNA);
+    }
     ShowWindow(state.window, SW_SHOW);
     SetActiveWindow(state.window);
 
-    if (HWND focusCtrl = GetDlgItem(state.window, idQuery)) {
+    HWND focusCtrl = GetDlgItem(state.window, idQuery);
+    if (!focusCtrl) {
+        const int initialId = state.kind == SWEEP_DIALOG_CONFIRM_CLOSE
+            ? (GetDlgItem(state.window, idDiscardClose) ? idSaveClose : idClose)
+            : (state.settingsPage == 0 ? idPageEditor : idPageTerminal);
+        focusCtrl = GetDlgItem(state.window, initialId);
+    }
+    if (focusCtrl) {
         SetFocus(focusCtrl);
-        SendMessageW(focusCtrl, EM_SETSEL, 0, -1);
-    } else if (HWND grid = GetDlgItem(state.window, idThemeGrid)) {
-        SetFocus(grid);
+        if (GetDlgCtrlID(focusCtrl) == idQuery) SendMessageW(focusCtrl, EM_SETSEL, 0, -1);
     }
     sweep_dialog_update_match_status(state.matchCurrent, state.matchTotal);
     return 0;
@@ -574,7 +610,6 @@ extern "C" void sweep_dialog_update_items(const SweepDialogItem* items, size_t c
     using namespace sweep::dialog;
     if (!state.active || !IsWindow(state.window)) return;
     copyItemList(items, count);
-    if (state.kind == SWEEP_DIALOG_THEME_STUDIO) rebuildVisibleThemeItems();
     populateDialogList(selected);
 }
 

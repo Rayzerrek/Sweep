@@ -29,6 +29,8 @@ pub const Document = struct {
     scroll_y: f32,
     target_scroll_y: f32,
     scroll_x: f32,
+    target_scroll_x: f32,
+    max_line_w: f32,
     tab_size: u8,
     insert_spaces: bool,
 
@@ -54,6 +56,8 @@ pub const Document = struct {
             .scroll_y = 0,
             .target_scroll_y = 0,
             .scroll_x = 0,
+            .target_scroll_x = 0,
+            .max_line_w = 0,
             .tab_size = 4,
             .insert_spaces = true,
         };
@@ -92,6 +96,8 @@ pub const Document = struct {
             .scroll_y = 0,
             .target_scroll_y = 0,
             .scroll_x = 0,
+            .target_scroll_x = 0,
+            .max_line_w = 0,
             .tab_size = 4,
             .insert_spaces = true,
         };
@@ -129,21 +135,6 @@ pub const Document = struct {
         try self.syntax_cache.ensureLineCount(gpa, self.table.lineCount());
     }
 
-    pub fn loadFromBytes(self: *Document, gpa: std.mem.Allocator, bytes: []const u8) !void {
-        var new_table = try PieceTable.initFromBytes(gpa, bytes);
-        errdefer new_table.deinit(gpa);
-        self.table.deinit(gpa);
-        self.table = new_table;
-        try self.cursors.setSingle(gpa, Selection.caret(0));
-        self.history.clear(gpa);
-        self.syntax_cache.reset();
-        try self.syntax_cache.ensureLineCount(gpa, self.table.lineCount());
-        self.search.clear();
-        self.scroll_y = 0;
-        self.target_scroll_y = 0;
-        self.scroll_x = 0;
-    }
-
     pub fn exportBytes(self: *const Document, gpa: std.mem.Allocator) ![]u8 {
         return self.table.toOwnedBytes(gpa);
     }
@@ -171,10 +162,7 @@ pub const Document = struct {
         }
 
         // Apply from end to start so earlier offsets remain valid.
-        var delta_total: isize = 0;
-        _ = &delta_total;
         const count = self.cursors.items.items.len;
-        var idx = count;
         var min_line: usize = std.math.maxInt(usize);
 
         // We record ops in ascending offset order after computing each cursor's adjusted offset,
@@ -214,7 +202,6 @@ pub const Document = struct {
             sel.* = Selection.caret(new_pos);
             cumulative_delta += @as(isize, @intCast(text.len)) - @as(isize, @intCast(e - s));
         }
-        idx = self.cursors.items.items.len;
         self.cursors.normalize();
 
         const after_cursors = try self.cursors.cloneSlice(gpa);

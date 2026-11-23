@@ -290,49 +290,6 @@ extern "C" bool sweep_reveal_in_explorer(const uint8_t* path_utf8, size_t path_l
     return SUCCEEDED(hr);
 }
 
-extern "C" uint32_t sweep_sidebar_context_menu(float x_dip, float y_dip, bool has_target, bool is_dir, bool is_dark) {
-    (void)is_dir;
-    HWND hwnd = sweep_native_window();
-    if (!hwnd) return 0;
-
-    if (HMODULE ux = GetModuleHandleW(L"uxtheme.dll")) {
-        using FnSetPreferredAppMode = int(WINAPI*)(int);
-        using FnFlushMenuThemes = void(WINAPI*)();
-        auto setMode = reinterpret_cast<FnSetPreferredAppMode>(GetProcAddress(ux, MAKEINTRESOURCEA(135)));
-        auto flush = reinterpret_cast<FnFlushMenuThemes>(GetProcAddress(ux, MAKEINTRESOURCEA(136)));
-        if (setMode) setMode(is_dark ? 2 : 3); // 2 = ForceDark, 3 = ForceLight
-        if (flush) flush();
-    }
-
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return 0;
-
-    AppendMenuW(menu, MF_STRING, 1, L"New File...");
-    AppendMenuW(menu, MF_STRING, 2, L"New Folder...");
-    if (has_target) {
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, 3, L"Rename...");
-        AppendMenuW(menu, MF_STRING, 4, L"Delete");
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, 5, L"Copy Path");
-    } else {
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    }
-    AppendMenuW(menu, MF_STRING, 6, L"Reveal in File Explorer");
-    AppendMenuW(menu, MF_STRING, 7, L"Collapse All Folders");
-
-    const float scale = static_cast<float>(GetDpiForWindow(hwnd)) / 96.0f;
-    POINT pt = {
-        static_cast<LONG>(x_dip * scale + 0.5f),
-        static_cast<LONG>(y_dip * scale + 0.5f)
-    };
-    ClientToScreen(hwnd, &pt);
-    SetForegroundWindow(hwnd);
-    const UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, hwnd, nullptr);
-    DestroyMenu(menu);
-    return static_cast<uint32_t>(cmd);
-}
-
 extern "C" bool sweep_list_dir(const uint8_t* dir_utf8, size_t dir_len, SweepDirEntry** out_entries, size_t* out_count) {
     if (!dir_utf8 || dir_len == 0 || !out_entries || !out_count) return false;
     *out_entries = nullptr;

@@ -28,23 +28,11 @@ typedef struct {
     uint32_t active_tab_bg;
     uint32_t active_tab_border;
     uint32_t inactive_tab_hover_bg;
-    uint32_t statusbar_bg;
     uint32_t text_primary;
     uint32_t text_muted;
     uint32_t accent;
     bool is_dark;
 } SweepChromePalette;
-
-typedef struct {
-    float titlebar_height;
-    float sidebar_width;
-    float statusbar_height;
-    float pane_header_height;
-    float pane_gap;
-    float workspace_padding;
-    float tab_height;
-    float tab_max_width;
-} SweepUiMetrics;
 
 typedef struct {
     const uint8_t* bytes;
@@ -55,16 +43,9 @@ typedef struct {
     uint32_t value;
     SweepText label;
     SweepText detail;
-    uint32_t background;
-    uint32_t foreground;
-    uint32_t accent;
-    uint32_t swatches[5];
-    bool is_dark;
 } SweepDialogItem;
 
 typedef struct {
-    uint32_t theme_index;
-    uint32_t ui_density;
     uint32_t editor_font_size;
     uint32_t terminal_font_size;
     uint32_t tab_size;
@@ -72,8 +53,6 @@ typedef struct {
     bool show_line_numbers;
     bool highlight_active_line;
     bool cursor_blink;
-    bool show_sidebar;
-    bool show_minimap;
     uint8_t font_family[128];
 } SweepUserSettings;
 
@@ -82,7 +61,6 @@ typedef enum {
     SWEEP_DIALOG_QUICK_OPEN = 2,
     SWEEP_DIALOG_QUICK_INPUT = 3,
     SWEEP_DIALOG_FIND_REPLACE = 4,
-    SWEEP_DIALOG_THEME_STUDIO = 5,
     SWEEP_DIALOG_SETTINGS = 6,
     SWEEP_DIALOG_CONFIRM_CLOSE = 7
 } SweepDialogKind;
@@ -90,7 +68,6 @@ typedef enum {
 typedef enum {
     SWEEP_DIALOG_EV_CANCEL = 0,
     SWEEP_DIALOG_EV_CHOOSE = 1,
-    SWEEP_DIALOG_EV_PREVIEW = 2,
     SWEEP_DIALOG_EV_QUERY = 3,
     SWEEP_DIALOG_EV_SETTINGS = 4,
     SWEEP_DIALOG_EV_FIND_NEXT = 5,
@@ -151,6 +128,7 @@ typedef struct {
     void (*scroll)(void* ctx, int32_t delta_y, int32_t delta_x, float x, float y, uint32_t mods);
     void (*mouse_button)(void* ctx, uint32_t button, bool down, uint32_t clicks, float x, float y, uint32_t mods);
     uint32_t (*mouse_move)(void* ctx, float x, float y, uint32_t mods);
+    void (*cancel_input)(void* ctx);
     void (*drop_file)(void* ctx, const uint8_t* path_utf8, size_t len);
     void (*pty_output)(void* ctx, uint32_t token, const uint8_t* bytes, size_t len);
     void (*pty_exited)(void* ctx, uint32_t token, uint32_t exit_code);
@@ -173,11 +151,9 @@ void sweep_window_request_animation_frame(void);
 void sweep_window_close(void);
 void sweep_window_set_title(const uint8_t* utf8, size_t len);
 void sweep_window_set_chrome_palette(SweepChromePalette palette);
-void sweep_window_set_metrics(SweepUiMetrics metrics);
 void sweep_window_set_fonts(const uint8_t* family_utf8, size_t len, float editor_size, float terminal_size, float* out_ed_w, float* out_ed_h, float* out_term_w, float* out_term_h);
 void sweep_window_schedule_cursor_wake(uint32_t delay_ms);
 void sweep_window_toast(uint32_t kind, const uint8_t* title, size_t title_len, const uint8_t* msg, size_t msg_len);
-void sweep_window_set_caption_layout(float right_reserved_dip, float titlebar_height_dip);
 void sweep_window_set_caption_drag_region(float drag_start_x_dip, float right_reserved_dip, float titlebar_height_dip);
 bool sweep_animations_enabled(void);
 
@@ -219,7 +195,6 @@ bool sweep_create_dir(const uint8_t* path_utf8, size_t path_len);
 bool sweep_rename_path(const uint8_t* old_utf8, size_t old_len, const uint8_t* new_utf8, size_t new_len);
 bool sweep_delete_path(const uint8_t* path_utf8, size_t path_len);
 bool sweep_reveal_in_explorer(const uint8_t* path_utf8, size_t path_len);
-uint32_t sweep_sidebar_context_menu(float x_dip, float y_dip, bool has_target, bool is_dir, bool is_dark);
 bool sweep_list_dir(const uint8_t* dir_utf8, size_t dir_len, SweepDirEntry** out_entries, size_t* out_count);
 void sweep_free_dir_entries(SweepDirEntry* entries, size_t count);
 bool sweep_current_dir(uint8_t* out_utf8, size_t cap, size_t* out_len);

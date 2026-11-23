@@ -3,7 +3,6 @@ pub const c = @import("sweep_platform");
 
 pub const Rect = c.SweepRect;
 pub const ChromePalette = c.SweepChromePalette;
-pub const UiMetrics = c.SweepUiMetrics;
 pub const DialogItem = c.SweepDialogItem;
 pub const DialogRequest = c.SweepDialogRequest;
 pub const UserSettings = c.SweepUserSettings;
@@ -40,15 +39,6 @@ pub fn writeFile(path: []const u8, bytes: []const u8) !void {
     }
 }
 
-pub fn readClipboardAlloc(gpa: std.mem.Allocator) ?[]u8 {
-    var ptr: ?[*]u8 = null;
-    var len: usize = 0;
-    if (!c.sweep_clipboard_read(@ptrCast(&ptr), &len)) return null;
-    defer c.sweep_clipboard_free(ptr);
-    if (len == 0 or ptr == null) return null;
-    return gpa.dupe(u8, ptr.?[0..len]) catch null;
-}
-
 pub fn writeClipboard(bytes: []const u8) void {
     const data_ptr: [*c]const u8 = if (bytes.len > 0) bytes.ptr else null;
     _ = c.sweep_clipboard_write(data_ptr, bytes.len);
@@ -64,6 +54,19 @@ pub fn drawRoundedRect(x: f32, y: f32, w: f32, h: f32, radius: f32, stroke: f32,
 
 pub fn drawLine(x1: f32, y1: f32, x2: f32, y2: f32, stroke: f32, round_caps: bool, rgb: u32, alpha: u8) void {
     c.sweep_draw_line(x1, y1, x2, y2, stroke, round_caps, rgb, alpha);
+}
+
+pub fn drawRoundedGradient(x: f32, y: f32, w: f32, h: f32, radius: f32, top_rgb: u32, bot_rgb: u32, alpha: u8) void {
+    c.sweep_draw_rounded_gradient(x, y, w, h, radius, top_rgb, bot_rgb, alpha);
+}
+
+pub fn drawEllipse(cx: f32, cy: f32, rx: f32, ry: f32, stroke: f32, rgb: u32, alpha: u8) void {
+    c.sweep_draw_ellipse(cx, cy, rx, ry, stroke, rgb, alpha);
+}
+
+pub fn measureTextUi(utf8: []const u8, style_flags: u32) f32 {
+    if (utf8.len == 0) return 0;
+    return c.sweep_measure_text_ui(utf8.ptr, utf8.len, style_flags);
 }
 
 pub fn drawTextUi(x: f32, y: f32, max_w: f32, h: f32, utf8: []const u8, style_flags: u32, rgb: u32, alpha: u8) void {
