@@ -1,0 +1,181 @@
+#include "font_manager.h"
+#include <math.h>
+
+HRESULT FontManager::initialize() {
+    HRESULT hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr, reinterpret_cast<void**>(&d2d));
+    if (FAILED(hr)) return hr;
+    hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&dwrite));
+    if (FAILED(hr)) return hr;
+    hr = dwrite->CreateTypography(&typography);
+    if (SUCCEEDED(hr)) {
+        const DWRITE_FONT_FEATURE features[] = {
+            { DWRITE_FONT_FEATURE_TAG_STANDARD_LIGATURES, 1 },
+            { DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_LIGATURES, 1 },
+            { DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_ALTERNATES, 1 },
+            { DWRITE_FONT_FEATURE_TAG_KERNING, 0 },
+        };
+        for (const auto& f : features) {
+            if (SUCCEEDED(hr)) hr = typography->AddFontFeature(f);
+        }
+    }
+    if (FAILED(hr)) return hr;
+    return buildUiFonts();
+}
+
+void FontManager::shutdown() {
+    for (auto& f : editorFonts) f.Reset();
+    for (auto& f : terminalFonts) f.Reset();
+    uiNormal.Reset();
+    uiBold.Reset();
+    uiSmall.Reset();
+    uiTitle.Reset();
+    typography.Reset();
+    dwrite.Reset();
+    d2d.Reset();
+}
+
+HRESULT FontManager::buildUiFonts() {
+    SweepComPtr<IDWriteFontCollection> collection;
+    HRESULT hr = dwrite->GetSystemFontCollection(&collection);
+    if (FAILED(hr)) return hr;
+
+    const wchar_t* uiFamily = L"Segoe UI";
+    UINT32 idx = 0;
+    BOOL exists = FALSE;
+    if (SUCCEEDED(collection->FindFamilyName(L"Segoe UI Variable Text", &idx, &exists)) && exists) {
+        uiFamily = L"Segoe UI Variable Text";
+    }
+
+    auto make = [&](DWRITE_FONT_WEIGHT weight, float size, SweepComPtr<IDWriteTextFormat>& dst) -> HRESULT {
+        SweepComPtr<IDWriteTextFormat> fmt;
+        HRESULT r = dwrite->CreateTextFormat(uiFamily, collection.Get(), weight, DWRITE_FONT_STYLE_NORMAL,
+                                             DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", &fmt);
+        if (SUCCEEDED(r)) r = fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        if (SUCCEEDED(r)) {
+            SweepComPtr<IDWriteInlineObject> ellipsis;
+            if (SUCCEEDED(dwrite->CreateEllipsisTrimmingSign(fmt.Get(), &ellipsis))) {
+                DWRITE_TRIMMING trimming = {};
+                trimming.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
+                fmt->SetTrimming(&trimming, ellipsis.Get());
+            }
+            dst = fmt;
+        }
+        return r;
+    };
+
+    hr = make(DWRITE_FONT_WEIGHT_NORMAL, 13.0f, uiNormal);
+    if (SUCCEEDED(hr)) hr = make(DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0f, uiBold);
+    if (SUCCEEDED(hr)) hr = make(DWRITE_FONT_WEIGHT_NORMAL, 11.5f, uiSmall);
+    if (SUCCEEDED(hr)) hr = make(DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0f, uiTitle);
+    return hr;
+}
+
+IDWriteTextFormat* FontManager::uiFont(uint32_t styleFlags) const {
+    if (styleFlags & 4) return uiSmall.Get();
+    if (styleFlags & 8) return uiTitle.Get();
+    if (styleFlags & 1) return uiBold.Get();
+    return uiNormal.Get();
+}
+
+HRESULT FontManager::buildMonoSet(const wchar_t* family, float size, SweepComPtr<IDWriteTextFormat> (&out)[4], float& cellW, float& cellH) {
+    if (!dwrite || !family || !isfinite(size) || size <= 0) return E_INVALIDARG;
+    SweepComPtr<IDWriteFontCollection> collection;
+    HRESULT hr = dwrite->GetSystemFontCollection(&collection);
+    if (FAILED(hr)) return hr;
+
+    UINT32 familyIndex = 0;
+    BOOL exists = FALSE;
+    hr = collection->FindFamilyName(family, &familyIndex, &exists);
+    if (FAILED(hr)) return hr;
+    if (!exists) {
+        const wchar_t* fallbacks[] = { L"Cascadia Code", L"Cascadia Mono", L"Consolas", L"Courier New" };
+        for (const wchar_t* fb : fallbacks) {
+            hr = collection->FindFamilyName(fb, &familyIndex, &exists);
+            if (FAILED(hr)) return hr;
+            if (exists) {
+                family = fb;
+                break;
+            }
+        }
+        if (!exists) return DWRITE_E_NOFONT;
+    }
+
+    SweepComPtr<IDWriteTextFormat> created[4];
+    float width = 0, ascent = 0, descent = 0;
+    for (int i = 0; i < 4 && SUCCEEDED(hr); ++i) {
+        hr = dwrite->CreateTextFormat(
+            family,
+            collection.Get(),
+            (i & 1) ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+            (i & 2) ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            L"en-us",
+            &created[i]
+        );
+        if (SUCCEEDED(hr)) hr = created[i]->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        SweepComPtr<IDWriteTextLayout> measure;
+        if (SUCCEEDED(hr)) hr = dwrite->CreateTextLayout(L"M", 1, created[i].Get(), 200.0f, 200.0f, &measure);
+        DWRITE_TEXT_METRICS tm = {};
+        DWRITE_LINE_METRICS lm = {};
+        UINT32 lineCount = 0;
+        if (SUCCEEDED(hr)) hr = measure->GetMetrics(&tm);
+        if (SUCCEEDED(hr)) hr = measure->GetLineMetrics(&lm, 1, &lineCount);
+        if (SUCCEEDED(hr)) {
+            if (i == 0) width = tm.width;
+            ascent = fmaxf(ascent, lm.baseline);
+            descent = fmaxf(descent, lm.height - lm.baseline);
+        }
+    }
+
+    const float baseline = ceilf(ascent);
+    const float height = baseline + ceilf(descent) + 2.0f;
+    if (SUCCEEDED(hr) && (!isfinite(width) || !isfinite(height) || width <= 0 || height <= 0)) hr = E_INVALIDARG;
+    for (int i = 0; i < 4 && SUCCEEDED(hr); ++i) {
+        hr = created[i]->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, height, baseline);
+    }
+    if (FAILED(hr)) return hr;
+
+    for (int i = 0; i < 4; ++i) out[i] = created[i];
+    cellW = width;
+    cellH = height;
+    return S_OK;
+}
+
+HRESULT FontManager::setCodeFonts(const wchar_t* family, float editorSize, float terminalSize,
+                                    float& outEdW, float& outEdH, float& outTermW, float& outTermH) {
+    HRESULT hr = buildMonoSet(family, editorSize, editorFonts, outEdW, outEdH);
+    if (FAILED(hr)) return hr;
+    return buildMonoSet(family, terminalSize, terminalFonts, outTermW, outTermH);
+}
+
+HRESULT FontManager::measureText(IDWriteTextFormat* fmt, const uint8_t* utf8, size_t len, bool ligatures,
+                                 float maxW, float maxH, D2D1_RECT_F& outInk, SweepComPtr<IDWriteTextLayout>& outLayout) const {
+    if (!dwrite || !fmt || !utf8 || !len) return E_INVALIDARG;
+    wchar_t stack[2048];
+    wchar_t* wide = stack;
+    int wcount = MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(utf8), static_cast<int>(len), nullptr, 0);
+    if (wcount <= 0) return HRESULT_FROM_WIN32(GetLastError());
+    if (wcount > static_cast<int>(ARRAYSIZE(stack))) {
+        wide = static_cast<wchar_t*>(HeapAlloc(GetProcessHeap(), 0, static_cast<size_t>(wcount) * sizeof(wchar_t)));
+        if (!wide) return E_OUTOFMEMORY;
+    }
+    MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(utf8), static_cast<int>(len), wide, wcount);
+
+    SweepComPtr<IDWriteTextLayout> layout;
+    HRESULT hr = dwrite->CreateTextLayout(wide, static_cast<UINT32>(wcount), fmt, maxW, maxH, &layout);
+    if (wide != stack) HeapFree(GetProcessHeap(), 0, wide);
+    if (FAILED(hr)) return hr;
+
+    if (ligatures && typography) {
+        hr = layout->SetTypography(typography.Get(), { 0, static_cast<UINT32>(wcount) });
+        if (FAILED(hr)) return hr;
+    }
+
+    DWRITE_OVERHANG_METRICS ov = {};
+    hr = layout->GetOverhangMetrics(&ov);
+    if (FAILED(hr)) return hr;
+    outInk = D2D1::RectF(-ov.left, -ov.top, maxW + ov.right, maxH + ov.bottom);
+    outLayout = layout;
+    return S_OK;
+}

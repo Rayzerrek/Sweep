@@ -1,0 +1,39 @@
+#pragma once
+#include "windows_com.h"
+#include <dwrite.h>
+#include <d2d1.h>
+#include <stdint.h>
+
+class FontManager final {
+public:
+    HRESULT initialize();
+    void shutdown();
+
+    HRESULT setCodeFonts(const wchar_t* family, float editorSize, float terminalSize,
+                         float& outEdW, float& outEdH, float& outTermW, float& outTermH);
+
+    IDWriteFactory* dwriteFactory() const { return dwrite.Get(); }
+    ID2D1Factory* d2dFactory() const { return d2d.Get(); }
+
+    IDWriteTextFormat* editorFont(uint32_t styleFlags) const { return editorFonts[styleFlags & 3].Get(); }
+    IDWriteTextFormat* terminalFont(uint32_t styleFlags) const { return terminalFonts[styleFlags & 3].Get(); }
+    IDWriteTextFormat* uiFont(uint32_t styleFlags) const;
+    IDWriteTypography* codeTypography() const { return typography.Get(); }
+
+    HRESULT measureText(IDWriteTextFormat* fmt, const uint8_t* utf8, size_t len, bool ligatures,
+                        float maxW, float maxH, D2D1_RECT_F& outInk, SweepComPtr<IDWriteTextLayout>& outLayout) const;
+
+private:
+    SweepComPtr<ID2D1Factory> d2d;
+    SweepComPtr<IDWriteFactory> dwrite;
+    SweepComPtr<IDWriteTypography> typography;
+    SweepComPtr<IDWriteTextFormat> editorFonts[4];
+    SweepComPtr<IDWriteTextFormat> terminalFonts[4];
+    SweepComPtr<IDWriteTextFormat> uiNormal;
+    SweepComPtr<IDWriteTextFormat> uiBold;
+    SweepComPtr<IDWriteTextFormat> uiSmall;
+    SweepComPtr<IDWriteTextFormat> uiTitle;
+
+    HRESULT buildMonoSet(const wchar_t* family, float size, SweepComPtr<IDWriteTextFormat> (&out)[4], float& cellW, float& cellH);
+    HRESULT buildUiFonts();
+};
