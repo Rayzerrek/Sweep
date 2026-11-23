@@ -1,9 +1,5 @@
 const std = @import("std");
 
-pub const FuzzyMatch = struct {
-    score: i32,
-};
-
 /// Sublime-style subsequence fuzzy matcher.
 /// Rewards consecutive matches, word boundaries (/, \, _, -, ., space), camelCase, and prefix matches.
 pub fn matchScore(query: []const u8, candidate: []const u8) ?i32 {
