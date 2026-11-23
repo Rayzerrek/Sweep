@@ -164,8 +164,11 @@ static void destroyDetachedPty(SweepPty* s) {
 static DWORD WINAPI reaperWorker(void*) {
     for (;;) {
         AcquireSRWLockExclusive(&closingLock);
-        while (!closingHead) {
-            SleepConditionVariableSRW(&closingChanged, &closingLock, INFINITE, 0);
+        if (!closingHead) {
+            closingRunning--;
+            WakeAllConditionVariable(&closingChanged);
+            ReleaseSRWLockExclusive(&closingLock);
+            return 0;
         }
         SweepPty* s = closingHead;
         closingHead = s->next;
@@ -176,10 +179,8 @@ static DWORD WINAPI reaperWorker(void*) {
 
         AcquireSRWLockExclusive(&closingLock);
         closingCount--;
-        closingRunning--;
         WakeAllConditionVariable(&closingChanged);
         ReleaseSRWLockExclusive(&closingLock);
-        return 0;
     }
 }
 
