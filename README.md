@@ -10,6 +10,13 @@ A fast, native Windows code editor built for Sublime Text speed with a native Wi
 - **Integrated terminal**: Embedded ConPTY + `libghostty-vt` terminal panes living inside the unified split-pane tree alongside editor panes.
 - **12 curated Vex themes & 3 UI density presets**: Compact, Comfortable, and Spacious chrome proportions with coordinated editor, UI, and ANSI terminal palettes.
 
+## Project Layout
+
+- [`app/`](app/README.md) — native Windows application (`build.zig`, Zig core in `app/src/zig/`, C++/Win32/D3D12/ConPTY layer in `app/src/windows/`, bundled `app/vendor/` runtime dependencies).
+- [`docs/architecture.md`](docs/architecture.md) — layer boundaries and performance notes.
+- [`pixi.toml`](pixi.toml) — pinned Zig 0.17.1 toolchain and workspace tasks.
+- [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) — bundled dependency notices.
+
 ## Build & Run (Pixi)
 
 Requires [pixi](https://pixi.sh) on Windows x64:
@@ -23,17 +30,18 @@ pixi run run
 Useful tasks:
 
 ```powershell
-pixi run fmt-check   # Check Zig formatting
-pixi run test-core   # Run pure Zig core unit tests
-pixi run test        # Run full test suite
-.\zig-out\bin\sweep.exe --smoke-test
+pixi run fmt-check      # Check Zig formatting
+pixi run test-core      # Run pure Zig core unit tests
+pixi run test           # Run full test suite
+pixi run build-release  # Build ReleaseSafe binary
+.\app\zig-out\bin\sweep.exe --smoke-test
 ```
 
 Launch with a file or workspace directory:
 
 ```powershell
-.\zig-out\bin\sweep.exe C:\path\to\project
-.\zig-out\bin\sweep.exe main.zig
+.\app\zig-out\bin\sweep.exe C:\path\to\project
+.\app\zig-out\bin\sweep.exe app\src\zig\main.zig
 ```
 
 ## Keyboard Shortcuts

@@ -12,15 +12,16 @@ Application Coordinator + Workspace + Editor Core + libghostty-vt (Zig 0.17.1)
 
 | Path | Responsibility |
 | --- | --- |
-| `src/zig/editor/` | Piece table (`piece_table.zig`), multi-cursor (`cursor.zig`), transaction undo/redo (`history.zig`), incremental line-state lexer (`syntax.zig`), search (`search.zig`), document editing API (`document.zig`) |
-| `src/zig/workspace/` | Sublime-style fuzzy scorer (`fuzzy.zig`), 12 Vex palettes (`theme.zig`), settings & density metrics (`settings.zig`), command catalog (`commands.zig`), directory tree (`file_tree.zig`), binary split pane tree (`pane_tree.zig`) |
-| `src/zig/terminal/` | `libghostty-vt` dynamic FFI (`ghostty_api.zig`) and ConPTY session state (`terminal_session.zig`) |
-| `src/zig/app/` | Unified input routing, GPU workspace painting, modal orchestration (`application.zig`) |
-| `src/windows/platform/` | C ABI boundary (`sweep_platform.h`), RAII COM helper, Win32 filesystem/clipboard/COM file dialogs, DLL loader (`windows_system.cpp`) |
-| `src/windows/renderer/` | DirectWrite font metrics & ligatures (`font_manager.cpp`), D3D12 instanced SDF + glyph atlas renderer (`glyph_renderer.cpp`), swapchain & DirectComposition Mica (`windows_renderer.cpp`) |
-| `src/windows/pty/` | Bundled `conpty.dll` + `OpenConsole.exe` loader (`windows_conpty.cpp`), non-blocking ConPTY pipes & off-thread reaper pool (`windows_pty.cpp`) |
-| `src/windows/dialogs/` | Owned Win32 modals, floating non-blocking Find/Replace, Theme Studio grid, and tabbed Settings (`windows_dialog.cpp`, `dialog_controls.cpp`, `dialog_paint.cpp`) |
-| `src/windows/window/` | Borderless Mica Win32 frame, Aero Snap, custom caption buttons, high-DPI, drag-and-drop, and `--smoke-test` harness (`windows_window.cpp`) |
+| `app/src/zig/editor/` | Piece table (`piece_table.zig`), multi-cursor (`cursor.zig`), transaction undo/redo (`history.zig`), incremental line-state lexer (`syntax.zig`), search (`search.zig`), document editing API (`document.zig`) |
+| `app/src/zig/workspace/` | Sublime-style fuzzy scorer (`fuzzy.zig`), 12 Vex palettes (`theme.zig`), settings & density metrics (`settings.zig`), command catalog (`commands.zig`), directory tree (`file_tree.zig`), binary split pane tree (`pane_tree.zig`) |
+| `app/src/zig/terminal/` | `libghostty-vt` dynamic FFI (`ghostty_api.zig`) and ConPTY session state (`terminal_session.zig`) |
+| `app/src/zig/app/` | Unified input routing, GPU workspace painting, sidebar file operations, animations, modal orchestration (`application.zig`) |
+| `app/src/windows/platform/` | C ABI boundary (`sweep_platform.h`), RAII COM helper, Win32 filesystem/clipboard/COM file dialogs, context menu, DLL loader (`windows_system.cpp`) |
+| `app/src/windows/renderer/` | DirectWrite font metrics & ligatures (`font_manager.cpp`), D3D12 instanced SDF + glyph atlas renderer (`glyph_renderer.cpp`), swapchain & DirectComposition Mica (`windows_renderer.cpp`) |
+| `app/src/windows/pty/` | Bundled `conpty.dll` + `OpenConsole.exe` loader (`windows_conpty.cpp`), non-blocking ConPTY pipes & off-thread reaper pool (`windows_pty.cpp`) |
+| `app/src/windows/dialogs/` | Owned Win32 modals, floating non-blocking Find/Replace, Theme Studio grid, and tabbed Settings (`windows_dialog.cpp`, `dialog_controls.cpp`, `dialog_paint.cpp`) |
+| `app/src/windows/window/` | Borderless 100%-client Mica Win32 frame, Snap Layouts, custom caption buttons, high-DPI, drag-and-drop, and `--smoke-test` harness (`windows_window.cpp`) |
+| `app/vendor/` | Prebuilt `ghostty-vt.dll`, `conpty.dll`, and `OpenConsole.exe` |
 
 ## Key Performance Design Choices
 
