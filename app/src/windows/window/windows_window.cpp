@@ -111,7 +111,7 @@ uint32_t currentMods() {
     return m;
 }
 
-uint32_t captionButtonWidthDip() { return 46; }
+uint32_t captionButtonWidthDip() { return 40; }
 
 int hitCaptionButton(float x, float y) {
     if (y < 0.0f || y >= gTitlebarHeight) return -1;
@@ -126,7 +126,7 @@ void drawCaptionButtons() {
     const float bh = gTitlebarHeight;
     const float startX = gClientW - bw * 3.0f;
     const uint32_t fg = gPalette.text_primary;
-    const uint32_t hoverBg = gPalette.is_dark ? 0x2C2D3A : 0xDCDDE4;
+    const uint32_t hoverBg = gPalette.inactive_tab_hover_bg;
 
     const ULONGLONG now = GetTickCount64();
     const float dt = (gLastFrameTick > 0 && now > gLastFrameTick) ? static_cast<float>(now - gLastFrameTick) / 140.0f : 1.0f;
@@ -877,6 +877,18 @@ extern "C" void sweep_draw_ellipse(float cx, float cy, float rx, float ry, float
 extern "C" void sweep_draw_text_ui(float x, float y, float max_w, float h, const uint8_t* utf8, size_t len, uint32_t style_flags, uint32_t rgb, uint8_t alpha) {
     IDWriteTextFormat* fmt = gRenderer.fonts.uiFont(style_flags);
     gRenderer.ui.drawText(gRenderer.fonts, fmt, x, y, max_w, h, utf8, len, 0x100u | (style_flags & 15u), false, rgb, alpha);
+}
+
+extern "C" float sweep_measure_text_ui(const uint8_t* utf8, size_t len, uint32_t style_flags) {
+    if (!utf8 || len == 0) return 0.0f;
+    IDWriteTextFormat* fmt = gRenderer.fonts.uiFont(style_flags);
+    if (!fmt) return 0.0f;
+    D2D1_RECT_F ink = {};
+    SweepComPtr<IDWriteTextLayout> layout;
+    if (FAILED(gRenderer.fonts.measureText(fmt, utf8, len, false, 4096.0f, 32.0f, ink, layout)) || !layout) return 0.0f;
+    DWRITE_TEXT_METRICS tm = {};
+    if (FAILED(layout->GetMetrics(&tm))) return 0.0f;
+    return tm.widthIncludingTrailingWhitespace;
 }
 
 extern "C" void sweep_draw_text_code(float x, float y, float max_w, float h, const uint8_t* utf8, size_t len, uint32_t style_flags, uint32_t rgb, uint8_t alpha, bool use_terminal_font) {
