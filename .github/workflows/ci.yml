@@ -32,7 +32,7 @@ jobs:
         run: pixi run build
 
       - name: Build Sweep (ReleaseSafe)
-        run: pixi run zig build -Drelease
+        run: pixi run build-release
 
       - name: Run test suite
         run: pixi run test
@@ -40,12 +40,12 @@ jobs:
       - name: Run headless smoke test
         shell: pwsh
         run: |
-          & .\zig-out\bin\sweep.exe --smoke-test
-          if ($LASTEXITCODE -ne 0) { throw "Smoke test failed with exit code $LASTEXITCODE" }
+          $p = Start-Process -FilePath .\app\zig-out\bin\sweep.exe -ArgumentList '--smoke-test' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Smoke test failed with exit code $($p.ExitCode)" }
 
       - uses: actions/upload-artifact@v4
         with:
           name: sweep-win-x64
-          path: zig-out/bin/
+          path: app/zig-out/bin/
           if-no-files-found: error
           retention-days: 7

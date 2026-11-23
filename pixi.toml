@@ -6,11 +6,14 @@ platforms = ["win-64"]
 version = "0.1.0"
 
 [tasks]
-fmt-check = "zig fmt --check build.zig src"
-build = "zig build"
-test-core = "zig build test-core"
-test = "zig build test"
-run = "zig build run"
+fmt = { cmd = "zig fmt build.zig src", cwd = "app" }
+fmt-check = { cmd = "zig fmt --check build.zig src", cwd = "app" }
+build = { cmd = "zig build", cwd = "app" }
+build-release = { cmd = "zig build -Drelease", cwd = "app" }
+test-core = { cmd = "zig build test-core", cwd = "app" }
+test = { cmd = "zig build test", cwd = "app" }
+run = { cmd = "zig build run", cwd = "app" }
+smoke = { cmd = "zig-out/bin/sweep.exe --smoke-test", cwd = "app" }
 
 [dependencies]
 zig = "==0.17.1"

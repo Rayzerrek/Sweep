@@ -1,9 +1,9 @@
 .pixi/
-.zig-cache/
-zig-out/
+**/.zig-cache/
+**/zig-out/
 *.pdb
 *.obj
 *.exe
-!vendor/conpty/OpenConsole.exe
-!vendor/libghostty/ghostty-vt.dll
-!vendor/conpty/conpty.dll
+!app/vendor/conpty/OpenConsole.exe
+!app/vendor/libghostty/ghostty-vt.dll
+!app/vendor/conpty/conpty.dll
