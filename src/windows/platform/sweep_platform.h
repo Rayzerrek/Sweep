@@ -1,0 +1,233 @@
+#ifndef SWEEP_PLATFORM_H
+#define SWEEP_PLATFORM_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct SweepPty SweepPty;
+
+typedef struct {
+    float x;
+    float y;
+    float width;
+    float height;
+} SweepRect;
+
+typedef struct {
+    uint32_t window_bg;
+    uint32_t titlebar_bg;
+    uint32_t sidebar_bg;
+    uint32_t border;
+    uint32_t pane_bg;
+    uint32_t pane_header_bg;
+    uint32_t active_tab_bg;
+    uint32_t active_tab_border;
+    uint32_t inactive_tab_hover_bg;
+    uint32_t statusbar_bg;
+    uint32_t text_primary;
+    uint32_t text_muted;
+    uint32_t accent;
+    bool is_dark;
+} SweepChromePalette;
+
+typedef struct {
+    float titlebar_height;
+    float sidebar_width;
+    float statusbar_height;
+    float pane_header_height;
+    float pane_gap;
+    float workspace_padding;
+    float tab_height;
+    float tab_max_width;
+} SweepUiMetrics;
+
+typedef struct {
+    const uint8_t* bytes;
+    size_t length;
+} SweepText;
+
+typedef struct {
+    uint32_t value;
+    SweepText label;
+    SweepText detail;
+    uint32_t background;
+    uint32_t foreground;
+    uint32_t accent;
+    uint32_t swatches[5];
+    bool is_dark;
+} SweepDialogItem;
+
+typedef struct {
+    uint32_t theme_index;
+    uint32_t ui_density;
+    uint32_t editor_font_size;
+    uint32_t terminal_font_size;
+    uint32_t tab_size;
+    bool insert_spaces;
+    bool show_line_numbers;
+    bool highlight_active_line;
+    bool cursor_blink;
+    bool show_sidebar;
+    bool show_minimap;
+    uint8_t font_family[128];
+} SweepUserSettings;
+
+typedef enum {
+    SWEEP_DIALOG_COMMAND_PALETTE = 1,
+    SWEEP_DIALOG_QUICK_OPEN = 2,
+    SWEEP_DIALOG_QUICK_INPUT = 3,
+    SWEEP_DIALOG_FIND_REPLACE = 4,
+    SWEEP_DIALOG_THEME_STUDIO = 5,
+    SWEEP_DIALOG_SETTINGS = 6,
+    SWEEP_DIALOG_CONFIRM_CLOSE = 7
+} SweepDialogKind;
+
+typedef enum {
+    SWEEP_DIALOG_EV_CANCEL = 0,
+    SWEEP_DIALOG_EV_CHOOSE = 1,
+    SWEEP_DIALOG_EV_PREVIEW = 2,
+    SWEEP_DIALOG_EV_QUERY = 3,
+    SWEEP_DIALOG_EV_SETTINGS = 4,
+    SWEEP_DIALOG_EV_FIND_NEXT = 5,
+    SWEEP_DIALOG_EV_FIND_PREV = 6,
+    SWEEP_DIALOG_EV_REPLACE = 7,
+    SWEEP_DIALOG_EV_REPLACE_ALL = 8,
+    SWEEP_DIALOG_EV_FIND_OPTIONS = 9,
+    SWEEP_DIALOG_EV_SAVE_CLOSE = 10,
+    SWEEP_DIALOG_EV_DISCARD_CLOSE = 11
+} SweepDialogEvent;
+
+typedef struct {
+    uint32_t kind;
+    uint32_t selected;
+    SweepText title;
+    SweepText description;
+    SweepText initial_query;
+    SweepText replace_text;
+    const SweepDialogItem* items;
+    size_t item_count;
+    SweepUserSettings settings;
+    SweepChromePalette palette;
+    bool find_replace_mode;
+    bool find_case_sensitive;
+    bool find_whole_word;
+    uint32_t match_current;
+    uint32_t match_total;
+} SweepDialogRequest;
+
+typedef enum {
+    SWEEP_NOTICE_INFO = 0,
+    SWEEP_NOTICE_SUCCESS = 1,
+    SWEEP_NOTICE_WARNING = 2,
+    SWEEP_NOTICE_ERROR = 3
+} SweepNoticeKind;
+
+typedef enum {
+    SWEEP_CURSOR_ARROW = 0,
+    SWEEP_CURSOR_IBEAM = 1,
+    SWEEP_CURSOR_HAND = 2,
+    SWEEP_CURSOR_SIZE_WE = 3,
+    SWEEP_CURSOR_SIZE_NS = 4
+} SweepCursorKind;
+
+typedef enum {
+    SWEEP_MOD_SHIFT = 1 << 0,
+    SWEEP_MOD_CTRL = 1 << 1,
+    SWEEP_MOD_ALT = 1 << 2
+} SweepModifiers;
+
+typedef struct {
+    void* context;
+    void (*resize)(void* ctx, float width, float height, float dpi, float code_cell_w, float code_cell_h, float term_cell_w, float term_cell_h);
+    void (*paint)(void* ctx);
+    bool (*key)(void* ctx, uint32_t vk, uint32_t scancode, uint32_t mods, bool down);
+    void (*text)(void* ctx, const uint8_t* utf8, size_t len);
+    void (*paste)(void* ctx, const uint8_t* utf8, size_t len);
+    void (*scroll)(void* ctx, int32_t delta_y, int32_t delta_x, float x, float y, uint32_t mods);
+    void (*mouse_button)(void* ctx, uint32_t button, bool down, uint32_t clicks, float x, float y, uint32_t mods);
+    uint32_t (*mouse_move)(void* ctx, float x, float y, uint32_t mods);
+    void (*drop_file)(void* ctx, const uint8_t* path_utf8, size_t len);
+    void (*pty_output)(void* ctx, uint32_t token, const uint8_t* bytes, size_t len);
+    void (*pty_exited)(void* ctx, uint32_t token, uint32_t exit_code);
+    void (*tick)(void* ctx);
+    void (*cursor_wake)(void* ctx);
+    bool (*close_requested)(void* ctx);
+    void (*dialog_event)(void* ctx, uint32_t ev, uint32_t value, const uint8_t* text, size_t len, const uint8_t* text2, size_t len2, SweepUserSettings settings);
+} SweepWindowCallbacks;
+
+typedef struct {
+    uint8_t* name;
+    size_t name_len;
+    bool is_dir;
+} SweepDirEntry;
+
+// Window & renderer lifecycle
+int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test);
+void sweep_window_invalidate(void);
+void sweep_window_request_animation_frame(void);
+void sweep_window_close(void);
+void sweep_window_set_title(const uint8_t* utf8, size_t len);
+void sweep_window_set_chrome_palette(SweepChromePalette palette);
+void sweep_window_set_metrics(SweepUiMetrics metrics);
+void sweep_window_set_fonts(const uint8_t* family_utf8, size_t len, float editor_size, float terminal_size, float* out_ed_w, float* out_ed_h, float* out_term_w, float* out_term_h);
+void sweep_window_schedule_cursor_wake(uint32_t delay_ms);
+void sweep_window_toast(uint32_t kind, const uint8_t* title, size_t title_len, const uint8_t* msg, size_t msg_len);
+void sweep_window_set_caption_layout(float right_reserved_dip, float titlebar_height_dip);
+
+// Immediate GPU drawing during paint callback
+void sweep_draw_rect(float x, float y, float w, float h, uint32_t rgb, uint8_t alpha);
+void sweep_draw_rounded_rect(float x, float y, float w, float h, float radius, float stroke, uint32_t rgb, uint8_t alpha);
+void sweep_draw_rounded_gradient(float x, float y, float w, float h, float radius, uint32_t top_rgb, uint32_t bot_rgb, uint8_t alpha);
+void sweep_draw_line(float x1, float y1, float x2, float y2, float stroke, bool round_caps, uint32_t rgb, uint8_t alpha);
+void sweep_draw_ellipse(float cx, float cy, float rx, float ry, float stroke, uint32_t rgb, uint8_t alpha);
+void sweep_draw_text_ui(float x, float y, float max_w, float h, const uint8_t* utf8, size_t len, uint32_t style_flags, uint32_t rgb, uint8_t alpha);
+void sweep_draw_text_code(float x, float y, float max_w, float h, const uint8_t* utf8, size_t len, uint32_t style_flags, uint32_t rgb, uint8_t alpha, bool use_terminal_font);
+void sweep_push_clip(float x, float y, float w, float h);
+void sweep_pop_clip(void);
+
+// Native Win32 modals & COM file pickers
+int sweep_dialog_open(SweepDialogRequest request);
+void sweep_dialog_update_items(const SweepDialogItem* items, size_t count, uint32_t selected);
+void sweep_dialog_update_match_status(uint32_t current, uint32_t total);
+void sweep_dialog_close(void);
+bool sweep_open_file_dialog(uint8_t* out_utf8, size_t capacity, size_t* out_len);
+bool sweep_open_folder_dialog(uint8_t* out_utf8, size_t capacity, size_t* out_len);
+bool sweep_save_file_dialog(const uint8_t* default_name, size_t default_len, uint8_t* out_utf8, size_t capacity, size_t* out_len);
+
+// System, clipboard, filesystem, args, and libghostty-vt loader
+void* sweep_terminal_symbol(const char* name);
+uint64_t sweep_tick_ms(void);
+bool sweep_clipboard_read(uint8_t** out_utf8, size_t* out_len);
+void sweep_clipboard_free(uint8_t* ptr);
+bool sweep_clipboard_write(const uint8_t* utf8, size_t len);
+void sweep_window_paste_clipboard(void);
+
+bool sweep_read_file(const uint8_t* path_utf8, size_t path_len, uint8_t** out_bytes, size_t* out_len);
+void sweep_free_buffer(uint8_t* ptr);
+bool sweep_write_file(const uint8_t* path_utf8, size_t path_len, const uint8_t* bytes, size_t len);
+bool sweep_path_is_dir(const uint8_t* path_utf8, size_t path_len);
+bool sweep_path_exists(const uint8_t* path_utf8, size_t path_len);
+bool sweep_list_dir(const uint8_t* dir_utf8, size_t dir_len, SweepDirEntry** out_entries, size_t* out_count);
+void sweep_free_dir_entries(SweepDirEntry* entries, size_t count);
+bool sweep_current_dir(uint8_t* out_utf8, size_t cap, size_t* out_len);
+size_t sweep_get_args_count(void);
+bool sweep_get_arg(size_t index, uint8_t* out_utf8, size_t cap, size_t* out_len);
+bool sweep_default_shell(uint8_t* out_utf8, size_t cap, size_t* out_len);
+
+// ConPTY integrated terminal backend
+int sweep_pty_open(uint32_t token, uint16_t cols, uint16_t rows, const uint8_t* shell_utf8, size_t shell_len, const uint8_t* cwd_utf8, size_t cwd_len, SweepPty** out_pty);
+int sweep_pty_write(SweepPty* pty, const uint8_t* bytes, size_t len);
+bool sweep_pty_resize(SweepPty* pty, uint16_t cols, uint16_t rows);
+void sweep_pty_close(SweepPty* pty);
+void sweep_pty_drain_closed(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
