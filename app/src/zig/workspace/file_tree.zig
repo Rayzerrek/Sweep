@@ -7,9 +7,9 @@ pub const CreateTarget = union(enum) {
 };
 
 pub const TreeNode = struct {
-    name: []u8,
+    name: []const u8,
     full_path: []u8,
-    rel_path: []u8,
+    rel_path: []const u8,
     is_dir: bool,
     expanded: bool,
     depth: u16,
@@ -41,9 +41,7 @@ pub const FileTree = struct {
 
     pub fn clear(self: *FileTree, gpa: std.mem.Allocator) void {
         for (self.nodes.items) |node| {
-            gpa.free(node.name);
             gpa.free(node.full_path);
-            gpa.free(node.rel_path);
         }
         self.nodes.clearRetainingCapacity();
         self.visible_indices.clearRetainingCapacity();
@@ -69,13 +67,12 @@ pub const FileTree = struct {
         depth: u16,
         parent: ?usize,
     ) !usize {
+        std.debug.assert(std.mem.endsWith(u8, full_path, rel_path) and std.mem.endsWith(u8, full_path, name));
         const idx = self.nodes.items.len;
-        const name_c = try gpa.dupe(u8, name);
-        errdefer gpa.free(name_c);
         const full_c = try gpa.dupe(u8, full_path);
         errdefer gpa.free(full_c);
-        const rel_c = try gpa.dupe(u8, rel_path);
-        errdefer gpa.free(rel_c);
+        const name_c = full_c[full_c.len - name.len ..];
+        const rel_c = full_c[full_c.len - rel_path.len ..];
 
         try self.nodes.append(gpa, .{
             .name = name_c,

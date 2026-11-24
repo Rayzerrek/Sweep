@@ -23,10 +23,22 @@ public:
 
     HRESULT measureText(IDWriteTextFormat* fmt, const uint8_t* utf8, size_t len, bool ligatures,
                         float maxW, float maxH, D2D1_RECT_F& outInk, SweepComPtr<IDWriteTextLayout>& outLayout) const;
+    float measureUiWidth(uint32_t styleFlags, const uint8_t* utf8, size_t len);
 
 private:
+    static constexpr size_t widthCacheSlots = 256;
+    struct WidthCacheEntry {
+        uint64_t hash = 0;
+        size_t len = 0;
+        uint32_t styleFlags = 0;
+        float width = 0.0f;
+        uint8_t inlineKey[48] = {};
+        bool occupied = false;
+    };
+
     SweepComPtr<ID2D1Factory> d2d;
     SweepComPtr<IDWriteFactory> dwrite;
+    SweepComPtr<IDWriteFontCollection> systemFonts;
     SweepComPtr<IDWriteTypography> typography;
     SweepComPtr<IDWriteTextFormat> editorFonts[4];
     SweepComPtr<IDWriteTextFormat> terminalFonts[4];
@@ -37,6 +49,10 @@ private:
     SweepComPtr<IDWriteTextFormat> uiCode;
     SweepComPtr<IDWriteTextFormat> uiCodeBold;
     SweepComPtr<IDWriteTextFormat> uiTitle;
+    WidthCacheEntry widthCache[widthCacheSlots] = {};
+    wchar_t codeFamily[128] = {};
+    float codeEdSize = 0.0f;
+    float codeTermSize = 0.0f;
     float uiCodeCellW = 7.2f;
 
     HRESULT buildMonoSet(const wchar_t* family, float size, SweepComPtr<IDWriteTextFormat> (&out)[4], float& cellW, float& cellH);

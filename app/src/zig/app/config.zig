@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const lua = @import("lua");
 const Settings = @import("../workspace/settings.zig").Settings;
 const custom_shell = @import("../terminal/custom_shell.zig");
@@ -21,31 +20,15 @@ pub const Config = struct {
     }
 };
 
-const max_source = 64 * 1024;
+pub const max_source = 64 * 1024;
 const State = lua.lua_State;
 extern fn sweep_lua_new(used: *usize) ?*State;
 extern fn sweep_lua_eval(state: *State, source: [*]const u8, size: usize) c_int;
 
-pub fn load(gpa: std.mem.Allocator) !Config {
-    if (builtin.os.tag != .windows) return .{};
-
-    const environ: std.process.Environ = .{ .block = .global };
-    const local_app_data = environ.getWindows(std.unicode.utf8ToUtf16LeStringLiteral("LOCALAPPDATA")) orelse return .{};
-    if (local_app_data.len == 0) return .{};
-    if (!std.fs.path.isAbsoluteWindowsW(local_app_data)) return error.InvalidLocalAppDataPath;
-    const directory = try std.unicode.wtf16LeToWtf8Alloc(gpa, local_app_data);
-    defer gpa.free(directory);
-    const path = try std.fs.path.join(gpa, &.{ directory, "Sweep", "config.lua" });
-    defer gpa.free(path);
-
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_source + 1)) catch |err| switch (err) {
-        error.FileNotFound => return .{},
-        error.StreamTooLong => return error.ConfigTooLarge,
-        else => return err,
-    };
-    defer gpa.free(bytes);
-    return evaluateWithAllocator(gpa, if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) bytes[3..] else bytes);
+pub fn parseBytes(gpa: std.mem.Allocator, bytes: []const u8) !Config {
+    const trimmed = if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) bytes[3..] else bytes;
+    if (trimmed.len > max_source) return error.ConfigTooLarge;
+    return evaluateWithAllocator(gpa, trimmed);
 }
 
 fn evaluate(source: []const u8) !Config {

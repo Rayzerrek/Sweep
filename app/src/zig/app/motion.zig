@@ -1,49 +1,11 @@
 const std = @import("std");
 const Rect = @import("../workspace/pane_tree.zig").Rect;
 
-/// Evaluates a cubic-bezier easing curve `(x1, y1, x2, y2)` at normalized time `t`.
-pub fn cubicBezier(x1: f32, y1: f32, x2: f32, y2: f32, t_in: f32) f32 {
-    if (t_in <= 0.0) return 0.0;
-    if (t_in >= 1.0) return 1.0;
-    const t = t_in;
-    const cx = 3.0 * x1;
-    const bx = 3.0 * (x2 - x1) - cx;
-    const ax = 1.0 - cx - bx;
-    const cy = 3.0 * y1;
-    const by = 3.0 * (y2 - y1) - cy;
-    const ay = 1.0 - cy - by;
-
-    var lo: f32 = 0.0;
-    var hi: f32 = 1.0;
-    var u: f32 = t;
-    for (0..6) |_| {
-        const x = ((ax * u + bx) * u + cx) * u - t;
-        if (@abs(x) < 1e-5) break;
-        if (x < 0.0) lo = u else hi = u;
-        const dx = (3.0 * ax * u + 2.0 * bx) * u + cx;
-        if (@abs(dx) > 1e-5) {
-            const next = u - x / dx;
-            u = if (next > lo and next < hi) next else 0.5 * (lo + hi);
-        } else {
-            u = 0.5 * (lo + hi);
-        }
-    }
-    return std.math.clamp(((ay * u + by) * u + cy) * u, 0.0, 1.0);
-}
-
 /// Strong ease-out curve for entrances, exits, popovers, and button feedback.
 pub fn easeOut(t: f32) f32 {
-    return cubicBezier(0.23, 1.0, 0.32, 1.0, t);
-}
-
-/// Strong ease-in-out curve for on-screen morphs and transitions.
-pub fn easeInOut(t: f32) f32 {
-    return cubicBezier(0.77, 0.0, 0.175, 1.0, t);
-}
-
-/// Drawer / sheet curve matching Apple/Ionic responsive deceleration.
-pub fn easeDrawer(t: f32) f32 {
-    return cubicBezier(0.32, 0.72, 0.0, 1.0, t);
+    const x = std.math.clamp(t, 0.0, 1.0);
+    const inv = 1.0 - x;
+    return 1.0 - inv * inv * inv * inv;
 }
 
 /// Critically damped (damping = 1.0) 1D spring that preserves velocity across mid-flight retargets.
@@ -105,8 +67,6 @@ pub fn originScaleRect(bounds: Rect, origin_x: f32, origin_y: f32, scale: f32) R
 test "motion curves hit endpoints and remain monotonic" {
     try std.testing.expectEqual(@as(f32, 0.0), easeOut(0.0));
     try std.testing.expectEqual(@as(f32, 1.0), easeOut(1.0));
-    try std.testing.expectEqual(@as(f32, 0.0), easeInOut(0.0));
-    try std.testing.expectEqual(@as(f32, 1.0), easeInOut(1.0));
     try std.testing.expect(easeOut(0.25) > 0.5);
     try std.testing.expect(easeOut(0.5) > easeOut(0.25));
 }

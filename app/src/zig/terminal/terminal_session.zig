@@ -10,12 +10,13 @@ const check = ghostty.checkResult;
 pub const Cell = struct {
     fg: u32,
     bg: u32,
+    utf8_inline: [4]u8 = .{ 0, 0, 0, 0 },
+    grapheme_offset: u32 = 0,
+    text_len: u8 = 0,
+    wide: u8 = 0, // 0=narrow, 1=wide, 2=tail
     bold: bool = false,
     italic: bool = false,
     underline: bool = false,
-    wide: u8 = 0, // 0=narrow, 1=wide, 2=tail
-    text_start: u32 = 0,
-    text_len: u32 = 0,
 };
 
 pub const CursorInfo = struct {
@@ -49,7 +50,10 @@ pub const TerminalSession = struct {
     exited: bool,
     exit_code: u32,
     cells: std.ArrayList(Cell),
-    utf8: std.ArrayList(u8),
+    graphemes: std.ArrayList(u8),
+    snapshot_cols: u16 = 0,
+    snapshot_rows: u16 = 0,
+    force_full_snapshot: bool = true,
     cursor: CursorInfo,
     default_fg: u32,
     default_bg: u32,
@@ -130,7 +134,7 @@ pub const TerminalSession = struct {
             .exited = false,
             .exit_code = 0,
             .cells = .empty,
-            .utf8 = .empty,
+            .graphemes = .empty,
             .cursor = .{},
             .default_fg = active_theme.foreground,
             .default_bg = active_theme.background,
@@ -158,7 +162,7 @@ pub const TerminalSession = struct {
         self.api.render_state_free(self.render_state);
         self.api.terminal_free(self.handle);
         self.cells.deinit(gpa);
-        self.utf8.deinit(gpa);
+        self.graphemes.deinit(gpa);
         self.* = undefined;
     }
 
@@ -174,6 +178,7 @@ pub const TerminalSession = struct {
         _ = self.api.terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, &bg);
         _ = self.api.terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_COLOR_CURSOR, &cur);
         _ = self.api.terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, &palette);
+        self.force_full_snapshot = true;
         self.dirty = true;
     }
 
@@ -184,6 +189,7 @@ pub const TerminalSession = struct {
         self.grid = grid;
         if (size_changed) {
             if (self.pty) |pty| _ = platform.c.sweep_pty_resize(pty, grid.cols, grid.rows);
+            self.force_full_snapshot = true;
         }
         self.dirty = true;
     }
@@ -255,55 +261,107 @@ pub const TerminalSession = struct {
         if (!self.dirty) return;
         try check(self.api.render_state_update(self.render_state, self.handle));
 
-        var raw_cursor: c.GhosttyRenderStateCursor = .{ .size = @sizeOf(c.GhosttyRenderStateCursor) };
-        const cursor_fields = [_]c.GhosttyRenderStateData{c.GHOSTTY_RENDER_STATE_DATA_CURSOR};
-        var cursor_vals = [_]?*anyopaque{&raw_cursor};
-        if (self.api.render_state_get_multi(
-            self.render_state,
-            1,
-            &cursor_fields,
-            &cursor_vals,
-            null,
-        ) == c.GHOSTTY_SUCCESS) {
-            self.cursor = .{
-                .col = raw_cursor.viewport_x,
-                .row = raw_cursor.viewport_y,
-                .visible = raw_cursor.visible and raw_cursor.viewport_has_value,
-                .style = @intCast(raw_cursor.visual_style),
-            };
-        }
-
         var cols: u16 = 0;
         var rows: u16 = 0;
+        var dirty_state: c.GhosttyRenderStateDirty = c.GHOSTTY_RENDER_STATE_DIRTY_FULL;
         var fg: c.GhosttyColorRgb = toRgb(self.default_fg);
         var bg: c.GhosttyColorRgb = toRgb(self.default_bg);
-        var iter: c.GhosttyRenderStateRowIterator = self.row_iterator;
+        var raw_cursor: c.GhosttyRenderStateCursor = .{ .size = @sizeOf(c.GhosttyRenderStateCursor) };
         const state_fields = [_]c.GhosttyRenderStateData{
             c.GHOSTTY_RENDER_STATE_DATA_COLS,
             c.GHOSTTY_RENDER_STATE_DATA_ROWS,
+            c.GHOSTTY_RENDER_STATE_DATA_DIRTY,
             c.GHOSTTY_RENDER_STATE_DATA_COLOR_FOREGROUND,
             c.GHOSTTY_RENDER_STATE_DATA_COLOR_BACKGROUND,
-            c.GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
+            c.GHOSTTY_RENDER_STATE_DATA_CURSOR,
         };
-        var state_vals = [_]?*anyopaque{ &cols, &rows, &fg, &bg, @ptrCast(&iter) };
+        var state_vals = [_]?*anyopaque{ &cols, &rows, &dirty_state, &fg, &bg, &raw_cursor };
         try check(self.api.render_state_get_multi(self.render_state, state_fields.len, &state_fields, &state_vals, null));
-        if (cols == 0 or rows == 0) return;
 
-        self.cells.clearRetainingCapacity();
-        self.utf8.clearRetainingCapacity();
-        try self.cells.ensureTotalCapacity(gpa, @as(usize, cols) * rows);
+        self.cursor = .{
+            .col = raw_cursor.viewport_x,
+            .row = raw_cursor.viewport_y,
+            .visible = raw_cursor.visible and raw_cursor.viewport_has_value,
+            .style = @intCast(raw_cursor.visual_style),
+        };
+        if (cols == 0 or rows == 0) {
+            _ = self.api.render_state_clean(self.render_state);
+            self.dirty = false;
+            return;
+        }
 
-        var row_idx: usize = 0;
-        while (self.api.render_state_row_iterator_next(self.row_iterator)) : (row_idx += 1) {
+        const total_cells = @as(usize, cols) * rows;
+        const full_rebuild = self.force_full_snapshot or
+            self.snapshot_cols != cols or
+            self.snapshot_rows != rows or
+            self.cells.items.len != total_cells or
+            dirty_state == c.GHOSTTY_RENDER_STATE_DIRTY_FULL or
+            self.graphemes.items.len > 16384;
+
+        if (!full_rebuild and dirty_state == c.GHOSTTY_RENDER_STATE_DIRTY_FALSE) {
+            _ = self.api.render_state_clean(self.render_state);
+            self.dirty = false;
+            return;
+        }
+
+        if (full_rebuild) {
+            self.cells.clearRetainingCapacity();
+            try self.cells.resize(gpa, total_cells);
+            self.graphemes.clearRetainingCapacity();
+            self.snapshot_cols = cols;
+            self.snapshot_rows = rows;
+            self.force_full_snapshot = false;
+        }
+
+        var iter: c.GhosttyRenderStateRowIterator = self.row_iterator;
+        const iter_fields = [_]c.GhosttyRenderStateData{c.GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR};
+        var iter_vals = [_]?*anyopaque{@ptrCast(&iter)};
+        try check(self.api.render_state_get_multi(self.render_state, 1, &iter_fields, &iter_vals, null));
+
+        const default_fg_packed = packRgb(fg);
+        const default_bg_packed = packRgb(bg);
+        const incremental_dirty = !full_rebuild and dirty_state == c.GHOSTTY_RENDER_STATE_DIRTY_PARTIAL;
+
+        var seq_row_idx: u16 = 0;
+        var dirty_row_y: u16 = 0;
+        while (if (incremental_dirty)
+            self.api.render_state_row_iterator_next_dirty(self.row_iterator, &dirty_row_y)
+        else
+            self.api.render_state_row_iterator_next(self.row_iterator))
+        {
+            const row_idx: usize = if (incremental_dirty) dirty_row_y else blk: {
+                const idx = seq_row_idx;
+                seq_row_idx += 1;
+                break :blk idx;
+            };
+            if (row_idx >= rows) continue;
+
+            var raw_row: c.GhosttyRow = 0;
             var raw_cells: c.GhosttyCellsView = .{ .ptr = null, .len = 0 };
             var cells_handle = self.row_cells;
             const rfields = [_]c.GhosttyRenderStateRowData{
+                c.GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
                 c.GHOSTTY_RENDER_STATE_ROW_DATA_CELLS_RAW,
                 c.GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
             };
-            var rvals = [_]?*anyopaque{ &raw_cells, @ptrCast(&cells_handle) };
+            var rvals = [_]?*anyopaque{ &raw_row, &raw_cells, @ptrCast(&cells_handle) };
             try check(self.api.render_state_row_get_multi(self.row_iterator, rfields.len, &rfields, &rvals, null));
             if (raw_cells.ptr == null or raw_cells.len < cols) continue;
+
+            var row_styled = true;
+            var row_grapheme = true;
+            if (raw_row != 0) {
+                _ = self.api.row_get(raw_row, c.GHOSTTY_ROW_DATA_STYLED, &row_styled);
+                _ = self.api.row_get(raw_row, c.GHOSTTY_ROW_DATA_GRAPHEME, &row_grapheme);
+            }
+
+            var cached_style_id: u16 = 0;
+            var cached_fg: u32 = default_fg_packed;
+            var cached_bg: u32 = default_bg_packed;
+            var cached_bold = false;
+            var cached_italic = false;
+            var cached_underline = false;
+            const dst_row = self.cells.items[row_idx * cols .. (row_idx + 1) * cols];
 
             for (0..cols) |col_idx| {
                 const raw = raw_cells.ptr[col_idx];
@@ -320,14 +378,23 @@ pub const TerminalSession = struct {
                 var cvals = [_]?*anyopaque{ &wide, &tag, &cp, &style_id };
                 _ = self.api.cell_get_multi(raw, cfields.len, &cfields, &cvals, null);
 
-                var cell_fg = fg;
-                var cell_bg = bg;
+                var out_fg: u32 = default_fg_packed;
+                var out_bg: u32 = default_bg_packed;
                 var bold = false;
                 var italic = false;
                 var underline = false;
 
-                if (style_id != 0 or tag == c.GHOSTTY_CELL_CONTENT_BG_COLOR_RGB or tag == c.GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE) {
-                    if (self.api.render_state_row_cells_select(self.row_cells, @intCast(col_idx)) == c.GHOSTTY_SUCCESS) {
+                const is_bg_tag = tag == c.GHOSTTY_CELL_CONTENT_BG_COLOR_RGB or tag == c.GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE;
+                if (row_styled and !is_bg_tag and style_id != 0) {
+                    if (style_id == cached_style_id) {
+                        out_fg = cached_fg;
+                        out_bg = cached_bg;
+                        bold = cached_bold;
+                        italic = cached_italic;
+                        underline = cached_underline;
+                    } else if (self.api.render_state_row_cells_select(self.row_cells, @intCast(col_idx)) == c.GHOSTTY_SUCCESS) {
+                        var cell_fg = fg;
+                        var cell_bg = bg;
                         var st = std.mem.zeroes(c.GhosttyStyle);
                         _ = self.api.render_state_row_cells_get(self.row_cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR, &cell_fg);
                         _ = self.api.render_state_row_cells_get(self.row_cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &cell_bg);
@@ -339,42 +406,73 @@ pub const TerminalSession = struct {
                                 std.mem.swap(c.GhosttyColorRgb, &cell_fg, &cell_bg);
                             }
                         }
+                        out_fg = packRgb(cell_fg);
+                        out_bg = packRgb(cell_bg);
+                        cached_style_id = style_id;
+                        cached_fg = out_fg;
+                        cached_bg = out_bg;
+                        cached_bold = bold;
+                        cached_italic = italic;
+                        cached_underline = underline;
+                    }
+                } else if (is_bg_tag) {
+                    if (self.api.render_state_row_cells_select(self.row_cells, @intCast(col_idx)) == c.GHOSTTY_SUCCESS) {
+                        var cell_fg = fg;
+                        var cell_bg = bg;
+                        var st = std.mem.zeroes(c.GhosttyStyle);
+                        _ = self.api.render_state_row_cells_get(self.row_cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR, &cell_fg);
+                        _ = self.api.render_state_row_cells_get(self.row_cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &cell_bg);
+                        if (self.api.render_state_row_cells_get(self.row_cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &st) == c.GHOSTTY_SUCCESS) {
+                            bold = (st.flags & c.GHOSTTY_STYLE_FLAG_BOLD) != 0;
+                            italic = (st.flags & c.GHOSTTY_STYLE_FLAG_ITALIC) != 0;
+                            underline = (st.flags & c.GHOSTTY_STYLE_UNDERLINE_MASK) != 0;
+                            if ((st.flags & c.GHOSTTY_STYLE_FLAG_INVERSE) != 0) {
+                                std.mem.swap(c.GhosttyColorRgb, &cell_fg, &cell_bg);
+                            }
+                        }
+                        out_fg = packRgb(cell_fg);
+                        out_bg = packRgb(cell_bg);
                     }
                 }
 
-                var t_start: u32 = 0;
-                var t_len: u32 = 0;
+                var inline_buf: [4]u8 = .{ 0, 0, 0, 0 };
+                var g_off: u32 = 0;
+                var t_len: u8 = 0;
                 if (tag == c.GHOSTTY_CELL_CONTENT_CODEPOINT and cp != 0) {
                     if (std.math.cast(u21, cp)) |scalar| {
-                        var ubuf: [4]u8 = undefined;
-                        if (std.unicode.utf8Encode(scalar, &ubuf)) |ulen| {
-                            t_start = @intCast(self.utf8.items.len);
+                        if (std.unicode.utf8Encode(scalar, &inline_buf)) |ulen| {
                             t_len = @intCast(ulen);
-                            try self.utf8.appendSlice(gpa, ubuf[0..ulen]);
                         } else |_| {}
                     }
-                } else if (tag == c.GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME) {
+                } else if (row_grapheme and tag == c.GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME) {
                     if (self.api.render_state_row_cells_select(self.row_cells, @intCast(col_idx)) == c.GHOSTTY_SUCCESS) {
                         var scratch: [64]u8 = undefined;
                         var gbuf: c.GhosttyBuffer = .{ .ptr = &scratch, .cap = scratch.len, .len = 0 };
                         if (self.api.render_state_row_cells_get(self.row_cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8, &gbuf) == c.GHOSTTY_SUCCESS and gbuf.len > 0) {
-                            t_start = @intCast(self.utf8.items.len);
-                            t_len = @intCast(gbuf.len);
-                            try self.utf8.appendSlice(gpa, scratch[0..gbuf.len]);
+                            if (gbuf.len <= 4) {
+                                @memcpy(inline_buf[0..gbuf.len], scratch[0..gbuf.len]);
+                                t_len = @intCast(gbuf.len);
+                            } else {
+                                const capped = @min(gbuf.len, 255);
+                                g_off = @intCast(self.graphemes.items.len);
+                                t_len = @intCast(capped);
+                                try self.graphemes.appendSlice(gpa, scratch[0..capped]);
+                            }
                         }
                     }
                 }
 
-                self.cells.appendAssumeCapacity(.{
-                    .fg = packRgb(cell_fg),
-                    .bg = packRgb(cell_bg),
+                dst_row[col_idx] = .{
+                    .fg = out_fg,
+                    .bg = out_bg,
+                    .utf8_inline = inline_buf,
+                    .grapheme_offset = g_off,
+                    .text_len = t_len,
+                    .wide = @intCast(wide),
                     .bold = bold,
                     .italic = italic,
                     .underline = underline,
-                    .wide = @intCast(wide),
-                    .text_start = t_start,
-                    .text_len = t_len,
-                });
+                };
             }
         }
 
@@ -382,9 +480,10 @@ pub const TerminalSession = struct {
         self.dirty = false;
     }
 
-    pub fn cellText(self: *const TerminalSession, cell: Cell) []const u8 {
+    pub fn cellText(self: *const TerminalSession, cell: *const Cell) []const u8 {
         if (cell.text_len == 0) return "";
-        return self.utf8.items[cell.text_start .. cell.text_start + cell.text_len];
+        if (cell.text_len <= 4) return cell.utf8_inline[0..cell.text_len];
+        return self.graphemes.items[cell.grapheme_offset .. cell.grapheme_offset + cell.text_len];
     }
 
     fn toRgb(rgb: u32) c.GhosttyColorRgb {

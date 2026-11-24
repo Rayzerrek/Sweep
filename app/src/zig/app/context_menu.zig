@@ -315,8 +315,11 @@ pub const ContextMenu = struct {
             const shortcut_x = x + w - right_inset - row.shortcut_width;
             const label_x = x + label_inset * scale;
             const gap = if (it.shortcut.len > 0) shortcut_gap else 0.0;
-            const label_w = shortcut_x - label_x - gap;
-            if (label_w > 0) platform.drawTextUi(label_x, cy - 9.0, label_w, 18.0, it.label, 0, cp.text_primary, alpha);
+            // Use steady-state text layout bounds so scaling animations do not re-rasterize glyph atlas entries per frame.
+            const steady_label_w = self.width - right_inset - row.shortcut_width - label_inset - gap;
+            if (shortcut_x - label_x - gap > 0 and steady_label_w > 0) {
+                platform.drawTextUi(label_x, cy - 9.0, steady_label_w, 18.0, it.label, 0, cp.text_primary, alpha);
+            }
             if (row.shortcut_width > 0) {
                 platform.drawTextUi(shortcut_x, cy - 8.0, row.shortcut_width + 1.0, 16.0, it.shortcut, 4, cp.text_muted, alpha);
             }

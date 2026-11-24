@@ -29,6 +29,8 @@ pub const Piece = struct {
     start: usize,
     len: usize,
     line_breaks: u32,
+    doc_offset: usize = 0,
+    doc_line: usize = 0,
 };
 
 pub const LineRange = struct {
@@ -53,6 +55,7 @@ pub const PieceTable = struct {
     total_line_breaks: usize,
     line_ending: LineEnding,
     last_insert_end: ?usize,
+    last_insert_piece: usize = 0,
     revision: u64 = 0,
     change_observer: ?ChangeObserver = null,
 
@@ -156,6 +159,28 @@ pub const PieceTable = struct {
         return buf[piece.start .. piece.start + piece.len];
     }
 
+    pub fn singleSlice(self: *const PieceTable) ?[]const u8 {
+        if (self.pieces.items.len == 0) return "";
+        if (self.pieces.items.len == 1) return self.pieceSlice(self.pieces.items[0]);
+        return null;
+    }
+
+    fn recomputeOffsetsFrom(self: *PieceTable, start_idx: usize) void {
+        var off: usize = 0;
+        var line: usize = 0;
+        if (start_idx > 0) {
+            const prev = self.pieces.items[start_idx - 1];
+            off = prev.doc_offset + prev.len;
+            line = prev.doc_line + prev.line_breaks;
+        }
+        for (self.pieces.items[start_idx..]) |*p| {
+            p.doc_offset = off;
+            p.doc_line = line;
+            off += p.len;
+            line += p.line_breaks;
+        }
+    }
+
     fn countNewlines(self: *const PieceTable, source: Source, start: usize, len: usize) u32 {
         if (len == 0) return 0;
         switch (source) {
@@ -190,20 +215,21 @@ pub const PieceTable = struct {
 
         // Coalesce sequential inserts at the exact end of the previous insert.
         if (self.last_insert_end) |last_end| {
-            if (last_end == offset and self.pieces.items.len > 0) {
-                var pos: usize = 0;
-                for (self.pieces.items) |*piece| {
-                    if (pos + piece.len == offset and piece.source == .add and piece.start + piece.len == add_start) {
-                        self.notifyChange(offset, offset, text);
-                        self.revision +%= 1;
-                        piece.len += text.len;
-                        piece.line_breaks += added_breaks;
-                        self.total_bytes += text.len;
-                        self.total_line_breaks += added_breaks;
-                        self.last_insert_end = offset + text.len;
-                        return;
+            if (last_end == offset and self.last_insert_piece < self.pieces.items.len) {
+                const piece = &self.pieces.items[self.last_insert_piece];
+                if (piece.doc_offset + piece.len == offset and piece.source == .add and piece.start + piece.len == add_start) {
+                    self.notifyChange(offset, offset, text);
+                    self.revision +%= 1;
+                    piece.len += text.len;
+                    piece.line_breaks += added_breaks;
+                    for (self.pieces.items[self.last_insert_piece + 1 ..]) |*tail| {
+                        tail.doc_offset += text.len;
+                        tail.doc_line += added_breaks;
                     }
-                    pos += piece.len;
+                    self.total_bytes += text.len;
+                    self.total_line_breaks += added_breaks;
+                    self.last_insert_end = offset + text.len;
+                    return;
                 }
             }
         }
@@ -221,6 +247,7 @@ pub const PieceTable = struct {
             try self.pieces.ensureUnusedCapacity(gpa, extra);
             self.notifyChange(offset, offset, text);
         }
+        var inserted_idx = loc.piece_idx;
         if (loc.piece_idx == self.pieces.items.len) {
             try self.pieces.append(gpa, new_piece);
         } else if (loc.in_piece == 0) {
@@ -231,7 +258,10 @@ pub const PieceTable = struct {
             const right = self.makePiece(target.source, target.start + loc.in_piece, target.len - loc.in_piece);
             const replacement = [_]Piece{ left, new_piece, right };
             try self.pieces.replaceRange(gpa, loc.piece_idx, 1, &replacement);
+            inserted_idx = loc.piece_idx + 1;
         }
+        self.recomputeOffsetsFrom(loc.piece_idx);
+        self.last_insert_piece = inserted_idx;
         self.revision +%= 1;
 
         self.total_bytes += text.len;
@@ -322,6 +352,8 @@ pub const PieceTable = struct {
             try self.pieces.replaceRange(gpa, replace_start, replace_end - replace_start, buf[0..count]);
         }
 
+        self.recomputeOffsetsFrom(@min(start_loc.piece_idx, self.pieces.items.len));
+        self.last_insert_piece = 0;
         self.total_bytes -= del_len;
         self.total_line_breaks -= removed_breaks;
         self.revision +%= 1;
@@ -396,21 +428,14 @@ pub const PieceTable = struct {
 
     pub fn offsetToLineCol(self: *const PieceTable, offset_in: usize) LineCol {
         const offset = @min(offset_in, self.total_bytes);
-        var pos: usize = 0;
-        var breaks_before: usize = 0;
-
-        for (self.pieces.items) |piece| {
-            if (offset <= pos + piece.len) {
-                const in_piece = offset - pos;
-                const breaks_inside = self.countNewlines(piece.source, piece.start, in_piece);
-                const line = breaks_before + breaks_inside;
-                const line_start = if (line == 0) 0 else self.newlineOffset(line - 1) + 1;
-                return .{ .line = line, .col = offset - line_start };
-            }
-            pos += piece.len;
-            breaks_before += piece.line_breaks;
+        if (offset == self.total_bytes) {
+            const line = self.total_line_breaks;
+            const line_start = if (line == 0) 0 else self.newlineOffset(line - 1) + 1;
+            return .{ .line = line, .col = offset - line_start };
         }
-        const line = self.total_line_breaks;
+        const loc = self.locateOffset(offset);
+        const piece = self.pieces.items[loc.piece_idx];
+        const line = piece.doc_line + self.countNewlines(piece.source, piece.start, loc.in_piece);
         const line_start = if (line == 0) 0 else self.newlineOffset(line - 1) + 1;
         return .{ .line = line, .col = offset - line_start };
     }
@@ -422,32 +447,37 @@ pub const PieceTable = struct {
     }
 
     fn newlineOffset(self: *const PieceTable, nl_index: usize) usize {
-        var remaining = nl_index;
-        var doc_pos: usize = 0;
-        for (self.pieces.items) |piece| {
-            if (remaining < piece.line_breaks) {
-                switch (piece.source) {
-                    .original => {
-                        const base = lowerBound(self.original_newlines, piece.start);
-                        return doc_pos + (self.original_newlines[base + remaining] - piece.start);
-                    },
-                    .add => {
-                        const slice = self.add.items[piece.start .. piece.start + piece.len];
-                        var idx: usize = 0;
-                        var seen: usize = 0;
-                        while (std.mem.indexOfScalarPos(u8, slice, idx, '\n')) |found| {
-                            if (seen == remaining) return doc_pos + found;
-                            seen += 1;
-                            idx = found + 1;
-                        }
-                        unreachable;
-                    },
-                }
+        if (nl_index >= self.total_line_breaks or self.pieces.items.len == 0) return self.total_bytes;
+
+        var lo: usize = 0;
+        var hi: usize = self.pieces.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.pieces.items[mid].doc_line <= nl_index) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
-            remaining -= piece.line_breaks;
-            doc_pos += piece.len;
         }
-        return self.total_bytes;
+        const piece = self.pieces.items[lo - 1];
+        const remaining = nl_index - piece.doc_line;
+        switch (piece.source) {
+            .original => {
+                const base = lowerBound(self.original_newlines, piece.start);
+                return piece.doc_offset + (self.original_newlines[base + remaining] - piece.start);
+            },
+            .add => {
+                const slice = self.add.items[piece.start .. piece.start + piece.len];
+                var idx: usize = 0;
+                var seen: usize = 0;
+                while (std.mem.indexOfScalarPos(u8, slice, idx, '\n')) |found| {
+                    if (seen == remaining) return piece.doc_offset + found;
+                    seen += 1;
+                    idx = found + 1;
+                }
+                unreachable;
+            },
+        }
     }
 
     const OffsetLoc = struct {
@@ -456,14 +486,21 @@ pub const PieceTable = struct {
     };
 
     fn locateOffset(self: *const PieceTable, offset: usize) OffsetLoc {
-        var pos: usize = 0;
-        for (self.pieces.items, 0..) |piece, idx| {
-            if (offset < pos + piece.len) {
-                return .{ .piece_idx = idx, .in_piece = offset - pos };
-            }
-            pos += piece.len;
+        if (offset >= self.total_bytes or self.pieces.items.len == 0) {
+            return .{ .piece_idx = self.pieces.items.len, .in_piece = 0 };
         }
-        return .{ .piece_idx = self.pieces.items.len, .in_piece = 0 };
+        var lo: usize = 0;
+        var hi: usize = self.pieces.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.pieces.items[mid].doc_offset <= offset) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        const idx = lo - 1;
+        return .{ .piece_idx = idx, .in_piece = offset - self.pieces.items[idx].doc_offset };
     }
 
     fn lowerBound(haystack: []const usize, needle: usize) usize {
@@ -555,4 +592,16 @@ test "piece table 100k line stress" {
     try pt.insert(gpa, mid, "INSERTED ");
     const n2 = pt.copyLine(50_000, &buf);
     try std.testing.expectEqualStrings("INSERTED line 50000", buf[0..n2]);
+
+    // Verify cumulative offset and line metadata remain exact across fragmented pieces.
+    var off_sum: usize = 0;
+    var line_sum: usize = 0;
+    for (pt.pieces.items) |p| {
+        try std.testing.expectEqual(off_sum, p.doc_offset);
+        try std.testing.expectEqual(line_sum, p.doc_line);
+        off_sum += p.len;
+        line_sum += p.line_breaks;
+    }
+    try std.testing.expectEqual(pt.totalBytes(), off_sum);
+    try std.testing.expectEqual(pt.total_line_breaks, line_sum);
 }

@@ -49,34 +49,43 @@ pub const SearchState = struct {
         self.active_match = null;
         if (self.query.items.len == 0) return;
 
-        const haystack = try table.toOwnedBytes(gpa);
-        defer gpa.free(haystack);
+        const owned_haystack: ?[]u8 = if (table.singleSlice() != null) null else try table.toOwnedBytes(gpa);
+        defer if (owned_haystack) |buf| gpa.free(buf);
+        const haystack: []const u8 = table.singleSlice() orelse owned_haystack.?;
 
         const needle = self.query.items;
         if (needle.len > haystack.len) return;
 
         var pos: usize = 0;
-        while (pos + needle.len <= haystack.len) {
-            const matched = if (self.options.case_sensitive)
-                std.mem.eql(u8, haystack[pos .. pos + needle.len], needle)
-            else
-                std.ascii.eqlIgnoreCase(haystack[pos .. pos + needle.len], needle);
-
-            if (matched) {
-                const word_ok = if (!self.options.whole_word)
-                    true
-                else blk: {
-                    const left_ok = pos == 0 or !cursor.isWordByte(haystack[pos - 1]);
-                    const right_ok = pos + needle.len == haystack.len or !cursor.isWordByte(haystack[pos + needle.len]);
-                    break :blk left_ok and right_ok;
-                };
-                if (word_ok) {
-                    try self.matches.append(gpa, .{ .start = pos, .end = pos + needle.len });
-                    pos += needle.len;
-                    continue;
+        if (self.options.case_sensitive) {
+            while (pos + needle.len <= haystack.len) {
+                const found = std.mem.indexOfPos(u8, haystack, pos, needle) orelse break;
+                if (wordOk(haystack, found, needle.len, self.options.whole_word)) {
+                    try self.matches.append(gpa, .{ .start = found, .end = found + needle.len });
+                    pos = found + needle.len;
+                } else {
+                    pos = found + 1;
                 }
             }
-            pos += 1;
+        } else {
+            const first_lo = std.ascii.toLower(needle[0]);
+            const first_hi = std.ascii.toUpper(needle[0]);
+            const first_chars = [_]u8{ first_lo, first_hi };
+            while (pos + needle.len <= haystack.len) {
+                const found = (if (first_lo == first_hi)
+                    std.mem.indexOfScalarPos(u8, haystack, pos, first_lo)
+                else
+                    std.mem.indexOfAnyPos(u8, haystack, pos, &first_chars)) orelse break;
+                if (found + needle.len > haystack.len) break;
+                if (std.ascii.eqlIgnoreCase(haystack[found + 1 .. found + needle.len], needle[1..]) and
+                    wordOk(haystack, found, needle.len, self.options.whole_word))
+                {
+                    try self.matches.append(gpa, .{ .start = found, .end = found + needle.len });
+                    pos = found + needle.len;
+                } else {
+                    pos = found + 1;
+                }
+            }
         }
 
         if (self.matches.items.len > 0) {
@@ -89,6 +98,13 @@ pub const SearchState = struct {
             }
             self.active_match = chosen;
         }
+    }
+
+    fn wordOk(haystack: []const u8, start: usize, len: usize, whole_word: bool) bool {
+        if (!whole_word) return true;
+        const left_ok = start == 0 or !cursor.isWordByte(haystack[start - 1]);
+        const right_ok = start + len == haystack.len or !cursor.isWordByte(haystack[start + len]);
+        return left_ok and right_ok;
     }
 
     pub fn nextMatch(self: *SearchState) ?MatchRange {
@@ -135,4 +151,12 @@ test "search case-insensitive whole-word and wrap navigation" {
 
     const prev = s.prevMatch().?;
     try std.testing.expectEqual(@as(usize, 16), prev.start);
+
+    // Non-alpha prefix and case-sensitive match after fragmenting PieceTable.
+    try table.insert(gpa, 3, " foo_2 ");
+    s.options.whole_word = false;
+    s.options.case_sensitive = true;
+    try s.setQuery(gpa, "_2");
+    try s.findAll(gpa, &table, 0);
+    try std.testing.expectEqual(@as(usize, 1), s.matches.items.len);
 }

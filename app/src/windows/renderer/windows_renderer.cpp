@@ -62,25 +62,20 @@ HRESULT WindowsRenderer::initialize(HWND window, bool allowComposition) {
     SweepComPtr<IDXGISwapChain1> chain;
     bool compReady = false;
     if (allowComposition && !usesWarp) {
-        HMODULE dcompMod = LoadLibraryW(L"dcomp.dll");
-        using CreateDcompFn = HRESULT(WINAPI*)(IDXGIDevice*, REFIID, void**);
-        auto createDcomp = dcompMod ? reinterpret_cast<CreateDcompFn>(reinterpret_cast<void*>(GetProcAddress(dcompMod, "DCompositionCreateDevice"))) : nullptr;
-        if (createDcomp) {
-            scDesc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
-            if (SUCCEEDED(dxgiFactory->CreateSwapChainForComposition(queue.Get(), &scDesc, nullptr, &chain)) &&
-                SUCCEEDED(createDcomp(nullptr, IID_PPV_ARGS(&dcompDevice))) &&
-                SUCCEEDED(dcompDevice->CreateTargetForHwnd(window, TRUE, &dcompTarget)) &&
-                SUCCEEDED(dcompDevice->CreateVisual(&dcompVisual)) &&
-                SUCCEEDED(dcompVisual->SetContent(chain.Get())) &&
-                SUCCEEDED(dcompTarget->SetRoot(dcompVisual.Get())) &&
-                SUCCEEDED(dcompDevice->Commit())) {
-                compReady = true;
-            } else {
-                dcompVisual.Reset();
-                dcompTarget.Reset();
-                dcompDevice.Reset();
-                chain.Reset();
-            }
+        scDesc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+        if (SUCCEEDED(dxgiFactory->CreateSwapChainForComposition(queue.Get(), &scDesc, nullptr, &chain)) &&
+            SUCCEEDED(DCompositionCreateDevice(nullptr, IID_PPV_ARGS(&dcompDevice))) &&
+            SUCCEEDED(dcompDevice->CreateTargetForHwnd(window, TRUE, &dcompTarget)) &&
+            SUCCEEDED(dcompDevice->CreateVisual(&dcompVisual)) &&
+            SUCCEEDED(dcompVisual->SetContent(chain.Get())) &&
+            SUCCEEDED(dcompTarget->SetRoot(dcompVisual.Get())) &&
+            SUCCEEDED(dcompDevice->Commit())) {
+            compReady = true;
+        } else {
+            dcompVisual.Reset();
+            dcompTarget.Reset();
+            dcompDevice.Reset();
+            chain.Reset();
         }
     }
 
@@ -100,7 +95,7 @@ HRESULT WindowsRenderer::initialize(HWND window, bool allowComposition) {
     hr = device->CreateDescriptorHeap(&views, IID_PPV_ARGS(&renderViews));
     if (FAILED(hr)) return hr;
 
-    hr = ui.initialize(device.Get(), fonts.d2dFactory());
+    hr = ui.initialize(device.Get(), fonts.d2dFactory(), fonts.dwriteFactory());
     if (FAILED(hr)) return hr;
 
     return createBuffers(static_cast<float>(GetDpiForWindow(window)));

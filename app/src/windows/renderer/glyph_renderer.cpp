@@ -21,13 +21,12 @@ uint32_t packColor(uint32_t rgb, uint8_t alpha) {
 
 } // namespace
 
-HRESULT GlyphRenderer::initTextRendering() {
-    SweepComPtr<IDWriteFactory> factory;
+HRESULT GlyphRenderer::initTextRendering(IDWriteFactory* factory) {
+    if (!factory) return E_INVALIDARG;
     SweepComPtr<IDWriteFactory1> factory1;
     SweepComPtr<IDWriteRenderingParams> defaults;
     SweepComPtr<IDWriteRenderingParams1> defaults1;
-    HRESULT hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&factory));
-    if (SUCCEEDED(hr)) hr = factory.As(factory1);
+    HRESULT hr = factory->QueryInterface(IID_PPV_ARGS(&factory1));
     if (SUCCEEDED(hr)) hr = factory->CreateRenderingParams(&defaults);
     if (SUCCEEDED(hr)) hr = defaults.As(defaults1);
     if (FAILED(hr)) return hr;
@@ -58,13 +57,10 @@ HRESULT GlyphRenderer::initTextRendering() {
     return S_OK;
 }
 
-HRESULT GlyphRenderer::initialize(ID3D12Device* device, ID2D1Factory* d2dFactory, const GlyphRenderer* sharedPipeline) {
-    if (!device || !d2dFactory || deviceOwner) return E_INVALIDARG;
+HRESULT GlyphRenderer::initialize(ID3D12Device* device, ID2D1Factory* d2dFactory, IDWriteFactory* dwriteFactory, const GlyphRenderer* sharedPipeline) {
+    if (!device || !d2dFactory || !dwriteFactory || deviceOwner) return E_INVALIDARG;
     HRESULT hr = device->QueryInterface(IID_PPV_ARGS(&deviceOwner));
     if (FAILED(hr)) return hr;
-    hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    apartmentOwned = SUCCEEDED(hr);
-    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return hr;
     hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&imagingFactory));
     if (FAILED(hr)) return hr;
     hr = imagingFactory->CreateBitmap(512, 512, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &rasterBitmap);
@@ -76,7 +72,7 @@ HRESULT GlyphRenderer::initialize(ID3D12Device* device, ID2D1Factory* d2dFactory
     hr = d2dFactory->CreateWicBitmapRenderTarget(rasterBitmap.Get(), props, &rasterTarget);
     if (FAILED(hr)) return hr;
     rasterTarget->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-    hr = initTextRendering();
+    hr = initTextRendering(dwriteFactory);
     if (FAILED(hr)) return hr;
     hr = rasterTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &rasterBrush);
     if (FAILED(hr)) return hr;
@@ -448,7 +444,7 @@ HRESULT GlyphRenderer::drawText(const FontManager& fonts, IDWriteTextFormat* fmt
     const UINT phaseX = static_cast<UINT>(fminf(3.0f, floorf((x * scale - left) * 4.0f)));
     const UINT phase = phaseX;
     const bool isUi = (keyTag & 0xF00u) == 0x100u;
-    const float layoutMaxW = isUi ? maxW : fmaxf(maxW, 4096.0f);
+    const float layoutMaxW = isUi ? ceilf(maxW) : fmaxf(ceilf(maxW), 4096.0f);
     const float layoutMaxH = ceilf(maxH);
     const float rasterW = layoutMaxW * scale;
     const float rasterH = layoutMaxH * scale;
@@ -595,9 +591,5 @@ void GlyphRenderer::shutdown() {
     imagingFactory.Reset();
     linearTextParams.Reset();
     deviceOwner.Reset();
-    if (apartmentOwned) {
-        CoUninitialize();
-        apartmentOwned = false;
-    }
     passOpen = false;
 }

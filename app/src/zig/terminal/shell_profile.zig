@@ -75,6 +75,24 @@ pub const Catalog = struct {
         return null;
     }
 
+    pub fn resolveDefault(custom_profiles: []const *const custom.Profile) ?Profile {
+        comptime std.debug.assert(custom.max_name_bytes == c.SWEEP_SHELL_NAME_BYTES);
+        var name: [custom.max_name_bytes]u8 = undefined;
+        var len: usize = 0;
+        const preferred = std.enums.fromInt(Builtin, c.sweep_shell_default(&name, &len)) orelse .auto;
+        if (len != 0) {
+            for (custom_profiles) |profile| {
+                if (std.mem.eql(u8, profile.name, name[0..len])) return .{ .custom = profile };
+            }
+        } else if (preferred != .auto and c.sweep_shell_available(@backingInt(preferred))) {
+            return .{ .builtin = preferred };
+        }
+        for (builtins) |builtin| {
+            if (builtin != .auto and c.sweep_shell_available(@backingInt(builtin))) return .{ .builtin = builtin };
+        }
+        return null;
+    }
+
     pub fn setDefault(self: *Catalog, profile: Profile) bool {
         const saved = switch (profile) {
             .builtin => |builtin| c.sweep_shell_set_default(@backingInt(builtin), platform.text("")),

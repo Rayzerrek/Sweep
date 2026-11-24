@@ -12,7 +12,7 @@ public:
     static constexpr UINT atlasSize = 2048;
     static constexpr UINT frameCount = 2;
 
-    HRESULT initialize(ID3D12Device* device, ID2D1Factory* d2dFactory, const GlyphRenderer* sharedPipeline = nullptr);
+    HRESULT initialize(ID3D12Device* device, ID2D1Factory* d2dFactory, IDWriteFactory* dwriteFactory, const GlyphRenderer* sharedPipeline = nullptr);
     void shutdown();
 
     HRESULT beginFrame(UINT index);
@@ -101,11 +101,10 @@ private:
     UINT pendingOffset = 0;
     UINT pendingQuads = 0;
     float scale = 1.0f;
-    bool apartmentOwned = false;
     bool passOpen = false;
     ID3D12Resource* passBuffer = nullptr;
 
-    HRESULT initTextRendering();
+    HRESULT initTextRendering(IDWriteFactory* dwriteFactory);
     HRESULT createPipelineState();
     HRESULT createPipeline(const GlyphRenderer* sharedPipeline);
     HRESULT allocateUpload(UINT bytes, UINT alignment, UINT& page, UINT& offset);

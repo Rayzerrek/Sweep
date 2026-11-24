@@ -560,10 +560,6 @@ void initializeDialogs(HWND owner, SweepWindowCallbacks callbacks) {
     using namespace sweep::dialog;
     state.owner = owner;
     state.callbacks = callbacks;
-    if (!state.gdiplusToken) {
-        Gdiplus::GdiplusStartupInput input;
-        Gdiplus::GdiplusStartup(&state.gdiplusToken, &input, nullptr);
-    }
 }
 
 bool routeDialogMessage(MSG& message) {
@@ -708,12 +704,7 @@ void repositionDialogs() {
 }
 
 void destroyDialogs() {
-    using namespace sweep::dialog;
-    closeDialogWindow(false);
-    if (state.gdiplusToken) {
-        Gdiplus::GdiplusShutdown(state.gdiplusToken);
-        state.gdiplusToken = 0;
-    }
+    sweep::dialog::closeDialogWindow(false);
 }
 
 bool isOwnedDialogWindow(HWND hwnd) {

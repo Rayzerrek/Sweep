@@ -311,24 +311,25 @@ pub fn drawCompletion(
         drawKindIcon(item.kind, tile_x, tile_y, scale, bg, sp, cp, panel_a);
 
         const label_x = tile_x + 22.0 * scale;
-        const detail_w: f32 = if (item.detail.len == 0) 0 else @min(platform.measureTextUi(item.detail, 2) + 4.0, b.width * 0.36);
+        const detail_w: f32 = if (item.detail.len == 0) 0 else @min(platform.measureTextUi(item.detail, 2) + 4.0, popup.bounds.width * 0.36);
         const trailing: f32 = if (detail_w == 0) 12.0 else detail_w + 18.0;
-        const avail_w = @max(b.width - (label_x - b.x) - trailing, 24.0);
+        const steady_avail_w = @max(popup.bounds.width - 32.0 - trailing, 24.0);
+        const steady_row_text_h = completion_row_height - 6.0;
 
         const label_ink = if (item.deprecated) cp.text_muted else cp.text_primary;
-        const drawn_label_w = drawHighlightedCodeLabel(label_x, y + 4.0 * scale, avail_w, row_h - 6.0 * scale, item.label, typed_prefix, label_ink, cp.text_muted, panel_a);
+        const drawn_label_w = drawHighlightedCodeLabel(label_x, y + 4.0 * scale, steady_avail_w, steady_row_text_h, item.label, typed_prefix, label_ink, cp.text_muted, panel_a);
         if (item.deprecated and drawn_label_w > 2.0) {
-            platform.drawLine(label_x, y + row_h * 0.5, label_x + @min(drawn_label_w, avail_w), y + row_h * 0.5, 1.0, false, cp.text_muted, panel_a);
+            platform.drawLine(label_x, y + row_h * 0.5, label_x + @min(drawn_label_w, steady_avail_w), y + row_h * 0.5, 1.0, false, cp.text_muted, panel_a);
         }
 
-        if (item.label_detail.len > 0 and drawn_label_w + 10.0 < avail_w) {
+        if (item.label_detail.len > 0 and drawn_label_w + 10.0 < steady_avail_w) {
             const ld_x = label_x + drawn_label_w;
-            const ld_w = avail_w - drawn_label_w;
-            platform.drawTextUi(ld_x, y + 4.0 * scale, ld_w, row_h - 6.0 * scale, item.label_detail, 2, cp.text_muted, @intFromFloat(@round(205.0 * e)));
+            const ld_w = steady_avail_w - drawn_label_w;
+            platform.drawTextUi(ld_x, y + 4.0 * scale, ld_w, steady_row_text_h, item.label_detail, 2, cp.text_muted, @intFromFloat(@round(205.0 * e)));
         }
 
         if (detail_w > 0) {
-            platform.drawTextUi(b.x + b.width - detail_w - 10.0, y + 4.0 * scale, detail_w, row_h - 6.0 * scale, item.detail, 2, cp.text_muted, @intFromFloat(@round(195.0 * e)));
+            platform.drawTextUi(b.x + b.width - detail_w - 10.0, y + 4.0 * scale, detail_w, steady_row_text_h, item.detail, 2, cp.text_muted, @intFromFloat(@round(195.0 * e)));
         }
     }
 
