@@ -51,6 +51,7 @@ constexpr UINT_PTR kLspOutputTimerId = 5;
 constexpr UINT_PTR kGraphicsStartupTimerId = 6;
 constexpr UINT kLspOutputMessage = WM_APP + 3;
 constexpr UINT kFormatterDoneMessage = WM_APP + 4;
+constexpr UINT_PTR kWorkspaceIndexTimerId = 8;
 
 HWND mainHwnd = nullptr;
 SweepWindowCallbacks gCallbacks = {};
@@ -762,6 +763,10 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             dispatchLspOutput(hwnd);
             return 0;
         }
+        if (wp == kWorkspaceIndexTimerId) {
+            if (gCallbacks.workspace_index_wake) gCallbacks.workspace_index_wake(gCallbacks.context);
+            return 0;
+        }
         break;
     case WM_CLOSE:
         if (!gStartupComplete) {
@@ -784,6 +789,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         sweep_lsp_detach_window_internal(hwnd);
         destroyDialogs();
         sweep_pty_drain_closed();
+        KillTimer(hwnd, kWorkspaceIndexTimerId);
         gRenderer.shutdown();
         PostQuitMessage(0);
         return 0;
@@ -994,6 +1000,12 @@ extern "C" void sweep_window_schedule_lsp_wake(uint32_t delay_ms) {
         gLspWakeDeadline = GetTickCount64() + delay_ms;
         SetTimer(mainHwnd, kLspWakeTimerId, delay_ms, nullptr);
     }
+}
+
+extern "C" void sweep_window_schedule_workspace_index_wake(bool pending) {
+    if (!mainHwnd) return;
+    if (pending) SetTimer(mainHwnd, kWorkspaceIndexTimerId, 16, nullptr);
+    else KillTimer(mainHwnd, kWorkspaceIndexTimerId);
 }
 
 extern "C" void sweep_window_toast(uint32_t kind, const uint8_t* title, size_t title_len, const uint8_t* msg, size_t msg_len) {

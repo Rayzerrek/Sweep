@@ -147,6 +147,7 @@ typedef struct {
     void (*formatter_done)(void* ctx, void* job);
     // Optional; joins workspace loading before the first App callback.
     bool (*await_startup_state)(void* ctx);
+    void (*workspace_index_wake)(void* ctx);
 } SweepWindowCallbacks;
 
 typedef struct {
@@ -165,6 +166,7 @@ void sweep_window_set_chrome_palette(SweepChromePalette palette);
 void sweep_window_set_fonts(const uint8_t* family_utf8, size_t len, float editor_size, float terminal_size, float* out_ed_w, float* out_ed_h, float* out_term_w, float* out_term_h);
 void sweep_window_schedule_cursor_wake(uint32_t delay_ms);
 void sweep_window_schedule_lsp_wake(uint32_t delay_ms);
+void sweep_window_schedule_workspace_index_wake(bool pending);
 void* sweep_window_formatter_target(void);
 void sweep_window_post_formatter_done(void* target, void* job);
 void sweep_window_toast(uint32_t kind, const uint8_t* title, size_t title_len, const uint8_t* msg, size_t msg_len);
