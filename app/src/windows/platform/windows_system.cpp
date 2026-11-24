@@ -319,17 +319,20 @@ extern "C" bool sweep_write_shell_profiles(const uint8_t* bytes, size_t len) {
     return writeUserFile(kShellProfilesFile, ARRAYSIZE(kShellProfilesFile), SWEEP_SHELL_PROFILES_MAX_BYTES, bytes, len);
 }
 
-extern "C" bool sweep_path_is_dir(const uint8_t* path_utf8, size_t path_len) {
+extern "C" SweepPathKind sweep_path_kind(const uint8_t* path_utf8, size_t path_len) {
     wchar_t wpath[4096];
-    if (!utf8ToWide(path_utf8, path_len, wpath, ARRAYSIZE(wpath))) return false;
-    DWORD attr = GetFileAttributesW(wpath);
-    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (!utf8ToWide(path_utf8, path_len, wpath, ARRAYSIZE(wpath))) return SWEEP_PATH_MISSING;
+    const DWORD attr = GetFileAttributesW(wpath);
+    if (attr == INVALID_FILE_ATTRIBUTES) return SWEEP_PATH_MISSING;
+    return attr & FILE_ATTRIBUTE_DIRECTORY ? SWEEP_PATH_DIRECTORY : SWEEP_PATH_FILE;
+}
+
+extern "C" bool sweep_path_is_dir(const uint8_t* path_utf8, size_t path_len) {
+    return sweep_path_kind(path_utf8, path_len) == SWEEP_PATH_DIRECTORY;
 }
 
 extern "C" bool sweep_path_exists(const uint8_t* path_utf8, size_t path_len) {
-    wchar_t wpath[4096];
-    if (!utf8ToWide(path_utf8, path_len, wpath, ARRAYSIZE(wpath))) return false;
-    return GetFileAttributesW(wpath) != INVALID_FILE_ATTRIBUTES;
+    return sweep_path_kind(path_utf8, path_len) != SWEEP_PATH_MISSING;
 }
 
 static bool deleteRecursiveFallback(const wchar_t* path) {
@@ -417,6 +420,22 @@ extern "C" bool sweep_reveal_in_explorer(const uint8_t* path_utf8, size_t path_l
     HRESULT hr = SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
     ILFree(pidl);
     return SUCCEEDED(hr);
+}
+
+extern "C" bool sweep_open_web_url(const uint8_t* url_utf8, size_t len) {
+    wchar_t url[4097];
+    if (!url_utf8 || len > 4096) return false;
+    auto* bytes = reinterpret_cast<const char*>(url_utf8);
+    const size_t scheme_len = len > 8 && _strnicmp(bytes, "https://", 8) == 0 ? 8
+        : len > 7 && _strnicmp(bytes, "http://", 7) == 0 ? 7 : 0;
+    if (!scheme_len || strchr("/?#", bytes[scheme_len])) return false;
+    for (size_t i = scheme_len; i < len; ++i) {
+        if (url_utf8[i] <= ' ' || url_utf8[i] == 0x7f || url_utf8[i] == '\\') return false;
+    }
+    const int written = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, static_cast<int>(len), url, ARRAYSIZE(url) - 1);
+    if (written <= 0) return false;
+    url[written] = 0;
+    return reinterpret_cast<INT_PTR>(ShellExecuteW(sweep_native_window(), L"open", url, nullptr, nullptr, SW_SHOWNORMAL)) > 32;
 }
 
 extern "C" bool sweep_list_dir(const uint8_t* dir_utf8, size_t dir_len, SweepDirEntry** out_entries, size_t* out_count) {

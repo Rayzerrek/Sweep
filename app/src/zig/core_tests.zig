@@ -20,4 +20,5 @@ test {
     _ = @import("workspace/commands.zig");
     _ = @import("workspace/file_tree.zig");
     _ = @import("workspace/pane_tree.zig");
+    _ = @import("terminal/web_link.zig");
 }

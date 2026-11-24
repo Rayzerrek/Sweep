@@ -49,11 +49,15 @@ Launch with a file or workspace directory:
 .\app\zig-out\bin\sweep.exe app\src\zig\main.zig
 ```
 
+To detach the workspace, use **×** in the sidebar header or right-click the header and choose **Close Folder**. Open editor tabs, unsaved changes, and running terminal sessions stay open.
+
 ## Integrated Terminal
 
 Use the terminal header’s chevron to open a new split with a specific shell. The same picker is available from **Terminal: New Terminal with Profile…** in the Command Palette (`Ctrl+Shift+P`).
 
 **Terminal: Select Default Profile…** saves your choice per Windows user. It applies to new terminals opened with `` Ctrl+` `` or `` Ctrl+Shift+` ``; existing terminals keep their shell.
+
+Click an `http://` or `https://` link in terminal output to open it in your default browser. Sweep recognizes plain URLs and OSC 8 hyperlinks, including links that wrap across rows. Hover to see the destination before opening it.
 
 Sweep detects PowerShell 7, Windows PowerShell, Command Prompt, Git Bash, and WSL (when a default distribution is registered) on first use, then reuses the list until restart. **Automatic** uses the first available profile in that order. If none is available, it uses the first configured custom profile. A saved profile that is no longer listed falls back to **Automatic**.
 
