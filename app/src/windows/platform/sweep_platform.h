@@ -138,6 +138,7 @@ typedef struct {
     void (*pty_exited)(void* ctx, uint32_t token, uint32_t exit_code);
     void (*tick)(void* ctx);
     void (*cursor_wake)(void* ctx);
+    void (*session_wake)(void* ctx);
     bool (*close_requested)(void* ctx);
     void (*dialog_event)(void* ctx, uint32_t ev, uint32_t value, const uint8_t* text, size_t len, const uint8_t* text2, size_t len2, SweepUserSettings settings);
     const char* (*settings_add_shell)(void* ctx, SweepText name, SweepText executable, SweepText args);
@@ -147,6 +148,7 @@ typedef struct {
     void (*formatter_done)(void* ctx, void* job);
     // Optional; joins workspace loading before the first App callback.
     bool (*await_startup_state)(void* ctx);
+    void (*workspace_index_wake)(void* ctx);
 } SweepWindowCallbacks;
 
 typedef struct {
@@ -165,6 +167,8 @@ void sweep_window_set_chrome_palette(SweepChromePalette palette);
 void sweep_window_set_fonts(const uint8_t* family_utf8, size_t len, float editor_size, float terminal_size, float* out_ed_w, float* out_ed_h, float* out_term_w, float* out_term_h);
 void sweep_window_schedule_cursor_wake(uint32_t delay_ms);
 void sweep_window_schedule_lsp_wake(uint32_t delay_ms);
+void sweep_window_schedule_session_wake(uint32_t delay_ms);
+void sweep_window_schedule_workspace_index_wake(bool pending);
 void* sweep_window_formatter_target(void);
 void sweep_window_post_formatter_done(void* target, void* job);
 void sweep_window_toast(uint32_t kind, const uint8_t* title, size_t title_len, const uint8_t* msg, size_t msg_len);
@@ -211,8 +215,10 @@ bool sweep_write_file(const uint8_t* path_utf8, size_t path_len, const uint8_t* 
 
 // Direct process launch. On success stdout is owned by the caller (sweep_free_buffer).
 // Returns 1 for process/IO failure, 2 for timeout, 3 for oversized stdout.
+typedef bool (*SweepFormatterAuthorize)(void* context);
 int sweep_formatter_run(const char* const* argv, size_t argc, const char* cwd,
-                        const uint8_t* input, size_t input_len, uint8_t** output, size_t* output_len);
+                        const uint8_t* input, size_t input_len, uint8_t** output, size_t* output_len,
+                        SweepFormatterAuthorize authorize, void* context);
 // Per-user Lua configuration; read returns 1 (free with sweep_free_buffer), 0 if absent, or -1 on failure.
 #define SWEEP_CONFIG_MAX_BYTES (64 * 1024)
 int sweep_read_config(uint8_t** out_bytes, size_t* out_len);
@@ -220,6 +226,22 @@ int sweep_read_config(uint8_t** out_bytes, size_t* out_len);
 #define SWEEP_SESSION_MAX_BYTES (1024 * 1024)
 int sweep_read_session(uint8_t** out_bytes, size_t* out_len);
 bool sweep_write_session(const uint8_t* bytes, size_t len);
+// Exclusive per-user checkpoint ownership, released by closing the handle.
+void* sweep_lock_session(void);
+void sweep_unlock_session(void* lock);
+#define SWEEP_RECOVERY_KEY_BYTES 32
+#define SWEEP_RECOVERY_MAX_BYTES (256 * 1024 * 1024)
+int sweep_read_recovery(const uint8_t* key, uint8_t** out_bytes, size_t* out_len);
+bool sweep_write_recovery(const uint8_t* bytes, size_t len, uint8_t* out_key);
+void sweep_remove_recovery(const uint8_t* key);
+void sweep_prune_recovery(const uint8_t* keys, size_t count);
+// Per-user external tool approvals, independent of workspace files and Lua configuration.
+#define SWEEP_WORKSPACE_TRUST_MAX_BYTES (1024 * 1024)
+int sweep_read_workspace_trust(uint8_t** out_bytes, size_t* out_len);
+bool sweep_write_workspace_trust(const uint8_t* bytes, size_t len);
+// Final path: 1 if resolved, 2 if the file leaf truly does not exist, 0 otherwise.
+int sweep_final_path(const uint8_t* path_utf8, size_t path_len, bool directory,
+                     uint8_t* out_utf8, size_t cap, size_t* out_len);
 // Per-user shell profiles, independent of Lua configuration and session restore.
 #define SWEEP_SHELL_PROFILES_MAX_BYTES (512 * 1024)
 int sweep_read_shell_profiles(uint8_t** out_bytes, size_t* out_len);

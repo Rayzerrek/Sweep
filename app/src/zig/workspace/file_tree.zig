@@ -73,6 +73,7 @@ pub const FileTree = struct {
         errdefer gpa.free(full_c);
         const name_c = full_c[full_c.len - name.len ..];
         const rel_c = full_c[full_c.len - rel_path.len ..];
+        if (!is_dir) try self.flat_files.ensureUnusedCapacity(gpa, 1);
 
         try self.nodes.append(gpa, .{
             .name = name_c,
@@ -83,9 +84,7 @@ pub const FileTree = struct {
             .depth = depth,
             .parent = parent,
         });
-        if (!is_dir) {
-            try self.flat_files.append(gpa, idx);
-        }
+        if (!is_dir) self.flat_files.appendAssumeCapacity(idx);
         return idx;
     }
 

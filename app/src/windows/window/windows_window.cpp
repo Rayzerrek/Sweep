@@ -48,8 +48,11 @@ constexpr UINT_PTR kCursorTimerId = 2;
 constexpr UINT_PTR kToastTimerId = 3;
 constexpr UINT_PTR kLspWakeTimerId = 4;
 constexpr UINT_PTR kLspOutputTimerId = 5;
+constexpr UINT_PTR kGraphicsStartupTimerId = 6;
+constexpr UINT_PTR kSessionWakeTimerId = 7;
 constexpr UINT kLspOutputMessage = WM_APP + 3;
 constexpr UINT kFormatterDoneMessage = WM_APP + 4;
+constexpr UINT_PTR kWorkspaceIndexTimerId = 8;
 
 HWND mainHwnd = nullptr;
 SweepWindowCallbacks gCallbacks = {};
@@ -154,25 +157,25 @@ void drawCaptionButtons() {
             const uint32_t bg = isClose
                 ? (pressed ? 0xB12618u : 0xC42B1Cu)
                 : (pressed ? gPalette.active_tab_bg : gPalette.inactive_tab_hover_bg);
-            gRenderer.ui.drawSolid(bx, 0.0f, bx + bw, bh, bg, 255);
+            sweep_draw_rect(bx, 0.0f, bw, bh, bg, 255);
         }
         const uint32_t iconColor = (isClose && hovered) ? 0xFFFFFFu : gPalette.text_primary;
         const uint8_t iconAlpha = (isClose && hovered) ? 255 : idleAlpha;
         const float cx = bx + bw * 0.5f;
         const float cy = bh * 0.5f;
         if (i == 0) {
-            gRenderer.ui.drawLine(cx - 5.0f, cy, cx + 5.0f, cy, 1.1f, false, iconColor, iconAlpha);
+            sweep_draw_line(cx - 5.0f, cy, cx + 5.0f, cy, 1.1f, false, iconColor, iconAlpha);
         } else if (i == 1) {
             if (IsZoomed(mainHwnd)) {
                 const uint8_t backAlpha = gWindowActive ? 210 : 110;
-                gRenderer.ui.drawRounded(cx - 3.5f, cy - 5.0f, cx + 5.0f, cy + 3.5f, 1.0f, 1.1f, iconColor, backAlpha);
-                gRenderer.ui.drawRounded(cx - 5.0f, cy - 3.5f, cx + 3.5f, cy + 5.0f, 1.0f, 1.1f, iconColor, iconAlpha);
+                sweep_draw_rounded_rect(cx - 3.5f, cy - 5.0f, 8.5f, 8.5f, 1.0f, 1.1f, iconColor, backAlpha);
+                sweep_draw_rounded_rect(cx - 5.0f, cy - 3.5f, 8.5f, 8.5f, 1.0f, 1.1f, iconColor, iconAlpha);
             } else {
-                gRenderer.ui.drawRounded(cx - 4.5f, cy - 4.5f, cx + 4.5f, cy + 4.5f, 1.0f, 1.1f, iconColor, iconAlpha);
+                sweep_draw_rounded_rect(cx - 4.5f, cy - 4.5f, 9.0f, 9.0f, 1.0f, 1.1f, iconColor, iconAlpha);
             }
         } else {
-            gRenderer.ui.drawLine(cx - 4.5f, cy - 4.5f, cx + 4.5f, cy + 4.5f, 1.2f, true, iconColor, iconAlpha);
-            gRenderer.ui.drawLine(cx + 4.5f, cy - 4.5f, cx - 4.5f, cy + 4.5f, 1.2f, true, iconColor, iconAlpha);
+            sweep_draw_line(cx - 4.5f, cy - 4.5f, cx + 4.5f, cy + 4.5f, 1.2f, true, iconColor, iconAlpha);
+            sweep_draw_line(cx + 4.5f, cy - 4.5f, cx - 4.5f, cy + 4.5f, 1.2f, true, iconColor, iconAlpha);
         }
     }
 }
@@ -225,11 +228,11 @@ void drawToastOverlay() {
     const uint32_t kindColor = (gToast.kind == SWEEP_NOTICE_SUCCESS) ? 0x5FB878u :
                                (gToast.kind == SWEEP_NOTICE_WARNING) ? 0xDDB15Bu :
                                (gToast.kind == SWEEP_NOTICE_ERROR) ? 0xE06C75u : gPalette.text_muted;
-    gRenderer.ui.drawRounded(x - 3.0f, y - 2.0f, x + w + 3.0f, y + h + 4.0f, 11.0f, 0.0f, 0x000000u, static_cast<uint8_t>(28.0f * animAlpha));
-    gRenderer.ui.drawRounded(x - 1.5f, y - 0.5f, x + w + 1.5f, y + h + 2.0f, 9.5f, 0.0f, 0x000000u, static_cast<uint8_t>(48.0f * animAlpha));
-    gRenderer.ui.drawRounded(x, y, x + w, y + h, 8.0f, 0.0f, gPalette.titlebar_bg, bgA);
-    gRenderer.ui.drawRounded(x, y, x + w, y + h, 8.0f, 1.0f, gPalette.border, static_cast<uint8_t>(200.0f * animAlpha));
-    gRenderer.ui.drawRounded(x + 12.0f, y + 14.0f, x + 18.0f, y + 20.0f, 3.0f, 0.0f, kindColor, fgA);
+    sweep_draw_rounded_rect(x - 3.0f, y - 2.0f, w + 6.0f, h + 6.0f, 11.0f, 0.0f, 0x000000u, static_cast<uint8_t>(28.0f * animAlpha));
+    sweep_draw_rounded_rect(x - 1.5f, y - 0.5f, w + 3.0f, h + 2.5f, 9.5f, 0.0f, 0x000000u, static_cast<uint8_t>(48.0f * animAlpha));
+    sweep_draw_rounded_rect(x, y, w, h, 8.0f, 0.0f, gPalette.titlebar_bg, bgA);
+    sweep_draw_rounded_rect(x, y, w, h, 8.0f, 1.0f, gPalette.border, static_cast<uint8_t>(200.0f * animAlpha));
+    sweep_draw_rounded_rect(x + 12.0f, y + 14.0f, 6.0f, 6.0f, 3.0f, 0.0f, kindColor, fgA);
     if (gToast.titleLen > 0) {
         sweep_draw_text_ui(x + 26.0f, y + 8.0f, baseW - 38.0f, 18.0f, gToast.title, gToast.titleLen, 1, gPalette.text_primary, fgA);
     }
@@ -288,7 +291,7 @@ void applyDwmWindowFrame(HWND hwnd) {
             backdropOk = SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop)));
         }
     }
-    if (backdropOk && gRenderer.composition()) {
+    if (backdropOk && gRenderer.compositionVisible()) {
         COLORREF none = DWMWA_COLOR_NONE;
         DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &none, sizeof(none));
         MARGINS m = { 0, 0, 0, 0x7fff };
@@ -321,10 +324,14 @@ void renderCurrentFrame() {
     if (gCallbacks.paint) gCallbacks.paint(gCallbacks.context);
     drawCaptionButtons();
     drawToastOverlay();
+    const bool compositionVisible = gRenderer.compositionVisible();
+    const bool wasSoftware = gRenderer.usingSoftware();
     const HRESULT presentHr = gRenderer.endFrame();
     gInRenderFrame = false;
+    if (mainHwnd && compositionVisible != gRenderer.compositionVisible()) applyDwmWindowFrame(mainHwnd);
+    if (wasSoftware != gRenderer.usingSoftware() && gRenderer.usingSoftware()) sweep_window_invalidate();
     if (gAnimScheduled && !gSmokeTestMode && mainHwnd) {
-        if (gRenderer.isWarp() || presentHr == DXGI_STATUS_OCCLUDED || IsIconic(mainHwnd)) {
+        if (gRenderer.needsFrameTimer() || presentHr == DXGI_STATUS_OCCLUDED || IsIconic(mainHwnd)) {
             SetTimer(mainHwnd, kTickTimerId, 16, nullptr);
         } else {
             sweep_window_invalidate();
@@ -721,6 +728,13 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (gCallbacks.formatter_done) gCallbacks.formatter_done(gCallbacks.context, reinterpret_cast<void*>(lp));
         return 0;
     case WM_TIMER:
+        if (wp == kGraphicsStartupTimerId) {
+            if (gRenderer.finishStartup(hwnd)) {
+                KillTimer(hwnd, kGraphicsStartupTimerId);
+                sweep_window_invalidate();
+            }
+            return 0;
+        }
         if (wp == kTickTimerId) {
             KillTimer(hwnd, kTickTimerId);
             if (gAnimScheduled) sweep_window_invalidate();
@@ -729,6 +743,11 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == kCursorTimerId) {
             KillTimer(hwnd, kCursorTimerId);
             if (gCallbacks.cursor_wake) gCallbacks.cursor_wake(gCallbacks.context);
+            return 0;
+        }
+        if (wp == kSessionWakeTimerId) {
+            KillTimer(hwnd, kSessionWakeTimerId);
+            if (gCallbacks.session_wake) gCallbacks.session_wake(gCallbacks.context);
             return 0;
         }
         if (wp == kToastTimerId) {
@@ -750,6 +769,10 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             dispatchLspOutput(hwnd);
             return 0;
         }
+        if (wp == kWorkspaceIndexTimerId) {
+            if (gCallbacks.workspace_index_wake) gCallbacks.workspace_index_wake(gCallbacks.context);
+            return 0;
+        }
         break;
     case WM_CLOSE:
         if (!gStartupComplete) {
@@ -766,11 +789,14 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(hwnd, kCursorTimerId);
         KillTimer(hwnd, kToastTimerId);
         KillTimer(hwnd, kLspWakeTimerId);
+        KillTimer(hwnd, kSessionWakeTimerId);
         KillTimer(hwnd, kLspOutputTimerId);
+        KillTimer(hwnd, kGraphicsStartupTimerId);
         gLspWakeDeadline = 0;
         sweep_lsp_detach_window_internal(hwnd);
         destroyDialogs();
         sweep_pty_drain_closed();
+        KillTimer(hwnd, kWorkspaceIndexTimerId);
         gRenderer.shutdown();
         PostQuitMessage(0);
         return 0;
@@ -875,6 +901,7 @@ extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test)
 
     ShowWindow(mainHwnd, SW_SHOW);
     UpdateWindow(mainHwnd);
+    if (gRenderer.startupPending()) SetTimer(mainHwnd, kGraphicsStartupTimerId, 16, nullptr);
     if (gCloseAfterStartup) PostMessageW(mainHwnd, WM_CLOSE, 0, 0);
 
     MSG msg = {};
@@ -908,7 +935,7 @@ extern "C" void sweep_window_invalidate(void) {
 extern "C" void sweep_window_request_animation_frame(void) {
     gAnimScheduled = true;
     if (!gInRenderFrame && mainHwnd) {
-        if (gRenderer.isWarp() || IsIconic(mainHwnd)) {
+        if (gRenderer.needsFrameTimer() || IsIconic(mainHwnd)) {
             SetTimer(mainHwnd, kTickTimerId, 16, nullptr);
         } else {
             sweep_window_invalidate();
@@ -982,6 +1009,18 @@ extern "C" void sweep_window_schedule_lsp_wake(uint32_t delay_ms) {
     }
 }
 
+extern "C" void sweep_window_schedule_session_wake(uint32_t delay_ms) {
+    if (!mainHwnd) return;
+    if (delay_ms) SetTimer(mainHwnd, kSessionWakeTimerId, delay_ms, nullptr);
+    else KillTimer(mainHwnd, kSessionWakeTimerId);
+}
+
+extern "C" void sweep_window_schedule_workspace_index_wake(bool pending) {
+    if (!mainHwnd) return;
+    if (pending) SetTimer(mainHwnd, kWorkspaceIndexTimerId, 16, nullptr);
+    else KillTimer(mainHwnd, kWorkspaceIndexTimerId);
+}
+
 extern "C" void sweep_window_toast(uint32_t kind, const uint8_t* title, size_t title_len, const uint8_t* msg, size_t msg_len) {
     const double now = sweep_time_ms();
     const bool wasVisible = gToast.visible && now < gToast.expiresAt;
@@ -1026,27 +1065,33 @@ extern "C" void sweep_window_paste_clipboard(void) {
 }
 
 extern "C" void sweep_draw_rect(float x, float y, float w, float h, uint32_t rgb, uint8_t alpha) {
+    if (auto* canvas = gRenderer.canvas()) return canvas->solid(x, y, x + w, y + h, rgb, alpha);
     gRenderer.ui.drawSolid(x, y, x + w, y + h, rgb, alpha);
 }
 
 extern "C" void sweep_draw_rounded_rect(float x, float y, float w, float h, float radius, float stroke, uint32_t rgb, uint8_t alpha) {
+    if (auto* canvas = gRenderer.canvas()) return canvas->rounded(x, y, x + w, y + h, radius, stroke, rgb, alpha);
     gRenderer.ui.drawRounded(x, y, x + w, y + h, radius, stroke, rgb, alpha);
 }
 
 extern "C" void sweep_draw_rounded_gradient(float x, float y, float w, float h, float radius, uint32_t top_rgb, uint32_t bot_rgb, uint8_t alpha) {
+    if (auto* canvas = gRenderer.canvas()) return canvas->gradient(x, y, x + w, y + h, radius, top_rgb, bot_rgb, alpha);
     gRenderer.ui.drawRoundedGradient(x, y, x + w, y + h, radius, top_rgb, bot_rgb, alpha);
 }
 
 extern "C" void sweep_draw_line(float x1, float y1, float x2, float y2, float stroke, bool round_caps, uint32_t rgb, uint8_t alpha) {
+    if (auto* canvas = gRenderer.canvas()) return canvas->line(x1, y1, x2, y2, stroke, round_caps, rgb, alpha);
     gRenderer.ui.drawLine(x1, y1, x2, y2, stroke, round_caps, rgb, alpha);
 }
 
 extern "C" void sweep_draw_ellipse(float cx, float cy, float rx, float ry, float stroke, uint32_t rgb, uint8_t alpha) {
+    if (auto* canvas = gRenderer.canvas()) return canvas->ellipse(cx, cy, rx, ry, stroke, rgb, alpha);
     gRenderer.ui.drawEllipse(cx, cy, rx, ry, stroke, rgb, alpha);
 }
 
 extern "C" void sweep_draw_text_ui(float x, float y, float max_w, float h, const uint8_t* utf8, size_t len, uint32_t style_flags, uint32_t rgb, uint8_t alpha) {
     IDWriteTextFormat* fmt = gRenderer.fonts.uiFont(style_flags);
+    if (auto* canvas = gRenderer.canvas()) return canvas->text(gRenderer.fonts, fmt, x, y, max_w, h, utf8, len, true, false, rgb, alpha);
     gRenderer.ui.drawText(gRenderer.fonts, fmt, x, y, max_w, h, utf8, len, 0x100u | (style_flags & 15u), false, rgb, alpha);
 }
 
@@ -1060,6 +1105,7 @@ extern "C" float sweep_ui_code_cell_width(void) {
 
 extern "C" void sweep_draw_text_code(float x, float y, float max_w, float h, const uint8_t* utf8, size_t len, uint32_t style_flags, uint32_t rgb, uint8_t alpha, bool use_terminal_font) {
     IDWriteTextFormat* fmt = use_terminal_font ? gRenderer.fonts.terminalFont(style_flags) : gRenderer.fonts.editorFont(style_flags);
+    if (auto* canvas = gRenderer.canvas()) return canvas->text(gRenderer.fonts, fmt, x, y, max_w, h, utf8, len, false, !use_terminal_font, rgb, alpha);
     const uint32_t tag = (use_terminal_font ? 0x200u : 0x300u) | (style_flags & 3u);
     gRenderer.ui.drawText(gRenderer.fonts, fmt, x, y, max_w, h, utf8, len, tag, !use_terminal_font, rgb, alpha);
 }

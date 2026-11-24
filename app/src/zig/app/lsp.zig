@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const editor = @import("../editor/document.zig");
 const fuzzy = @import("../workspace/fuzzy.zig");
 const snippet = @import("snippet.zig");
+const trust_mod = @import("workspace_trust.zig");
 const platform_mod = if (builtin.is_test) struct {} else @import("../windows/platform.zig");
 const LspHandle = if (builtin.is_test) opaque {} else platform_mod.c.SweepLsp;
 
@@ -49,11 +50,6 @@ fn lspServerName(handle: *LspHandle, out: []u8) usize {
 fn lspPathExists(path: []const u8) bool {
     if (builtin.is_test) return false;
     return platform_mod.c.sweep_path_exists(path.ptr, path.len);
-}
-
-fn lspAbsolutePath(gpa: Allocator, path: []const u8) ![]u8 {
-    if (builtin.is_test) return gpa.dupe(u8, path);
-    return platform_mod.absolutePath(gpa, path);
 }
 
 pub const ServerKind = enum(u32) {
@@ -471,6 +467,7 @@ pub const Manager = struct {
     failure_text_len: usize = 0,
     blocked_roots: [kind_count]?[]u8 = @splat(null),
     workspace_tools: bool = true,
+    trust: ?*const trust_mod.Store = null,
     search_paths: [4096]u8 = undefined,
     search_paths_len: usize = 0,
     sessions: std.ArrayList(Session) = .empty,
@@ -549,6 +546,8 @@ pub const Manager = struct {
         if (self.def_result) |*dr| dr.deinit(gpa);
         self.def_result = null;
         self.pending_def = null;
+        self.failure = null;
+        self.failure_text_len = 0;
         for (&self.blocked_roots) |*slot| {
             if (slot.*) |path| gpa.free(path);
             slot.* = null;
@@ -873,11 +872,15 @@ pub const Manager = struct {
         const selection = doc.cursors.primarySelection();
         if (doc.cursors.items.items.len != 1 or !selection.isEmpty()) return;
         if (explicit) self.failure = null;
+        const opened = self.ensureDoc(gpa, doc, path, workspace, lang, explicit) catch |err| {
+            if (err == error.WorkspaceRestricted) return;
+            if (explicit) self.failure = lang.kind;
+            return err;
+        };
         errdefer {
             self.pending = null;
             if (explicit) self.failure = lang.kind;
         }
-        const opened = try self.ensureDoc(gpa, doc, path, workspace, lang, explicit);
         const session = self.findSession(opened.token).?;
         self.pending = .{
             .context = .{ .doc = doc, .token = opened.token, .revision = doc.table.revision, .caret = selection.head },
@@ -1453,30 +1456,24 @@ pub const Manager = struct {
     }
 
     fn ensureDoc(self: *Manager, gpa: Allocator, doc: *Document, path: []const u8, workspace: ?[]const u8, lang: Language, explicit: bool) !*OpenDoc {
+        const trust = self.trust orelse return error.WorkspaceRestricted;
+        var scratch: trust_mod.Paths = .{};
+        const granted = try trust.authorize(workspace, path, false, &scratch);
         if (self.findDoc(doc)) |opened| {
-            if (sameWorkspace(opened.workspace, workspace)) return opened;
+            if (sameWorkspace(opened.workspace, granted.folder) and std.mem.eql(u8, opened.path_lower, granted.path)) return opened;
             self.forget(gpa, doc);
         }
-        const absolute = try lspAbsolutePath(gpa, path);
-        defer gpa.free(absolute);
-        const workspace_path = if (workspace) |ws| try lspAbsolutePath(gpa, ws) else null;
-        defer if (workspace_path) |ws| gpa.free(ws);
-        const base_dir = std.fs.path.dirnameWindows(absolute) orelse return error.InvalidPath;
-        const ceiling: ?[]const u8 = if (workspace_path) |ws|
-            if (containsPath(ws, absolute)) ws else null
-        else
-            null;
-        const root = findProjectRoot(base_dir, ceiling, lang.kind);
+        const absolute = granted.path;
         const uri = try fileUri(gpa, absolute);
         errdefer gpa.free(uri);
         const path_lower = try gpa.dupe(u8, absolute);
         errdefer gpa.free(path_lower);
-        const workspace_copy = if (workspace) |ws| try gpa.dupe(u8, ws) else null;
-        errdefer if (workspace_copy) |ws| gpa.free(ws);
+        const workspace_copy = try gpa.dupe(u8, granted.folder);
+        errdefer gpa.free(workspace_copy);
         const opened = try gpa.create(OpenDoc);
         errdefer gpa.destroy(opened);
         try self.docs.ensureUnusedCapacity(gpa, 1);
-        const token = try self.ensureSession(gpa, lang.kind, root, explicit);
+        const token = try self.ensureSession(gpa, lang.kind, granted, explicit);
         opened.* = .{
             .doc = doc,
             .token = token,
@@ -1490,7 +1487,9 @@ pub const Manager = struct {
         return opened;
     }
 
-    fn ensureSession(self: *Manager, gpa: Allocator, kind: ServerKind, root: []const u8, explicit: bool) !u32 {
+    fn ensureSession(self: *Manager, gpa: Allocator, kind: ServerKind, granted: trust_mod.Authorization, explicit: bool) !u32 {
+        const base_dir = std.fs.path.dirnameWindows(granted.path) orelse return error.InvalidPath;
+        const root = findProjectRoot(base_dir, granted.folder, kind);
         for (self.sessions.items) |session| {
             if (session.kind == kind and (session.phase == .starting or session.phase == .ready) and sameRoot(session.root, root))
                 return session.token;
@@ -2002,22 +2001,13 @@ const PositionCache = struct {
     }
 };
 
-fn sameWorkspace(a: ?[]const u8, b: ?[]const u8) bool {
-    if (a) |first| {
-        return std.ascii.eqlIgnoreCase(first, b orelse return false);
-    }
-    return b == null;
+fn sameWorkspace(a: ?[]const u8, b: []const u8) bool {
+    return trust_mod.sameFolder(a orelse return false, b);
 }
 
 fn sameRoot(a: []const u8, b: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, a, "\\"), std.mem.trimEnd(u8, b, "\\"));
+    return trust_mod.sameFolder(a, b);
 }
-
-fn containsPath(root: []const u8, path: []const u8) bool {
-    const base = std.mem.trimEnd(u8, root, "\\");
-    return path.len > base.len and path[base.len] == '\\' and std.ascii.eqlIgnoreCase(base, path[0..base.len]);
-}
-
 fn hasMarker(dir: []const u8, marker: []const u8) bool {
     var buf: [4096]u8 = undefined;
     const trimmed = std.mem.trimEnd(u8, dir, "\\");
@@ -2048,18 +2038,15 @@ fn hasLanguageMarker(dir: []const u8, kind: ServerKind) bool {
     return false;
 }
 
-fn findProjectRoot(base_dir: []const u8, ceiling: ?[]const u8, kind: ServerKind) []const u8 {
+fn findProjectRoot(base_dir: []const u8, ceiling: []const u8, kind: ServerKind) []const u8 {
     var cur = base_dir;
     for (0..16) |_| {
+        if (sameRoot(cur, ceiling)) return ceiling;
+        if (!trust_mod.containsPath(ceiling, cur)) break;
         if (hasLanguageMarker(cur, kind)) return cur;
-        if (ceiling) |c| {
-            if (sameRoot(cur, c)) return c;
-        } else if (hasMarker(cur, ".git")) {
-            return cur;
-        }
         cur = std.fs.path.dirnameWindows(cur) orelse break;
     }
-    return ceiling orelse base_dir;
+    return ceiling;
 }
 
 fn fileUri(gpa: Allocator, path: []const u8) ![]u8 {
@@ -3069,4 +3056,19 @@ test "LSP diagnostics preserve explicit source and fall back to server label" {
     allocator.free(mgr.sessions.items[0].root);
     allocator.free(mgr.sessions.items[0].root_uri);
     mgr.sessions.clearRetainingCapacity();
+}
+
+test "untrusted documents cannot start automatic or explicit language server sessions" {
+    const allocator = std.testing.allocator;
+    var doc = try Document.initFromFileBytes(allocator, 1, "C:\\proj\\main.zig", "const x = 1;\n");
+    defer doc.deinit(allocator);
+    const trust: trust_mod.Store = .{};
+    var mgr: Manager = .{ .trust = &trust };
+    defer mgr.deinit(allocator);
+
+    mgr.activate(allocator, &doc, "C:\\proj");
+    try mgr.requestExplicit(allocator, &doc, "C:\\proj");
+    try std.testing.expectEqual(@as(u32, 0), mgr.token);
+    try std.testing.expectEqual(@as(usize, 0), mgr.sessions.items.len);
+    try std.testing.expect(mgr.takeFailure() == null);
 }

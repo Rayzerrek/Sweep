@@ -179,7 +179,8 @@ struct AttributeList {
     }
 };
 
-bool launch(const char* const* argv, size_t argc, const char* cwd, Pipe& input, Pipe& output, Handle& process, Handle& job) {
+bool launch(const char* const* argv, size_t argc, const char* cwd, Pipe& input, Pipe& output, Handle& process, Handle& job,
+            SweepFormatterAuthorize authorize, void* context) {
     wchar_t executable[kCommandChars];
     wchar_t wide[kCommandChars];
     CommandLine command;
@@ -217,6 +218,7 @@ bool launch(const char* const* argv, size_t argc, const char* cwd, Pipe& input, 
     startup.lpAttributeList = attributes.list;
     PROCESS_INFORMATION info = {};
     const DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW;
+    if (!authorize(context)) return false;
     if (!CreateProcessW(executable, command.finish(), nullptr, nullptr, TRUE, flags, nullptr,
         cwd ? wide : nullptr, &startup.StartupInfo, &info)) return false;
     process.value = info.hProcess;
@@ -308,11 +310,12 @@ int pump(Pipe& writer, Pipe& reader, Handle& process, const uint8_t* input, size
 } // namespace
 
 extern "C" int sweep_formatter_run(const char* const* argv, size_t argc, const char* cwd,
-    const uint8_t* input, size_t input_len, uint8_t** output, size_t* output_len) {
+    const uint8_t* input, size_t input_len, uint8_t** output, size_t* output_len,
+    SweepFormatterAuthorize authorize, void* context) {
     if (!output || !output_len) return kFailure;
     *output = nullptr;
     *output_len = 0;
-    if (!argv || !argc || (!input && input_len)) return kFailure;
+    if (!argv || !argc || (!input && input_len) || !authorize) return kFailure;
 
     // Destruction closes the job first, then settles pipe I/O before freeing its buffers.
     OutputBuffer collected;
@@ -321,7 +324,7 @@ extern "C" int sweep_formatter_run(const char* const* argv, size_t argc, const c
     Handle process;
     Handle job;
     const ULONGLONG deadline = GetTickCount64() + kTimeoutMs;
-    if (!launch(argv, argc, cwd, writer, reader, process, job)) return kFailure;
+    if (!launch(argv, argc, cwd, writer, reader, process, job, authorize, context)) return kFailure;
     const int result = pump(writer, reader, process, input, input_len, collected, deadline);
     if (result == kSuccess) {
         *output = collected.bytes;

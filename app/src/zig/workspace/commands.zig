@@ -56,6 +56,9 @@ pub const CommandId = enum(u32) {
     theme_light = 58,
     copy_line_up = 59,
     format_document = 60,
+    trust_workspace = 61,
+    revoke_workspace_trust = 62,
+    workspace_trust_status = 63,
 };
 
 pub const CommandDef = struct {
@@ -119,6 +122,9 @@ pub const catalog = [_]CommandDef{
     .{ .id = .next_problem, .label = "LSP: Next Problem", .shortcut = "F8" },
     .{ .id = .prev_problem, .label = "LSP: Previous Problem", .shortcut = "Shift+F8" },
     .{ .id = .restart_lsp, .label = "LSP: Restart Language Servers", .shortcut = "" },
+    .{ .id = .trust_workspace, .label = "Workspace: Trust Folder", .shortcut = "" },
+    .{ .id = .revoke_workspace_trust, .label = "Workspace: Revoke Folder Trust", .shortcut = "" },
+    .{ .id = .workspace_trust_status, .label = "Workspace: Show Trust Status", .shortcut = "" },
     .{ .id = .toggle_line_ending, .label = "File: Toggle Line Endings (LF / CRLF)", .shortcut = "" },
 };
 

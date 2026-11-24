@@ -21,6 +21,14 @@ pub const TextEdit = struct { start: usize, end: usize, text: []const u8 };
 pub const PrimarySelection = struct { anchor: usize, head: usize };
 
 pub const Document = struct {
+    pub const Digest = [64]u8;
+    pub const RecoveryKey = [32]u8;
+    pub const View = struct {
+        caret: usize,
+        scroll_x: ?f32,
+        scroll_y: ?f32,
+    };
+
     id: u32,
     table: PieceTable,
     cursors: CursorSet,
@@ -40,6 +48,11 @@ pub const Document = struct {
     insert_spaces: bool,
     auto_closing_brackets: bool,
     auto_indent: bool,
+    disk_digest: ?Digest = null,
+    recovery_key: ?RecoveryKey = null,
+    recovery_revision: u64 = 0,
+    deferred_view: ?View = null,
+    pending_view: ?View = null,
 
     pub fn initEmpty(gpa: std.mem.Allocator, id: u32, name: []const u8) !Document {
         const display = try gpa.dupe(u8, name);
@@ -132,6 +145,12 @@ pub const Document = struct {
 
     pub fn markSaved(self: *Document) void {
         self.history.markSaved();
+    }
+
+    /// A restored snapshot has no undo history, but still represents unsaved edits.
+    pub fn markRecovered(self: *Document) void {
+        self.history.current_seq = self.history.next_seq;
+        self.history.next_seq += 1;
     }
 
     pub fn setFilePath(self: *Document, gpa: std.mem.Allocator, new_path: []const u8) !void {
