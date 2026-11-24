@@ -146,11 +146,8 @@ pub fn build(b: *std.Build) void {
         "windowscodecs",
         "uuid",
         "advapi32",
-        "bcrypt",
-        "userenv",
         "shell32",
         "comctl32",
-        "gdiplus",
         "uxtheme",
     }) |lib| {
         app_module.linkSystemLibrary(lib, .{ .use_pkg_config = .no });

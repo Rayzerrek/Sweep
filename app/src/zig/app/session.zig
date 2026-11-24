@@ -30,9 +30,8 @@ pub fn load(gpa: Allocator) !?std.json.Parsed(Session) {
 }
 
 pub fn save(gpa: Allocator, state: Session) !void {
-    var output: Output = .init(gpa);
-    defer output.bytes.deinit();
-    const bytes = try output.encode(state);
+    const bytes = try encode(gpa, state);
+    defer gpa.free(bytes);
     if (!platform.c.sweep_write_session(bytes.ptr, bytes.len)) return error.SessionWriteFailed;
 }
 
@@ -80,43 +79,15 @@ fn checkAbsolutePath(path: []const u8) !void {
     }
 }
 
-const Output = struct {
-    bytes: std.Io.Writer.Allocating,
-    write_error: error{ SessionTooLarge, OutOfMemory } = error.SessionTooLarge,
-
-    fn init(gpa: Allocator) Output {
-        var self: Output = .{ .bytes = .init(gpa) };
-        self.bytes.writer.vtable = &.{ .drain = drain, .rebase = rebase, .flush = std.Io.Writer.noopFlush };
-        return self;
+fn encode(gpa: Allocator, state: Session) ![]u8 {
+    try validate(state);
+    const bytes = try std.json.Stringify.valueAlloc(gpa, Stored{ .version = schema_version, .session = state }, .{});
+    if (bytes.len > max_bytes) {
+        gpa.free(bytes);
+        return error.SessionTooLarge;
     }
-
-    fn encode(self: *Output, state: Session) ![]const u8 {
-        try validate(state);
-        std.json.Stringify.value(Stored{ .version = schema_version, .session = state }, .{}, &self.bytes.writer) catch
-            return self.write_error;
-        return self.bytes.written();
-    }
-
-    fn grow(writer: *std.Io.Writer, extra: usize) std.Io.Writer.Error!void {
-        if (extra > max_bytes - writer.end) return error.WriteFailed;
-        const bytes: *std.Io.Writer.Allocating = @fieldParentPtr("writer", writer);
-        const self: *Output = @fieldParentPtr("bytes", bytes);
-        const capacity = @min(max_bytes, std.ArrayList(u8).growCapacity(writer.end + extra));
-        bytes.ensureTotalCapacityPrecise(capacity) catch {
-            self.write_error = error.OutOfMemory;
-            return error.WriteFailed;
-        };
-    }
-
-    fn drain(writer: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-        try grow(writer, std.Io.Writer.countSplat(data, splat));
-        return writer.writeSplat(data, splat);
-    }
-
-    fn rebase(writer: *std.Io.Writer, _: usize, extra: usize) std.Io.Writer.Error!void {
-        try grow(writer, extra);
-    }
-};
+    return bytes;
+}
 
 test "session round trip owns its paths and rejects invalid state" {
     const gpa = std.testing.allocator;
@@ -125,14 +96,17 @@ test "session round trip owns its paths and rejects invalid state" {
         .tabs = &.{ .{ .path = "C:\\work\\résumé.zig", .caret = 1234 }, .{ .path = "\\\\server\\share\\notes.txt", .caret = 0 } },
         .active = 1,
     };
-    var output: Output = .init(gpa);
-    defer output.bytes.deinit();
-    const parsed = try decode(gpa, try output.encode(state));
+    const encoded = try encode(gpa, state);
+    defer gpa.free(encoded);
+    const parsed = try decode(gpa, encoded);
     defer parsed.deinit();
-    @memset(output.bytes.written(), 0);
+    @memset(encoded, 0);
     try std.testing.expectEqualDeep(state, parsed.value);
     try std.testing.expectError(error.UnsupportedSessionVersion, decode(gpa, "{\"version\":2,\"session\":{}}"));
     try std.testing.expectError(error.InvalidPath, decode(gpa, "{\"version\":1,\"session\":{\"folder\":\"C:work\"}}"));
     try std.testing.expectError(error.InvalidSession, decode(gpa, "{\"version\":1,\"session\":{\"active\":0}}"));
-    try std.testing.expectError(error.WriteFailed, output.bytes.writer.splatByteAll(' ', max_bytes));
+    var big_path: [32000]u8 = @splat('a');
+    big_path[0..3].* = "C:\\".*;
+    const oversized_tabs: [40]Tab = @splat(.{ .path = &big_path, .caret = 0 });
+    try std.testing.expectError(error.SessionTooLarge, encode(gpa, .{ .tabs = &oversized_tabs }));
 }

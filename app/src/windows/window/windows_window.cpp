@@ -79,7 +79,13 @@ int gPressedCaptionBtn = -1;
 bool gClientPointerDown = false;
 bool gTrackingLeave = false;
 bool gWindowActive = true;
+bool gStartupComplete = false;
+bool gAnimationsEnabled = true;
 uint32_t gActiveCursorKind = SWEEP_CURSOR_ARROW;
+HCURSOR gCursors[5] = {};
+wchar_t gConfiguredFontFamily[128] = L"Cascadia Code";
+float gConfiguredEdSize = 14.0f;
+float gConfiguredTermSize = 13.0f;
 
 struct ToastState {
     bool visible = false;
@@ -92,33 +98,25 @@ struct ToastState {
     double expiresAt = 0.0;
 } gToast;
 
-float cubicBezier(float x1, float y1, float x2, float y2, float t) {
+float easeOutStrong(float t) {
     if (t <= 0.0f) return 0.0f;
     if (t >= 1.0f) return 1.0f;
-    const float cx = 3.0f * x1;
-    const float bx = 3.0f * (x2 - x1) - cx;
-    const float ax = 1.0f - cx - bx;
-    const float cy = 3.0f * y1;
-    const float by = 3.0f * (y2 - y1) - cy;
-    const float ay = 1.0f - cy - by;
-    float u = t;
-    for (int i = 0; i < 5; ++i) {
-        const float x = ((ax * u + bx) * u + cx) * u - t;
-        const float dx = (3.0f * ax * u + 2.0f * bx) * u + cx;
-        if (fabsf(dx) < 1e-5f) break;
-        u = fminf(1.0f, fmaxf(0.0f, u - x / dx));
-    }
-    return ((ay * u + by) * u + cy) * u;
+    const float inv = 1.0f - t;
+    return 1.0f - inv * inv * inv * inv;
 }
 
-float easeOutStrong(float t) {
-    return cubicBezier(0.23f, 1.0f, 0.32f, 1.0f, t);
-}
-
-bool animationsEnabledInternal() {
+void refreshAnimationsEnabled() {
     BOOL enabled = TRUE;
     SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0);
-    return enabled != FALSE;
+    gAnimationsEnabled = enabled != FALSE;
+}
+
+void initCachedCursors() {
+    gCursors[SWEEP_CURSOR_ARROW] = LoadCursorW(nullptr, IDC_ARROW);
+    gCursors[SWEEP_CURSOR_IBEAM] = LoadCursorW(nullptr, IDC_IBEAM);
+    gCursors[SWEEP_CURSOR_HAND] = LoadCursorW(nullptr, IDC_HAND);
+    gCursors[SWEEP_CURSOR_SIZE_WE] = LoadCursorW(nullptr, IDC_SIZEWE);
+    gCursors[SWEEP_CURSOR_SIZE_NS] = LoadCursorW(nullptr, IDC_SIZENS);
 }
 
 uint32_t currentMods() {
@@ -188,7 +186,7 @@ void drawToastOverlay() {
     float animAlpha = 1.0f;
     float yOffset = 0.0f;
     float cardScale = 1.0f;
-    const bool animEnabled = animationsEnabledInternal();
+    const bool animEnabled = gAnimationsEnabled;
     const float enterT = static_cast<float>((now - gToast.createdAt) / 220.0);
     const float remain = static_cast<float>(gToast.expiresAt - now);
     if (enterT < 1.0f) {
@@ -231,10 +229,10 @@ void drawToastOverlay() {
     gRenderer.ui.drawRounded(x, y, x + w, y + h, 8.0f, 1.0f, gPalette.border, static_cast<uint8_t>(200.0f * animAlpha));
     gRenderer.ui.drawRounded(x + 12.0f, y + 14.0f, x + 18.0f, y + 20.0f, 3.0f, 0.0f, kindColor, fgA);
     if (gToast.titleLen > 0) {
-        sweep_draw_text_ui(x + 26.0f, y + 8.0f, fmaxf(1.0f, w - 38.0f), 18.0f, gToast.title, gToast.titleLen, 1, gPalette.text_primary, fgA);
+        sweep_draw_text_ui(x + 26.0f, y + 8.0f, baseW - 38.0f, 18.0f, gToast.title, gToast.titleLen, 1, gPalette.text_primary, fgA);
     }
     if (gToast.msgLen > 0) {
-        sweep_draw_text_ui(x + 26.0f, y + 28.0f, fmaxf(1.0f, w - 38.0f), 20.0f, gToast.msg, gToast.msgLen, 4, gPalette.text_muted, fgA);
+        sweep_draw_text_ui(x + 26.0f, y + 28.0f, baseW - 38.0f, 20.0f, gToast.msg, gToast.msgLen, 4, gPalette.text_muted, fgA);
     }
 }
 
@@ -302,15 +300,8 @@ void applyDwmWindowFrame(HWND hwnd) {
 }
 
 void updateCursorShape() {
-    LPCWSTR id = IDC_ARROW;
-    switch (gActiveCursorKind) {
-    case SWEEP_CURSOR_IBEAM: id = IDC_IBEAM; break;
-    case SWEEP_CURSOR_HAND: id = IDC_HAND; break;
-    case SWEEP_CURSOR_SIZE_WE: id = IDC_SIZEWE; break;
-    case SWEEP_CURSOR_SIZE_NS: id = IDC_SIZENS; break;
-    default: id = IDC_ARROW; break;
-    }
-    SetCursor(LoadCursorW(nullptr, id));
+    const uint32_t kind = gActiveCursorKind < ARRAYSIZE(gCursors) ? gActiveCursorKind : SWEEP_CURSOR_ARROW;
+    SetCursor(gCursors[kind] ? gCursors[kind] : LoadCursorW(nullptr, IDC_ARROW));
 }
 
 void renderCurrentFrame() {
@@ -502,7 +493,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             gClientH = static_cast<float>(ph) / scale;
             if (gRenderer.ready()) {
                 gRenderer.resize(pw, ph, gDpi);
-                if (gCallbacks.resize) {
+                if (gStartupComplete && gCallbacks.resize) {
                     gCallbacks.resize(gCallbacks.context, gClientW, gClientH, gDpi, gEditorCellW, gEditorCellH, gTermCellW, gTermCellH);
                 }
             }
@@ -511,6 +502,11 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_SETTINGCHANGE:
+        if (wp == SPI_SETCLIENTAREAANIMATION || wp == 0) {
+            refreshAnimationsEnabled();
+        }
+        break;
     case WM_DPICHANGED: {
         gDpi = static_cast<float>(HIWORD(wp));
         auto* suggested = reinterpret_cast<const RECT*>(lp);
@@ -698,16 +694,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         DragFinish(drop);
         return 0;
     }
-    case WM_APP_PTY_OUTPUT: {
-        const uint32_t token = static_cast<uint32_t>(wp);
-        const uint8_t* bytes = nullptr;
-        size_t len = 0;
-        if (sweep_pty_borrow_output_internal(token, &bytes, &len)) {
-            if (gCallbacks.pty_output) gCallbacks.pty_output(gCallbacks.context, token, bytes, len);
-            sweep_pty_ack_output_internal(token);
-        }
+    case WM_APP_PTY_OUTPUT:
+        sweep_pty_drain_output_internal(static_cast<uint32_t>(wp), gCallbacks.context, gCallbacks.pty_output);
         return 0;
-    }
     case WM_APP_PTY_STARTED: {
         const uint32_t token = static_cast<uint32_t>(wp);
         if (sweep_pty_finish_start_internal(token) && gCallbacks.pty_started) {
@@ -809,6 +798,9 @@ extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test)
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     gCallbacks = callbacks;
     gSmokeTestMode = smoke_test;
+    gStartupComplete = false;
+    refreshAnimationsEnabled();
+    initCachedCursors();
 
     const HINSTANCE inst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc = {};
@@ -817,7 +809,7 @@ extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test)
     wc.lpfnWndProc = mainWndProc;
     wc.hInstance = inst;
     wc.lpszClassName = L"SweepMainWindow";
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hCursor = gCursors[SWEEP_CURSOR_ARROW];
     wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     RegisterClassExW(&wc);
 
@@ -841,7 +833,7 @@ extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test)
         return static_cast<int>(hr);
     }
 
-    gRenderer.fonts.setCodeFonts(L"Cascadia Code", 14.0f, 13.0f, gEditorCellW, gEditorCellH, gTermCellW, gTermCellH);
+    gRenderer.fonts.setCodeFonts(gConfiguredFontFamily, gConfiguredEdSize, gConfiguredTermSize, gEditorCellW, gEditorCellH, gTermCellW, gTermCellH);
     applyDwmWindowFrame(mainHwnd);
     initializeDialogs(mainHwnd, callbacks);
 
@@ -850,6 +842,7 @@ extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test)
     const float scale = gDpi / 96.0f;
     gClientW = static_cast<float>(cr.right) / scale;
     gClientH = static_cast<float>(cr.bottom) / scale;
+    gStartupComplete = true;
     if (gCallbacks.resize) {
         gCallbacks.resize(gCallbacks.context, gClientW, gClientH, gDpi, gEditorCellW, gEditorCellH, gTermCellW, gTermCellH);
     }
@@ -926,6 +919,12 @@ extern "C" void sweep_window_set_fonts(const uint8_t* family_utf8, size_t len, f
         int n = MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(family_utf8), static_cast<int>(len), wfam, ARRAYSIZE(wfam) - 1);
         if (n > 0) wfam[n] = 0;
     }
+    wcsncpy(gConfiguredFontFamily, wfam, ARRAYSIZE(gConfiguredFontFamily) - 1);
+    gConfiguredFontFamily[ARRAYSIZE(gConfiguredFontFamily) - 1] = 0;
+    gConfiguredEdSize = editor_size;
+    gConfiguredTermSize = terminal_size;
+    if (!gRenderer.ready()) return;
+
     gRenderer.ui.clearGlyphCache();
     gRenderer.fonts.setCodeFonts(wfam, editor_size, terminal_size, gEditorCellW, gEditorCellH, gTermCellW, gTermCellH);
     if (out_ed_w) *out_ed_w = gEditorCellW;
@@ -984,7 +983,7 @@ extern "C" void sweep_window_set_caption_drag_region(float drag_start_x_dip, flo
 }
 
 extern "C" bool sweep_animations_enabled(void) {
-    return animationsEnabledInternal();
+    return gAnimationsEnabled;
 }
 
 extern "C" void sweep_window_paste_clipboard(void) {
@@ -1024,15 +1023,7 @@ extern "C" void sweep_draw_text_ui(float x, float y, float max_w, float h, const
 }
 
 extern "C" float sweep_measure_text_ui(const uint8_t* utf8, size_t len, uint32_t style_flags) {
-    if (!utf8 || len == 0) return 0.0f;
-    IDWriteTextFormat* fmt = gRenderer.fonts.uiFont(style_flags);
-    if (!fmt) return 0.0f;
-    D2D1_RECT_F ink = {};
-    SweepComPtr<IDWriteTextLayout> layout;
-    if (FAILED(gRenderer.fonts.measureText(fmt, utf8, len, false, 4096.0f, 32.0f, ink, layout)) || !layout) return 0.0f;
-    DWRITE_TEXT_METRICS tm = {};
-    if (FAILED(layout->GetMetrics(&tm))) return 0.0f;
-    return tm.widthIncludingTrailingWhitespace;
+    return gRenderer.fonts.measureUiWidth(style_flags, utf8, len);
 }
 
 extern "C" float sweep_ui_code_cell_width(void) {

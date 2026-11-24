@@ -40,6 +40,7 @@ bool wideToUtf8(const wchar_t* wide, uint8_t* out, size_t cap, size_t* out_len) 
 }
 
 constexpr size_t kUserPathChars = 32768;
+constexpr wchar_t kConfigFile[] = L"\\config.lua";
 constexpr wchar_t kSessionFile[] = L"\\session.json";
 constexpr wchar_t kShellProfilesFile[] = L"\\shell-profiles.json";
 constexpr wchar_t kTempSuffix[] = L".tmp";
@@ -298,6 +299,10 @@ static bool writeUserFile(const wchar_t* name, size_t nameChars, size_t maxBytes
     return false;
 }
 
+extern "C" int sweep_read_config(uint8_t** out_bytes, size_t* out_len) {
+    return readUserFile(kConfigFile, ARRAYSIZE(kConfigFile), SWEEP_CONFIG_MAX_BYTES, out_bytes, out_len);
+}
+
 extern "C" int sweep_read_session(uint8_t** out_bytes, size_t* out_len) {
     return readUserFile(kSessionFile, ARRAYSIZE(kSessionFile), SWEEP_SESSION_MAX_BYTES, out_bytes, out_len);
 }
@@ -434,36 +439,63 @@ extern "C" bool sweep_list_dir(const uint8_t* dir_utf8, size_t dir_len, SweepDir
 
     size_t cap = 32;
     size_t count = 0;
-    SweepDirEntry* list = static_cast<SweepDirEntry*>(calloc(cap, sizeof(SweepDirEntry)));
-    if (!list) {
+    auto* list = static_cast<SweepDirEntry*>(calloc(cap, sizeof(SweepDirEntry)));
+    size_t slabCap = 1024;
+    size_t slabUsed = 0;
+    auto* slab = static_cast<uint8_t*>(malloc(slabCap));
+    if (!list || !slab) {
+        free(list);
+        free(slab);
         FindClose(h);
         return false;
     }
 
     do {
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        const int bytes = WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, nullptr, 0, nullptr, nullptr);
+        if (bytes <= 1) continue;
         if (count == cap) {
             cap *= 2;
-            SweepDirEntry* grown = static_cast<SweepDirEntry*>(realloc(list, cap * sizeof(SweepDirEntry)));
+            auto* grown = static_cast<SweepDirEntry*>(realloc(list, cap * sizeof(SweepDirEntry)));
             if (!grown) {
-                sweep_free_dir_entries(list, count);
+                free(slab);
+                free(list);
                 FindClose(h);
                 return false;
             }
             list = grown;
         }
-        int bytes = WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, nullptr, 0, nullptr, nullptr);
-        if (bytes <= 1) continue;
-        uint8_t* name = static_cast<uint8_t*>(malloc(static_cast<size_t>(bytes)));
-        if (!name) continue;
-        WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, reinterpret_cast<char*>(name), bytes, nullptr, nullptr);
-        list[count].name = name;
+        const size_t need = static_cast<size_t>(bytes);
+        if (slabUsed + need > slabCap) {
+            size_t nextCap = slabCap * 2;
+            while (nextCap < slabUsed + need) nextCap *= 2;
+            auto* grownSlab = static_cast<uint8_t*>(realloc(slab, nextCap));
+            if (!grownSlab) {
+                free(slab);
+                free(list);
+                FindClose(h);
+                return false;
+            }
+            slab = grownSlab;
+            slabCap = nextCap;
+        }
+        WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, reinterpret_cast<char*>(slab + slabUsed), bytes, nullptr, nullptr);
+        list[count].name = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(slabUsed));
         list[count].name_len = static_cast<size_t>(bytes - 1);
         list[count].is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        slabUsed += need;
         count++;
     } while (FindNextFileW(h, &fd));
 
     FindClose(h);
+    if (count == 0) {
+        free(slab);
+        free(list);
+        return true;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        list[i].name = slab + reinterpret_cast<uintptr_t>(list[i].name);
+    }
     *out_entries = list;
     *out_count = count;
     return true;
@@ -471,9 +503,7 @@ extern "C" bool sweep_list_dir(const uint8_t* dir_utf8, size_t dir_len, SweepDir
 
 extern "C" void sweep_free_dir_entries(SweepDirEntry* entries, size_t count) {
     if (!entries) return;
-    for (size_t i = 0; i < count; ++i) {
-        free(entries[i].name);
-    }
+    if (count > 0) free(entries[0].name);
     free(entries);
 }
 
@@ -484,23 +514,32 @@ extern "C" bool sweep_current_dir(uint8_t* out_utf8, size_t cap, size_t* out_len
     return wideToUtf8(wdir, out_utf8, cap, out_len);
 }
 
+namespace {
+
+INIT_ONCE gArgsOnce = INIT_ONCE_STATIC_INIT;
+LPWSTR* gCachedArgv = nullptr;
+int gCachedArgc = 0;
+
+BOOL CALLBACK initArgsCallback(PINIT_ONCE, PVOID, PVOID*) {
+    gCachedArgv = CommandLineToArgvW(GetCommandLineW(), &gCachedArgc);
+    return TRUE;
+}
+
+void ensureCachedArgs() {
+    InitOnceExecuteOnce(&gArgsOnce, initArgsCallback, nullptr, nullptr);
+}
+
+} // namespace
+
 extern "C" size_t sweep_get_args_count(void) {
-    int argc = 0;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (argv) LocalFree(argv);
-    return argc > 0 ? static_cast<size_t>(argc) : 0;
+    ensureCachedArgs();
+    return gCachedArgc > 0 ? static_cast<size_t>(gCachedArgc) : 0;
 }
 
 extern "C" bool sweep_get_arg(size_t index, uint8_t* out_utf8, size_t cap, size_t* out_len) {
-    int argc = 0;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (!argv) return false;
-    bool ok = false;
-    if (index < static_cast<size_t>(argc)) {
-        ok = wideToUtf8(argv[index], out_utf8, cap, out_len);
-    }
-    LocalFree(argv);
-    return ok;
+    ensureCachedArgs();
+    if (!gCachedArgv || index >= static_cast<size_t>(gCachedArgc)) return false;
+    return wideToUtf8(gCachedArgv[index], out_utf8, cap, out_len);
 }
 
 extern "C" bool sweep_open_file_dialog(uint8_t* out_utf8, size_t capacity, size_t* out_len) {

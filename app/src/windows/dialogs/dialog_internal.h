@@ -1,7 +1,6 @@
 #pragma once
 #include "windows_dialog.h"
 #include <commctrl.h>
-#include <gdiplus.h>
 
 namespace sweep::dialog {
 
@@ -58,7 +57,6 @@ struct DialogState {
     HWND previousFocus = nullptr;
     HWND lastDialogFocus = nullptr;
     HWND hoveredControl = nullptr;
-    ULONG_PTR gdiplusToken = 0;
     SweepWindowCallbacks callbacks = {};
 
     uint32_t kind = 0;

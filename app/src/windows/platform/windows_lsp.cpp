@@ -1,6 +1,5 @@
 #include "sweep_platform.h"
 #include <windows.h>
-#include <bcrypt.h>
 #include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -998,22 +997,28 @@ bool ensureDirectory(const wchar_t* path) {
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+static void hashWorkspacePath(const uint8_t* data, size_t len, uint8_t (&out)[16]) {
+    uint64_t h1 = 14695981039346656037ULL;
+    uint64_t h2 = 0x9e3779b97f4a7c15ULL;
+    for (size_t i = 0; i < len; ++i) {
+        h1 = (h1 ^ data[i]) * 1099511628211ULL;
+        h2 = (h2 ^ static_cast<uint8_t>(data[i] + i)) * 0xbf58476d1ce4e5b9ULL;
+    }
+    memcpy(out, &h1, 8);
+    memcpy(out + 8, &h2, 8);
+}
+
 bool appendJavaData(CommandLine& command, const LaunchEnvironment& env, SweepLsp* server, wchar_t* path) {
     const wchar_t* local = env.get(L"LOCALAPPDATA");
     if (!local) return false;
     const size_t len = wcslen(local);
     constexpr wchar_t base[] = L"Sweep";
     constexpr wchar_t storage[] = L"\\jdtls";
-    uint8_t hash[32];
+    uint8_t hash[16];
     if (!absolutePath(local, len) || len + ARRAYSIZE(base) + ARRAYSIZE(storage) + sizeof(hash) * 2 + 2 >= kCommandChars) {
         return false;
     }
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0))) return false;
-    const NTSTATUS result = BCryptHash(alg, nullptr, 0, reinterpret_cast<uint8_t*>(server + 1),
-        static_cast<ULONG>(server->rootLen), hash, sizeof(hash));
-    BCryptCloseAlgorithmProvider(alg, 0);
-    if (!BCRYPT_SUCCESS(result)) return false;
+    hashWorkspacePath(reinterpret_cast<const uint8_t*>(server + 1), server->rootLen, hash);
 
     wchar_t* out = copyPath(path, local, len);
     if (!separator(out[-1])) *out++ = L'\\';

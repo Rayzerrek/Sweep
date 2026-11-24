@@ -109,6 +109,7 @@ pub const App = struct {
     tree: FileTree,
     settings: Settings,
     ghostty: ?ghostty_api.Api,
+    ghostty_attempted: bool = false,
     shell_catalog: ?shell_profiles.Catalog = null,
     custom_shells: custom_shell.List = .{},
     ui_shells: shell_settings.Store = .{},
@@ -231,7 +232,8 @@ pub const App = struct {
             .panes = panes,
             .tree = FileTree.init(),
             .settings = .{},
-            .ghostty = ghostty_api.Api.load() catch null,
+            .ghostty = null,
+            .ghostty_attempted = false,
         };
         self.sidebar_anim_width = if (self.settings.show_sidebar) self.settings.sidebar_width else 0;
         return self;
@@ -276,8 +278,28 @@ pub const App = struct {
         self.gpa.destroy(self);
     }
 
+    fn ensureGhostty(self: *App) ?*const ghostty_api.Api {
+        if (!self.ghostty_attempted) {
+            self.ghostty_attempted = true;
+            self.ghostty = ghostty_api.Api.load() catch null;
+        }
+        return if (self.ghostty) |*api| api else null;
+    }
+
+    fn loadConfig(gpa: std.mem.Allocator) !config_mod.Config {
+        var ptr: [*c]u8 = null;
+        var len: usize = 0;
+        switch (platform.c.sweep_read_config(&ptr, &len)) {
+            0 => return .{},
+            1 => {},
+            else => return error.ConfigReadFailed,
+        }
+        defer platform.c.sweep_free_buffer(ptr);
+        return try config_mod.parseBytes(gpa, ptr[0..len]);
+    }
+
     pub fn run(self: *App, smoke_test: bool) !i32 {
-        const cfg = if (smoke_test) config_mod.Config{} else config_mod.load(self.gpa) catch blk: {
+        const cfg = if (smoke_test) config_mod.Config{} else loadConfig(self.gpa) catch blk: {
             self.config_failed = true;
             break :blk config_mod.Config{};
         };
@@ -303,7 +325,7 @@ pub const App = struct {
         }
         if (smoke_test) {
             // Exercise libghostty-vt symbol loading and VT parsing deterministically in CI.
-            if (self.ghostty) |api| {
+            if (self.ensureGhostty()) |api| {
                 var term_handle: ghostty_api.c.GhosttyTerminal = null;
                 if (api.terminal_new(null, &term_handle, 80, 24) == ghostty_api.c.GHOSTTY_SUCCESS and term_handle != null) {
                     const sample = "sweep smoke ok\r\n";
@@ -339,6 +361,7 @@ pub const App = struct {
         };
 
         self.syncPlatformThemeAndMetrics();
+        self.applyFontSettings();
         const code = platform.c.sweep_window_run(callbacks, smoke_test);
         return code;
     }
@@ -421,7 +444,7 @@ pub const App = struct {
         doc.auto_indent = self.settings.auto_indent;
         try self.docs.append(self.gpa, doc);
         self.assignDocToFocusedEditorPane(doc.id);
-        self.updateWindowTitle();
+        if (!self.initial_layout_pending) self.updateWindowTitle();
         return doc;
     }
 
@@ -432,8 +455,10 @@ pub const App = struct {
                 if (std.ascii.eqlIgnoreCase(p, path)) {
                     self.sidebar_focused = false;
                     self.assignDocToFocusedEditorPane(d.id);
-                    self.updateWindowTitle();
-                    platform.c.sweep_window_invalidate();
+                    if (!self.initial_layout_pending) {
+                        self.updateWindowTitle();
+                        platform.c.sweep_window_invalidate();
+                    }
                     return;
                 }
             }
@@ -467,9 +492,11 @@ pub const App = struct {
 
         self.sidebar_focused = false;
         self.assignDocToFocusedEditorPane(doc.id);
-        self.updateWindowTitle();
-        self.resetCursorBlink();
-        platform.c.sweep_window_invalidate();
+        if (!self.initial_layout_pending) {
+            self.updateWindowTitle();
+            self.resetCursorBlink();
+            platform.c.sweep_window_invalidate();
+        }
     }
 
     fn openFolder(self: *App, dir_path: []const u8) !void {
@@ -552,15 +579,28 @@ pub const App = struct {
         std.mem.sort([]const u8, dirs.items, {}, Less.cmp);
         std.mem.sort([]const u8, files.items, {}, Less.cmp);
 
+        var full_buf: [4096]u8 = undefined;
+        const need_sep = abs_dir.len > 0 and abs_dir[abs_dir.len - 1] != '\\' and abs_dir[abs_dir.len - 1] != '/';
+        const full_prefix_len = abs_dir.len + @as(usize, @intFromBool(need_sep));
+        if (full_prefix_len >= full_buf.len) return;
+        @memcpy(full_buf[0..abs_dir.len], abs_dir);
+        if (need_sep) full_buf[abs_dir.len] = '\\';
+
+        var rel_buf: [4096]u8 = undefined;
+        const rel_prefix_len = if (rel_prefix.len == 0) 0 else rel_prefix.len + 1;
+        if (rel_prefix.len > 0) {
+            if (rel_prefix_len >= rel_buf.len) return;
+            @memcpy(rel_buf[0..rel_prefix.len], rel_prefix);
+            rel_buf[rel_prefix.len] = '\\';
+        }
+
         for (dirs.items) |name| {
             if (self.tree.nodes.items.len > 4000) return;
-            const full = try std.fs.path.join(self.gpa, &.{ abs_dir, name });
-            defer self.gpa.free(full);
-            const rel = if (rel_prefix.len == 0)
-                try self.gpa.dupe(u8, name)
-            else
-                try std.fs.path.join(self.gpa, &.{ rel_prefix, name });
-            defer self.gpa.free(rel);
+            if (full_prefix_len + name.len > full_buf.len or rel_prefix_len + name.len > rel_buf.len) continue;
+            @memcpy(full_buf[full_prefix_len .. full_prefix_len + name.len], name);
+            const full = full_buf[0 .. full_prefix_len + name.len];
+            @memcpy(rel_buf[rel_prefix_len .. rel_prefix_len + name.len], name);
+            const rel = rel_buf[0 .. rel_prefix_len + name.len];
             const idx = try self.tree.addNode(self.gpa, name, full, rel, true, depth, parent);
             if (depth < 8) {
                 try self.walkDirectory(full, rel, depth + 1, idx);
@@ -569,13 +609,11 @@ pub const App = struct {
 
         for (files.items) |name| {
             if (self.tree.nodes.items.len > 4000) return;
-            const full = try std.fs.path.join(self.gpa, &.{ abs_dir, name });
-            defer self.gpa.free(full);
-            const rel = if (rel_prefix.len == 0)
-                try self.gpa.dupe(u8, name)
-            else
-                try std.fs.path.join(self.gpa, &.{ rel_prefix, name });
-            defer self.gpa.free(rel);
+            if (full_prefix_len + name.len > full_buf.len or rel_prefix_len + name.len > rel_buf.len) continue;
+            @memcpy(full_buf[full_prefix_len .. full_prefix_len + name.len], name);
+            const full = full_buf[0 .. full_prefix_len + name.len];
+            @memcpy(rel_buf[rel_prefix_len .. rel_prefix_len + name.len], name);
+            const rel = rel_buf[0 .. rel_prefix_len + name.len];
             _ = try self.tree.addNode(self.gpa, name, full, rel, false, depth, parent);
         }
     }
@@ -940,14 +978,14 @@ pub const App = struct {
     }
 
     fn defaultShell(self: *App) ?shell_profiles.Profile {
-        return self.shellCatalog().default() orelse if (self.visible_shells_len == 0)
+        return shell_profiles.Catalog.resolveDefault(self.customProfiles()) orelse if (self.visible_shells_len == 0)
             null
         else
             .{ .custom = self.visible_shells[0] };
     }
 
     fn spawnTerminal(self: *App, profile: shell_profiles.Profile) !void {
-        const api_ptr = if (self.ghostty) |*api| api else {
+        const api_ptr = self.ensureGhostty() orelse {
             self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Terminal unavailable", "ghostty-vt.dll could not be loaded");
             return;
         };
@@ -3546,7 +3584,7 @@ pub const App = struct {
                 // Batch contiguous same-style ASCII runs while preserving exact grid placement for wide/Unicode cells.
                 var c_idx: usize = 0;
                 while (c_idx < row_cells.len) {
-                    const cell = row_cells[c_idx];
+                    const cell = &row_cells[c_idx];
                     if (cell.wide == 2 or cell.text_len == 0) {
                         c_idx += 1;
                         continue;
@@ -3567,11 +3605,11 @@ pub const App = struct {
                     self.line_buf.clearRetainingCapacity();
                     var run_end = c_idx;
                     while (run_end < row_cells.len) {
-                        const rc = row_cells[run_end];
+                        const rc = &row_cells[run_end];
                         if (rc.wide != 0 or rc.fg != cell.fg or rc.bold != cell.bold or rc.italic != cell.italic or rc.underline != cell.underline) break;
                         if (rc.text_len == 0) {
                             if (run_end + 1 < row_cells.len) {
-                                const nxt = row_cells[run_end + 1];
+                                const nxt = &row_cells[run_end + 1];
                                 const nxt_txt = if (nxt.text_len > 0) term.cellText(nxt) else "";
                                 if (nxt.wide == 0 and nxt_txt.len == 1 and nxt_txt[0] < 0x80 and
                                     nxt.fg == cell.fg and nxt.bold == cell.bold and nxt.italic == cell.italic and nxt.underline == cell.underline)
@@ -3669,19 +3707,12 @@ pub const App = struct {
         self.term_cell_h = th;
         if (self.initial_layout_pending) {
             self.initial_layout_pending = false;
-            const defaults: Settings = .{};
-            if (self.settings.editor_font_size != defaults.editor_font_size or
-                self.settings.terminal_font_size != defaults.terminal_font_size or
-                !std.mem.eql(u8, self.settings.fontFamilySlice(), defaults.fontFamilySlice()))
-            {
-                self.applyFontSettings();
-            } else {
-                self.layoutWorkspace();
-            }
+            self.layoutWorkspace();
             if (self.panes.focusedLeaf()) |pane| {
                 for (self.docs.items) |doc| self.ensureCaretVisible(doc, pane);
             }
             self.updateWindowTitle();
+            self.resetCursorBlink();
             if (self.config_failed) self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Lua configuration ignored", "Check %LOCALAPPDATA%\\Sweep\\config.lua.");
             if (!self.ui_shells.writable) {
                 self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Saved shell profiles could not be loaded", "Check %LOCALAPPDATA%\\Sweep\\shell-profiles.json.");

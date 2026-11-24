@@ -14,6 +14,12 @@ constexpr size_t shellPathCapacity = 4096;
 constexpr wchar_t shellSettingsKey[] = L"Software\\Sweep";
 constexpr wchar_t shellDefaultValue[] = L"DefaultTerminalProfile";
 wchar_t shellPaths[SWEEP_SHELL_COUNT][shellPathCapacity];
+uint8_t shellProbed[SWEEP_SHELL_COUNT];
+bool pathScanned = false;
+bool defaultLoaded = false;
+uint32_t cachedDefaultProfile = SWEEP_SHELL_AUTO;
+uint8_t cachedCustomName[SWEEP_SHELL_NAME_BYTES];
+size_t cachedCustomLen = 0;
 
 int shellTextToWide(SweepText text, wchar_t* out, int capacity) {
     if (text.length == 0 || text.length >= static_cast<size_t>(capacity) ||
@@ -42,94 +48,141 @@ bool findShell(wchar_t (&out)[shellPathCapacity], const wchar_t* dir, size_t len
     return false;
 }
 
-uint32_t detectShells() {
-    wchar_t dir[shellPathCapacity];
-    const UINT systemLen = GetSystemDirectoryW(dir, ARRAYSIZE(dir));
-    if (systemLen && systemLen < ARRAYSIZE(dir)) {
-        findShell(shellPaths[SWEEP_SHELL_WINDOWS_POWERSHELL], dir, systemLen, L"WindowsPowerShell\\v1.0\\powershell.exe");
-        findShell(shellPaths[SWEEP_SHELL_CMD], dir, systemLen, L"cmd.exe");
-        // The inbox wsl.exe can exist even with no registered distribution.
-        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Lxss",
-                         L"DefaultDistribution", RRF_RT_REG_SZ, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
-            findShell(shellPaths[SWEEP_SHELL_WSL], dir, systemLen, L"wsl.exe");
-        }
-    }
-    const HKEY hives[] = {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
-    for (HKEY hive : hives) {
-        DWORD bytes = sizeof(dir);
-        if (RegGetValueW(hive, L"Software\\GitForWindows", L"InstallPath", RRF_RT_REG_SZ,
-                         nullptr, dir, &bytes) == ERROR_SUCCESS &&
-            findShell(shellPaths[SWEEP_SHELL_GIT_BASH], dir, wcslen(dir), L"bin\\bash.exe")) break;
-    }
-    const wchar_t* locations[] = {L"ProgramFiles", L"ProgramFiles(x86)", L"LOCALAPPDATA"};
-    for (const wchar_t* env : locations) {
-        const DWORD len = GetEnvironmentVariableW(env, dir, ARRAYSIZE(dir));
-        if (len && len < ARRAYSIZE(dir)) {
-            findShell(shellPaths[SWEEP_SHELL_PWSH], dir, len, L"PowerShell\\7\\pwsh.exe");
-            findShell(shellPaths[SWEEP_SHELL_GIT_BASH], dir, len, L"Git\\bin\\bash.exe");
-            if (wcscmp(env, L"LOCALAPPDATA") == 0) {
-                findShell(shellPaths[SWEEP_SHELL_GIT_BASH], dir, len, L"Programs\\Git\\bin\\bash.exe");
-            }
-        }
-    }
+void scanPathForShells() {
+    if (pathScanned) return;
+    pathScanned = true;
     // Do not search the workspace/current directory or relative PATH entries.
     wchar_t path[32768];
+    wchar_t dir[shellPathCapacity];
     const DWORD pathLen = GetEnvironmentVariableW(L"PATH", path, ARRAYSIZE(path));
-    if (pathLen && pathLen < ARRAYSIZE(path) &&
-        (!shellPaths[SWEEP_SHELL_PWSH][0] || !shellPaths[SWEEP_SHELL_GIT_BASH][0])) {
-        for (const wchar_t* start = path; *start;) {
-            const wchar_t* end = wcschr(start, L';');
-            if (!end) end = path + pathLen;
-            const wchar_t* dirStart = start;
-            const wchar_t* dirEnd = end;
-            if (dirEnd - dirStart >= 2 && *dirStart == L'"' && dirEnd[-1] == L'"') {
-                ++dirStart;
-                --dirEnd;
+    if (!pathLen || pathLen >= ARRAYSIZE(path)) return;
+    for (const wchar_t* start = path; *start;) {
+        const wchar_t* end = wcschr(start, L';');
+        if (!end) end = path + pathLen;
+        const wchar_t* dirStart = start;
+        const wchar_t* dirEnd = end;
+        if (dirEnd - dirStart >= 2 && *dirStart == L'"' && dirEnd[-1] == L'"') {
+            ++dirStart;
+            --dirEnd;
+        }
+        const size_t len = static_cast<size_t>(dirEnd - dirStart);
+        findShell(shellPaths[SWEEP_SHELL_PWSH], dirStart, len, L"pwsh.exe");
+        if (!shellPaths[SWEEP_SHELL_GIT_BASH][0] && len > 4 &&
+            (_wcsnicmp(dirEnd - 4, L"\\cmd", 4) == 0 || _wcsnicmp(dirEnd - 4, L"\\bin", 4) == 0)) {
+            dir[0] = 0;
+            if (findShell(dir, dirStart, len - 4, L"cmd\\git.exe")) {
+                findShell(shellPaths[SWEEP_SHELL_GIT_BASH], dirStart, len - 4, L"bin\\bash.exe");
             }
-            const size_t len = static_cast<size_t>(dirEnd - dirStart);
-            findShell(shellPaths[SWEEP_SHELL_PWSH], dirStart, len, L"pwsh.exe");
-            if (!shellPaths[SWEEP_SHELL_GIT_BASH][0] && len > 4 &&
-                (_wcsnicmp(dirEnd - 4, L"\\cmd", 4) == 0 || _wcsnicmp(dirEnd - 4, L"\\bin", 4) == 0)) {
-                dir[0] = 0;
-                if (findShell(dir, dirStart, len - 4, L"cmd\\git.exe")) {
-                    findShell(shellPaths[SWEEP_SHELL_GIT_BASH], dirStart, len - 4, L"bin\\bash.exe");
+        }
+        if ((shellPaths[SWEEP_SHELL_PWSH][0] && shellPaths[SWEEP_SHELL_GIT_BASH][0]) || !*end) break;
+        start = end + 1;
+    }
+}
+
+void probeShell(uint32_t id) {
+    if (id == 0 || id >= SWEEP_SHELL_COUNT || shellProbed[id]) return;
+    shellProbed[id] = 1;
+    wchar_t dir[shellPathCapacity];
+    switch (id) {
+    case SWEEP_SHELL_WINDOWS_POWERSHELL:
+    case SWEEP_SHELL_CMD:
+    case SWEEP_SHELL_WSL: {
+        const UINT systemLen = GetSystemDirectoryW(dir, ARRAYSIZE(dir));
+        if (!systemLen || systemLen >= ARRAYSIZE(dir)) break;
+        if (id == SWEEP_SHELL_WINDOWS_POWERSHELL) {
+            findShell(shellPaths[id], dir, systemLen, L"WindowsPowerShell\\v1.0\\powershell.exe");
+        } else if (id == SWEEP_SHELL_CMD) {
+            findShell(shellPaths[id], dir, systemLen, L"cmd.exe");
+        } else {
+            // The inbox wsl.exe can exist even with no registered distribution.
+            if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Lxss",
+                             L"DefaultDistribution", RRF_RT_REG_SZ, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+                findShell(shellPaths[id], dir, systemLen, L"wsl.exe");
+            }
+        }
+        break;
+    }
+    case SWEEP_SHELL_PWSH: {
+        const wchar_t* locations[] = {L"ProgramFiles", L"ProgramFiles(x86)", L"LOCALAPPDATA"};
+        for (const wchar_t* env : locations) {
+            const DWORD len = GetEnvironmentVariableW(env, dir, ARRAYSIZE(dir));
+            if (len && len < ARRAYSIZE(dir) &&
+                findShell(shellPaths[id], dir, len, L"PowerShell\\7\\pwsh.exe")) {
+                break;
+            }
+        }
+        if (!shellPaths[id][0]) scanPathForShells();
+        break;
+    }
+    case SWEEP_SHELL_GIT_BASH: {
+        const HKEY hives[] = {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        for (HKEY hive : hives) {
+            DWORD bytes = sizeof(dir);
+            if (RegGetValueW(hive, L"Software\\GitForWindows", L"InstallPath", RRF_RT_REG_SZ,
+                             nullptr, dir, &bytes) == ERROR_SUCCESS &&
+                findShell(shellPaths[id], dir, wcslen(dir), L"bin\\bash.exe")) {
+                break;
+            }
+        }
+        if (!shellPaths[id][0]) {
+            const wchar_t* locations[] = {L"ProgramFiles", L"ProgramFiles(x86)", L"LOCALAPPDATA"};
+            for (const wchar_t* env : locations) {
+                const DWORD len = GetEnvironmentVariableW(env, dir, ARRAYSIZE(dir));
+                if (len && len < ARRAYSIZE(dir)) {
+                    if (findShell(shellPaths[id], dir, len, L"Git\\bin\\bash.exe")) break;
+                    if (wcscmp(env, L"LOCALAPPDATA") == 0 &&
+                        findShell(shellPaths[id], dir, len, L"Programs\\Git\\bin\\bash.exe")) break;
                 }
             }
-            if ((shellPaths[SWEEP_SHELL_PWSH][0] && shellPaths[SWEEP_SHELL_GIT_BASH][0]) || !*end) break;
-            start = end + 1;
         }
+        if (!shellPaths[id][0]) scanPathForShells();
+        break;
     }
-    uint32_t mask = 0;
-    for (uint32_t id = 1; id < SWEEP_SHELL_COUNT; ++id) {
-        if (shellPaths[id][0]) mask |= 1u << id;
+    default:
+        break;
     }
-    return mask;
 }
 
 } // namespace
 
+extern "C" bool sweep_shell_available(uint32_t profile) {
+    if (profile == 0 || profile >= SWEEP_SHELL_COUNT) return false;
+    probeShell(profile);
+    return shellPaths[profile][0] != 0;
+}
+
 extern "C" uint32_t sweep_shell_profiles(void) {
-    static uint32_t profiles = 0;
-    if (!profiles) profiles = detectShells() | (1u << SWEEP_SHELL_AUTO);
-    return profiles & ~(1u << SWEEP_SHELL_AUTO);
+    uint32_t mask = 0;
+    for (uint32_t id = 1; id < SWEEP_SHELL_COUNT; ++id) {
+        if (sweep_shell_available(id)) mask |= 1u << id;
+    }
+    return mask;
 }
 
 extern "C" uint32_t sweep_shell_default(uint8_t* custom_name, size_t* custom_len) {
-    *custom_len = 0;
-    DWORD profile = 0;
-    DWORD bytes = sizeof(profile);
-    if (RegGetValueW(HKEY_CURRENT_USER, shellSettingsKey, shellDefaultValue, RRF_RT_REG_DWORD,
-                     nullptr, &profile, &bytes) == ERROR_SUCCESS) return profile;
-
-    wchar_t name[SWEEP_SHELL_NAME_BYTES + 1];
-    bytes = sizeof(name);
-    if (RegGetValueW(HKEY_CURRENT_USER, shellSettingsKey, shellDefaultValue, RRF_RT_REG_SZ,
-                     nullptr, name, &bytes) == ERROR_SUCCESS && bytes > sizeof(wchar_t)) {
-        const int len = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, static_cast<int>(wcslen(name)),
-            reinterpret_cast<char*>(custom_name), SWEEP_SHELL_NAME_BYTES, nullptr, nullptr);
-        *custom_len = static_cast<size_t>(len);
+    if (!defaultLoaded) {
+        defaultLoaded = true;
+        cachedDefaultProfile = SWEEP_SHELL_AUTO;
+        cachedCustomLen = 0;
+        DWORD profile = 0;
+        DWORD bytes = sizeof(profile);
+        if (RegGetValueW(HKEY_CURRENT_USER, shellSettingsKey, shellDefaultValue, RRF_RT_REG_DWORD,
+                         nullptr, &profile, &bytes) == ERROR_SUCCESS) {
+            cachedDefaultProfile = profile;
+        } else {
+            wchar_t name[SWEEP_SHELL_NAME_BYTES + 1];
+            bytes = sizeof(name);
+            if (RegGetValueW(HKEY_CURRENT_USER, shellSettingsKey, shellDefaultValue, RRF_RT_REG_SZ,
+                             nullptr, name, &bytes) == ERROR_SUCCESS && bytes > sizeof(wchar_t)) {
+                const int len = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, static_cast<int>(wcslen(name)),
+                    reinterpret_cast<char*>(cachedCustomName), SWEEP_SHELL_NAME_BYTES, nullptr, nullptr);
+                if (len > 0) cachedCustomLen = static_cast<size_t>(len);
+            }
+        }
     }
-    return SWEEP_SHELL_AUTO;
+    if (cachedCustomLen > 0) memcpy(custom_name, cachedCustomName, cachedCustomLen);
+    *custom_len = cachedCustomLen;
+    return cachedDefaultProfile;
 }
 
 extern "C" bool sweep_shell_set_default(uint32_t profile, SweepText custom_name) {
@@ -137,16 +190,30 @@ extern "C" bool sweep_shell_set_default(uint32_t profile, SweepText custom_name)
         if (profile != SWEEP_SHELL_AUTO) return false;
         wchar_t name[SWEEP_SHELL_NAME_BYTES + 1];
         const int len = shellTextToWide(custom_name, name, ARRAYSIZE(name));
-        return len && RegSetKeyValueW(HKEY_CURRENT_USER, shellSettingsKey, shellDefaultValue,
-            REG_SZ, name, static_cast<DWORD>((len + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+        if (!len || RegSetKeyValueW(HKEY_CURRENT_USER, shellSettingsKey, shellDefaultValue,
+            REG_SZ, name, static_cast<DWORD>((len + 1) * sizeof(wchar_t))) != ERROR_SUCCESS) {
+            return false;
+        }
+        defaultLoaded = true;
+        cachedDefaultProfile = SWEEP_SHELL_AUTO;
+        const size_t copyLen = custom_name.length < SWEEP_SHELL_NAME_BYTES ? custom_name.length : SWEEP_SHELL_NAME_BYTES;
+        memcpy(cachedCustomName, custom_name.bytes, copyLen);
+        cachedCustomLen = copyLen;
+        return true;
     }
     if (profile >= SWEEP_SHELL_COUNT) return false;
     const DWORD value = profile;
-    return RegSetKeyValueW(HKEY_CURRENT_USER, shellSettingsKey, shellDefaultValue,
-                           REG_DWORD, &value, sizeof(value)) == ERROR_SUCCESS;
+    if (RegSetKeyValueW(HKEY_CURRENT_USER, shellSettingsKey, shellDefaultValue,
+                        REG_DWORD, &value, sizeof(value)) != ERROR_SUCCESS) {
+        return false;
+    }
+    defaultLoaded = true;
+    cachedDefaultProfile = profile;
+    cachedCustomLen = 0;
+    return true;
 }
 
-struct InputRing {
+struct RingBuffer {
     uint8_t data[262144];
     size_t head = 0;
     size_t tail = 0;
@@ -155,12 +222,20 @@ struct InputRing {
     bool push(const uint8_t* bytes, size_t len) {
         if (len == 0) return true;
         if (len > sizeof(data) - count) return false;
-        const size_t first = len < sizeof(data) - tail ? len : sizeof(data) - tail;
-        memcpy(data + tail, bytes, first);
-        if (first != len) memcpy(data, bytes + first, len - first);
-        tail = (tail + len) % sizeof(data);
-        count += len;
+        (void)pushPartial(bytes, len);
         return true;
+    }
+
+    size_t pushPartial(const uint8_t* bytes, size_t len) {
+        const size_t space = sizeof(data) - count;
+        const size_t give = len < space ? len : space;
+        if (give == 0) return 0;
+        const size_t first = give < sizeof(data) - tail ? give : sizeof(data) - tail;
+        memcpy(data + tail, bytes, first);
+        if (first != give) memcpy(data, bytes + first, give - first);
+        tail = (tail + give) % sizeof(data);
+        count += give;
+        return give;
     }
 
     size_t pop(uint8_t* out, size_t max_len) {
@@ -183,21 +258,21 @@ struct SweepPty {
     HANDLE output;
     HANDLE process;
     HANDLE job;
-    HANDLE launcher;
+    PTP_WORK launchWork;
     HANDLE reader;
     HANDLE writer;
-    HANDLE exitWatcher;
-    HANDLE outputConsumed;
+    PTP_WAIT exitWait;
+    HANDLE outputSpace;
     HANDLE inputReady;
     HPCON console;
     COORD initialSize;
     COORD desiredSize; // Protected by inputLock; only the writer resizes the console.
     CRITICAL_SECTION inputLock;
-    InputRing inputQueue;
-    uint8_t outputBuffer[65536];
-    DWORD outputLength;
+    CRITICAL_SECTION outputLock;
+    RingBuffer inputQueue;
+    RingBuffer outputQueue;
     volatile LONG stopping;
-    volatile LONG outputPending;
+    bool outputScheduled;
 };
 
 struct PtyLaunch {
@@ -236,16 +311,34 @@ static SweepPty* findSession(uint32_t token) {
 
 static DWORD WINAPI readPtyOutput(void* ctx) {
     auto* s = static_cast<SweepPty*>(ctx);
+    uint8_t chunk[32768];
     for (;;) {
         DWORD len = 0;
-        if (!ReadFile(s->output, s->outputBuffer, sizeof(s->outputBuffer), &len, nullptr) || len == 0) {
-            break;
+        if (!ReadFile(s->output, chunk, sizeof(chunk), &len, nullptr) || len == 0) break;
+        size_t offset = 0;
+        while (offset < len) {
+            if (InterlockedCompareExchange(&s->stopping, 0, 0)) return 0;
+            bool shouldPost = false;
+            EnterCriticalSection(&s->outputLock);
+            const size_t pushed = s->outputQueue.pushPartial(chunk + offset, len - offset);
+            if (pushed > 0 && !s->outputScheduled) {
+                s->outputScheduled = true;
+                shouldPost = true;
+            }
+            LeaveCriticalSection(&s->outputLock);
+            if (shouldPost) {
+                if (!PostMessageW(s->window, WM_APP_PTY_OUTPUT, s->token, 0)) {
+                    EnterCriticalSection(&s->outputLock);
+                    s->outputScheduled = false;
+                    LeaveCriticalSection(&s->outputLock);
+                    return 0;
+                }
+            }
+            offset += pushed;
+            if (offset < len) {
+                if (WaitForSingleObject(s->outputSpace, INFINITE) != WAIT_OBJECT_0) return 0;
+            }
         }
-        if (InterlockedCompareExchange(&s->stopping, 0, 0)) continue;
-        s->outputLength = len;
-        InterlockedExchange(&s->outputPending, 1);
-        if (!PostMessageW(s->window, WM_APP_PTY_OUTPUT, s->token, 0)) break;
-        if (WaitForSingleObject(s->outputConsumed, INFINITE) != WAIT_OBJECT_0) break;
     }
     return 0;
 }
@@ -276,14 +369,13 @@ static DWORD WINAPI writePtyInput(void* ctx) {
     }
 }
 
-static DWORD WINAPI watchProcessExit(void* ctx) {
+static VOID CALLBACK watchProcessExit(PTP_CALLBACK_INSTANCE, void* ctx, PTP_WAIT, TP_WAIT_RESULT) {
     auto* s = static_cast<SweepPty*>(ctx);
-    if (WaitForSingleObject(s->process, INFINITE) == WAIT_OBJECT_0 && !InterlockedCompareExchange(&s->stopping, 0, 0)) {
+    if (!InterlockedCompareExchange(&s->stopping, 0, 0)) {
         DWORD code = 0;
         GetExitCodeProcess(s->process, &code);
         PostMessageW(s->window, WM_APP_PTY_EXITED, s->token, code);
     }
-    return 0;
 }
 
 static void joinPipeWorker(HANDLE thread) {
@@ -298,11 +390,12 @@ static void joinPipeWorker(HANDLE thread) {
 
 static void destroyDetachedPty(SweepPty* s) {
     if (!s) return;
-    if (s->launcher) {
-        WaitForSingleObject(s->launcher, INFINITE);
-        CloseHandle(s->launcher);
+    if (s->launchWork) {
+        WaitForThreadpoolWorkCallbacks(s->launchWork, FALSE);
+        CloseThreadpoolWork(s->launchWork);
+        s->launchWork = nullptr;
     }
-    if (s->outputConsumed) SetEvent(s->outputConsumed);
+    if (s->outputSpace) SetEvent(s->outputSpace);
     if (s->inputReady) SetEvent(s->inputReady);
 
     if (s->job) TerminateJobObject(s->job, 0);
@@ -312,26 +405,28 @@ static void destroyDetachedPty(SweepPty* s) {
     joinPipeWorker(s->reader);
     if (s->input) CloseHandle(s->input);
     if (s->output) CloseHandle(s->output);
-    if (s->exitWatcher) {
-        WaitForSingleObject(s->exitWatcher, INFINITE);
-        CloseHandle(s->exitWatcher);
+    if (s->exitWait) {
+        SetThreadpoolWait(s->exitWait, nullptr, nullptr);
+        WaitForThreadpoolWaitCallbacks(s->exitWait, TRUE);
+        CloseThreadpoolWait(s->exitWait);
     }
     if (s->process) CloseHandle(s->process);
     if (s->job) CloseHandle(s->job);
-    if (s->outputConsumed) CloseHandle(s->outputConsumed);
+    if (s->outputSpace) CloseHandle(s->outputSpace);
     if (s->inputReady) CloseHandle(s->inputReady);
+    DeleteCriticalSection(&s->outputLock);
     DeleteCriticalSection(&s->inputLock);
     free(s);
 }
 
-static DWORD WINAPI reaperWorker(void*) {
+static void reapDetachedQueue() {
     for (;;) {
         AcquireSRWLockExclusive(&closingLock);
         if (!closingHead) {
             closingRunning--;
             WakeAllConditionVariable(&closingChanged);
             ReleaseSRWLockExclusive(&closingLock);
-            return 0;
+            return;
         }
         SweepPty* s = closingHead;
         closingHead = s->next;
@@ -347,6 +442,10 @@ static DWORD WINAPI reaperWorker(void*) {
     }
 }
 
+static VOID CALLBACK reaperCallback(PTP_CALLBACK_INSTANCE, void*) {
+    reapDetachedQueue();
+}
+
 static DWORD prepareLaunch(PtyLaunch& request, uint32_t profile, SweepText custom_executable,
                            SweepText custom_args, const uint8_t* cwd_utf8, size_t cwd_len) {
     wchar_t (&customPath)[shellPathCapacity] = request.customPath;
@@ -357,7 +456,7 @@ static DWORD prepareLaunch(PtyLaunch& request, uint32_t profile, SweepText custo
             wcschr(customPath, L'"') || _wcsicmp(customPath + len - 4, L".exe") != 0) return ERROR_INVALID_PARAMETER;
         executable = customPath;
     } else {
-        if (profile >= SWEEP_SHELL_COUNT || !(sweep_shell_profiles() & (1u << profile))) return ERROR_FILE_NOT_FOUND;
+        if (!sweep_shell_available(profile)) return ERROR_FILE_NOT_FOUND;
         executable = shellPaths[profile];
     }
     const wchar_t* args = profile == SWEEP_SHELL_GIT_BASH ? L" --login -i" : L"";
@@ -389,7 +488,7 @@ static DWORD startPty(SweepPty* s, PtyLaunch& request) {
     LPPROC_THREAD_ATTRIBUTE_LIST attrList = nullptr;
 
     if (InterlockedCompareExchange(&s->stopping, 0, 0)) return ERROR_CANCELLED;
-    if (!err && (!CreatePipe(&inputRead, &s->input, nullptr, 0) || !CreatePipe(&s->output, &outputWrite, nullptr, sizeof(s->outputBuffer)))) {
+    if (!err && (!CreatePipe(&inputRead, &s->input, nullptr, 0) || !CreatePipe(&s->output, &outputWrite, nullptr, 65536))) {
         err = GetLastError();
     }
     if (!err) {
@@ -447,8 +546,9 @@ static DWORD startPty(SweepPty* s, PtyLaunch& request) {
         } else {
             s->process = pi.hProcess;
             CloseHandle(pi.hThread);
-            s->exitWatcher = CreateThread(nullptr, 0, watchProcessExit, s, 0, nullptr);
-            if (!s->exitWatcher) err = GetLastError();
+            s->exitWait = CreateThreadpoolWait(watchProcessExit, s, nullptr);
+            if (!s->exitWait) err = GetLastError();
+            else SetThreadpoolWait(s->exitWait, s->process, nullptr);
         }
     }
 
@@ -460,16 +560,14 @@ static DWORD startPty(SweepPty* s, PtyLaunch& request) {
     return err;
 }
 
-static DWORD WINAPI launchPty(void* ctx) {
+static VOID CALLBACK launchPtyCallback(PTP_CALLBACK_INSTANCE, void* ctx, PTP_WORK) {
     auto* request = static_cast<PtyLaunch*>(ctx);
     SweepPty* s = request->pty;
     const DWORD err = startPty(s, *request);
     free(request);
     if (!InterlockedCompareExchange(&s->stopping, 0, 0)) {
-        // No session accesses after posting: the window can release launcher immediately.
         PostMessageW(s->window, WM_APP_PTY_STARTED, s->token, err);
     }
-    return 0;
 }
 
 extern "C" int sweep_pty_open(
@@ -496,16 +594,17 @@ extern "C" int sweep_pty_open(
     s->window = sweep_native_window();
     s->initialSize = s->desiredSize = COORD{static_cast<SHORT>(cols), static_cast<SHORT>(rows)};
     InitializeCriticalSection(&s->inputLock);
-    s->outputConsumed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!s->outputConsumed) err = GetLastError();
+    InitializeCriticalSection(&s->outputLock);
+    s->outputSpace = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!s->outputSpace) err = GetLastError();
     if (!err) {
         s->inputReady = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!s->inputReady) err = GetLastError();
     }
     if (!err) {
         request->pty = s;
-        s->launcher = CreateThread(nullptr, 0, launchPty, request, 0, nullptr);
-        if (!s->launcher) err = GetLastError();
+        s->launchWork = CreateThreadpoolWork(launchPtyCallback, request, nullptr);
+        if (!s->launchWork) err = GetLastError();
     }
     if (err) {
         free(request);
@@ -515,6 +614,7 @@ extern "C" int sweep_pty_open(
     s->next = sessions;
     sessions = s;
     *out_pty = s;
+    SubmitThreadpoolWork(s->launchWork);
     return 0;
 }
 
@@ -540,6 +640,7 @@ extern "C" bool sweep_pty_resize(SweepPty* pty, uint16_t cols, uint16_t rows) {
 extern "C" void sweep_pty_close(SweepPty* pty) {
     if (!pty) return;
     InterlockedExchange(&pty->stopping, 1);
+    if (pty->outputSpace) SetEvent(pty->outputSpace);
 
     SweepPty** link = &sessions;
     while (*link) {
@@ -559,17 +660,15 @@ extern "C" void sweep_pty_close(SweepPty* pty) {
 
     bool reapHere = false;
     if (closingRunning < maxReapers) {
-        const HANDLE thread = CreateThread(nullptr, 0, reaperWorker, nullptr, 0, nullptr);
-        if (thread) {
+        if (TrySubmitThreadpoolCallback(reaperCallback, nullptr, nullptr)) {
             ++closingRunning;
-            CloseHandle(thread);
         } else if (closingRunning == 0) {
             ++closingRunning;
             reapHere = true;
         }
     }
     ReleaseSRWLockExclusive(&closingLock);
-    if (reapHere) reaperWorker(nullptr);
+    if (reapHere) reapDetachedQueue();
 }
 
 extern "C" void sweep_pty_drain_closed(void) {
@@ -582,25 +681,43 @@ extern "C" void sweep_pty_drain_closed(void) {
 
 bool sweep_pty_finish_start_internal(uint32_t token) {
     SweepPty* s = findSession(token);
-    if (!s || !s->launcher) return false;
-    if (WaitForSingleObject(s->launcher, 0) == WAIT_OBJECT_0) {
-        CloseHandle(s->launcher);
-        s->launcher = nullptr;
+    if (!s || !s->launchWork) return false;
+    WaitForThreadpoolWorkCallbacks(s->launchWork, FALSE);
+    CloseThreadpoolWork(s->launchWork);
+    s->launchWork = nullptr;
+    return true;
+}
+
+void sweep_pty_drain_output_internal(uint32_t token, void* ctx, void (*on_output)(void*, uint32_t, const uint8_t*, size_t)) {
+    SweepPty* s = findSession(token);
+    if (!s || InterlockedCompareExchange(&s->stopping, 0, 0)) return;
+    uint8_t chunk[65536];
+    size_t totalDrained = 0;
+    constexpr size_t kTurnBudget = 262144;
+    for (;;) {
+        EnterCriticalSection(&s->outputLock);
+        const size_t remain = kTurnBudget - totalDrained;
+        const size_t maxTake = sizeof(chunk) < remain ? sizeof(chunk) : remain;
+        const size_t len = maxTake > 0 ? s->outputQueue.pop(chunk, maxTake) : 0;
+        const bool hasMore = s->outputQueue.count > 0;
+        if (len == 0 && !hasMore) {
+            s->outputScheduled = false;
+            LeaveCriticalSection(&s->outputLock);
+            return;
+        }
+        if (len == 0 && hasMore) {
+            LeaveCriticalSection(&s->outputLock);
+            if (!PostMessageW(s->window, WM_APP_PTY_OUTPUT, token, 0)) {
+                EnterCriticalSection(&s->outputLock);
+                s->outputScheduled = false;
+                LeaveCriticalSection(&s->outputLock);
+            }
+            return;
+        }
+        LeaveCriticalSection(&s->outputLock);
+        SetEvent(s->outputSpace);
+        if (on_output) on_output(ctx, token, chunk, len);
+        if (findSession(token) != s || InterlockedCompareExchange(&s->stopping, 0, 0)) return;
+        totalDrained += len;
     }
-    return true;
-}
-
-bool sweep_pty_borrow_output_internal(uint32_t token, const uint8_t** bytes, size_t* len) {
-    SweepPty* s = findSession(token);
-    if (!s || !InterlockedCompareExchange(&s->outputPending, 0, 0)) return false;
-    *bytes = s->outputBuffer;
-    *len = s->outputLength;
-    return true;
-}
-
-void sweep_pty_ack_output_internal(uint32_t token) {
-    SweepPty* s = findSession(token);
-    if (!s) return;
-    InterlockedExchange(&s->outputPending, 0);
-    SetEvent(s->outputConsumed);
 }

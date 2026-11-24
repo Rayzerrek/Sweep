@@ -206,6 +206,9 @@ bool sweep_write_file(const uint8_t* path_utf8, size_t path_len, const uint8_t* 
 // Returns 1 for process/IO failure, 2 for timeout, 3 for oversized stdout.
 int sweep_formatter_run(const char* const* argv, size_t argc, const char* cwd,
                         const uint8_t* input, size_t input_len, uint8_t** output, size_t* output_len);
+// Per-user Lua configuration; read returns 1 (free with sweep_free_buffer), 0 if absent, or -1 on failure.
+#define SWEEP_CONFIG_MAX_BYTES (64 * 1024)
+int sweep_read_config(uint8_t** out_bytes, size_t* out_len);
 // Per-user session storage; read returns 1 (free with sweep_free_buffer), 0 if absent, or -1 on failure.
 #define SWEEP_SESSION_MAX_BYTES (1024 * 1024)
 int sweep_read_session(uint8_t** out_bytes, size_t* out_len);
@@ -237,6 +240,7 @@ enum {
 };
 // Window-thread only. Detection is lazy and cached for the life of the app.
 uint32_t sweep_shell_profiles(void);
+bool sweep_shell_available(uint32_t profile);
 #define SWEEP_SHELL_NAME_BYTES 128
 #define SWEEP_SHELL_COMMAND_PART_BYTES 4095
 uint32_t sweep_shell_default(uint8_t* custom_name, size_t* custom_len);

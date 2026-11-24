@@ -42,32 +42,28 @@ static void fillSolid(HDC dc, const RECT& rc, COLORREF color) {
 
 static void fillRoundedRect(HDC dc, RECT rc, COLORREF fill, COLORREF border, float radius) {
     if (!RectVisible(dc, &rc)) return;
-    const float x = static_cast<float>(rc.left) + 0.5f;
-    const float y = static_cast<float>(rc.top) + 0.5f;
-    const float w = static_cast<float>(rc.right - rc.left) - 1.0f;
-    const float h = static_cast<float>(rc.bottom - rc.top) - 1.0f;
-    if (w <= 0.0f || h <= 0.0f) return;
+    const LONG w = rc.right - rc.left;
+    const LONG h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
 
-    const float d = fminf(radius * 2.0f, fminf(w, h));
-    Gdiplus::Graphics g(dc);
-    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    Gdiplus::GraphicsPath path;
-    if (d > 1.0f) {
-        path.AddArc(x, y, d, d, 180.0f, 90.0f);
-        path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
-        path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
-        path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
-        path.CloseFigure();
-    } else {
-        path.AddRectangle(Gdiplus::RectF(x, y, w, h));
+    const LONG minSide = w < h ? w : h;
+    int d = static_cast<int>(fminf(radius * 2.0f, static_cast<float>(minSide)) + 0.5f);
+    if (d <= 1) {
+        fillSolid(dc, rc, fill);
+        if (fill != border) {
+            SetDCBrushColor(dc, border);
+            FrameRect(dc, &rc, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        }
+        return;
     }
 
-    Gdiplus::SolidBrush brush(Gdiplus::Color(255, GetRValue(fill), GetGValue(fill), GetBValue(fill)));
-    g.FillPath(&brush, &path);
-    if (fill != border) {
-        Gdiplus::Pen pen(Gdiplus::Color(255, GetRValue(border), GetGValue(border), GetBValue(border)), 1.0f);
-        g.DrawPath(&pen, &path);
-    }
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
+    HGDIOBJ oldPen = SelectObject(dc, GetStockObject(DC_PEN));
+    SetDCBrushColor(dc, fill);
+    SetDCPenColor(dc, border);
+    RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, d, d);
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
 }
 
 RECT editFrame(HWND edit) {
@@ -100,24 +96,26 @@ void paintDialogBackground(HDC dc, RECT client) {
         drawEditFrame(dc, idQuery);
         if (HWND edit = GetDlgItem(state.window, idQuery)) {
             const RECT frame = editFrame(edit);
-            const float cy = (frame.top + frame.bottom) * 0.5f;
-            const float s = state.scale;
-            Gdiplus::Graphics g(dc);
-            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-            Gdiplus::Pen pen(Gdiplus::Color(255, GetRValue(muted), GetGValue(muted), GetBValue(muted)), 1.3f * s);
-            pen.SetStartCap(Gdiplus::LineCapRound);
-            pen.SetEndCap(Gdiplus::LineCapRound);
+            const int cy = (frame.top + frame.bottom) / 2;
+            const int penW = px(1.3f) > 1 ? px(1.3f) : 1;
+            HPEN pen = CreatePen(PS_SOLID, penW, muted);
+            HGDIOBJ oldPen = SelectObject(dc, pen);
+            HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
             if (state.kind == SWEEP_DIALOG_COMMAND_PALETTE) {
-                const float x = static_cast<float>(frame.left) + 12.0f * s;
-                const Gdiplus::PointF chevron[] = {
-                    { x, cy - 3.5f * s }, { x + 4.0f * s, cy }, { x, cy + 3.5f * s },
+                const int x = frame.left + px(12.0f);
+                const POINT chevron[] = {
+                    { x, cy - px(3.5f) }, { x + px(4.0f), cy }, { x, cy + px(3.5f) },
                 };
-                g.DrawLines(&pen, chevron, ARRAYSIZE(chevron));
+                Polyline(dc, chevron, ARRAYSIZE(chevron));
             } else {
-                const float cx = static_cast<float>(frame.left) + 14.0f * s;
-                g.DrawEllipse(&pen, cx - 4.0f * s, cy - 4.5f * s, 7.5f * s, 7.5f * s);
-                g.DrawLine(&pen, cx + 2.5f * s, cy + 2.0f * s, cx + 5.5f * s, cy + 5.0f * s);
+                const int cx = frame.left + px(14.0f);
+                Ellipse(dc, cx - px(4.0f), cy - px(4.5f), cx + px(3.5f), cy + px(3.0f));
+                MoveToEx(dc, cx + px(2.5f), cy + px(2.0f), nullptr);
+                LineTo(dc, cx + px(5.5f), cy + px(5.0f));
             }
+            SelectObject(dc, oldBrush);
+            SelectObject(dc, oldPen);
+            DeleteObject(pen);
         }
         if (state.visibleCount == 0) {
             RECT emptyRc = { px(20), px(64), client.right - px(20), px(110) };
@@ -340,17 +338,17 @@ void paintComboControl(HDC dc, HWND combo) {
 
     const COLORREF muted = toColorRef(state.palette.text_muted);
     {
-        Gdiplus::Graphics g(dc);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        Gdiplus::Pen pen(Gdiplus::Color(255, GetRValue(muted), GetGValue(muted), GetBValue(muted)), 1.25f * state.scale);
-        pen.SetLineJoin(Gdiplus::LineJoinRound);
-        const float cx = static_cast<float>(rc.right - px(13));
-        const float cy = rc.bottom * 0.5f;
-        const float s = state.scale;
-        const Gdiplus::PointF arrow[] = {
-            { cx - 3.5f * s, cy - 1.5f * s }, { cx, cy + 2.0f * s }, { cx + 3.5f * s, cy - 1.5f * s },
+        const int penW = px(1.25f) > 1 ? px(1.25f) : 1;
+        HPEN pen = CreatePen(PS_SOLID, penW, muted);
+        HGDIOBJ oldPen = SelectObject(dc, pen);
+        const int cx = rc.right - px(13.0f);
+        const int cy = rc.bottom / 2;
+        const POINT arrow[] = {
+            { cx - px(3.5f), cy - px(1.5f) }, { cx, cy + px(2.0f) }, { cx + px(3.5f), cy - px(1.5f) },
         };
-        g.DrawLines(&pen, arrow, ARRAYSIZE(arrow));
+        Polyline(dc, arrow, ARRAYSIZE(arrow));
+        SelectObject(dc, oldPen);
+        DeleteObject(pen);
     }
 
     wchar_t text[128] = {};

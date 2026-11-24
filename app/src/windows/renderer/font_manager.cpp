@@ -6,6 +6,8 @@ HRESULT FontManager::initialize() {
     if (FAILED(hr)) return hr;
     hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&dwrite));
     if (FAILED(hr)) return hr;
+    hr = dwrite->GetSystemFontCollection(&systemFonts);
+    if (FAILED(hr)) return hr;
     hr = dwrite->CreateTypography(&typography);
     if (SUCCEEDED(hr)) {
         const DWRITE_FONT_FEATURE features[] = {
@@ -33,25 +35,27 @@ void FontManager::shutdown() {
     uiCodeBold.Reset();
     uiTitle.Reset();
     typography.Reset();
+    systemFonts.Reset();
     dwrite.Reset();
     d2d.Reset();
+    memset(widthCache, 0, sizeof(widthCache));
+    codeFamily[0] = 0;
+    codeEdSize = 0.0f;
+    codeTermSize = 0.0f;
 }
 
 HRESULT FontManager::buildUiFonts() {
-    SweepComPtr<IDWriteFontCollection> collection;
-    HRESULT hr = dwrite->GetSystemFontCollection(&collection);
-    if (FAILED(hr)) return hr;
-
+    if (!dwrite || !systemFonts) return E_UNEXPECTED;
     const wchar_t* uiFamily = L"Segoe UI";
     UINT32 idx = 0;
     BOOL exists = FALSE;
-    if (SUCCEEDED(collection->FindFamilyName(L"Segoe UI Variable Text", &idx, &exists)) && exists) {
+    if (SUCCEEDED(systemFonts->FindFamilyName(L"Segoe UI Variable Text", &idx, &exists)) && exists) {
         uiFamily = L"Segoe UI Variable Text";
     }
 
     auto make = [&](DWRITE_FONT_WEIGHT weight, float size, SweepComPtr<IDWriteTextFormat>& dst) -> HRESULT {
         SweepComPtr<IDWriteTextFormat> fmt;
-        HRESULT r = dwrite->CreateTextFormat(uiFamily, collection.Get(), weight, DWRITE_FONT_STYLE_NORMAL,
+        HRESULT r = dwrite->CreateTextFormat(uiFamily, systemFonts.Get(), weight, DWRITE_FONT_STYLE_NORMAL,
                                              DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", &fmt);
         if (SUCCEEDED(r)) r = fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         if (SUCCEEDED(r)) {
@@ -66,29 +70,25 @@ HRESULT FontManager::buildUiFonts() {
         return r;
     };
 
-    hr = make(DWRITE_FONT_WEIGHT_NORMAL, 13.0f, uiNormal);
+    HRESULT hr = make(DWRITE_FONT_WEIGHT_NORMAL, 13.0f, uiNormal);
     if (SUCCEEDED(hr)) hr = make(DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0f, uiBold);
     if (SUCCEEDED(hr)) hr = make(DWRITE_FONT_WEIGHT_NORMAL, 11.5f, uiSmall);
     if (SUCCEEDED(hr)) hr = make(DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.5f, uiSmallBold);
     if (SUCCEEDED(hr)) hr = make(DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0f, uiTitle);
-    if (SUCCEEDED(hr)) hr = buildUiCodeFonts(L"Cascadia Code");
     return hr;
 }
 
 HRESULT FontManager::buildUiCodeFonts(const wchar_t* family) {
-    if (!dwrite || !family) return E_INVALIDARG;
-    SweepComPtr<IDWriteFontCollection> collection;
-    HRESULT hr = dwrite->GetSystemFontCollection(&collection);
-    if (FAILED(hr)) return hr;
+    if (!dwrite || !systemFonts || !family) return E_INVALIDARG;
 
     UINT32 familyIndex = 0;
     BOOL exists = FALSE;
-    hr = collection->FindFamilyName(family, &familyIndex, &exists);
+    HRESULT hr = systemFonts->FindFamilyName(family, &familyIndex, &exists);
     if (FAILED(hr)) return hr;
     if (!exists) {
         const wchar_t* fallbacks[] = { L"Cascadia Code", L"Cascadia Mono", L"Consolas", L"Courier New" };
         for (const wchar_t* fb : fallbacks) {
-            hr = collection->FindFamilyName(fb, &familyIndex, &exists);
+            hr = systemFonts->FindFamilyName(fb, &familyIndex, &exists);
             if (FAILED(hr)) return hr;
             if (exists) {
                 family = fb;
@@ -100,7 +100,7 @@ HRESULT FontManager::buildUiCodeFonts(const wchar_t* family) {
 
     auto makeCode = [&](DWRITE_FONT_WEIGHT weight, SweepComPtr<IDWriteTextFormat>& dst) -> HRESULT {
         SweepComPtr<IDWriteTextFormat> fmt;
-        HRESULT r = dwrite->CreateTextFormat(family, collection.Get(), weight, DWRITE_FONT_STYLE_NORMAL,
+        HRESULT r = dwrite->CreateTextFormat(family, systemFonts.Get(), weight, DWRITE_FONT_STYLE_NORMAL,
                                              DWRITE_FONT_STRETCH_NORMAL, 12.0f, L"en-us", &fmt);
         if (SUCCEEDED(r)) r = fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         if (SUCCEEDED(r)) {
@@ -146,19 +146,16 @@ IDWriteTextFormat* FontManager::uiFont(uint32_t styleFlags) const {
 }
 
 HRESULT FontManager::buildMonoSet(const wchar_t* family, float size, SweepComPtr<IDWriteTextFormat> (&out)[4], float& cellW, float& cellH) {
-    if (!dwrite || !family || !isfinite(size) || size <= 0) return E_INVALIDARG;
-    SweepComPtr<IDWriteFontCollection> collection;
-    HRESULT hr = dwrite->GetSystemFontCollection(&collection);
-    if (FAILED(hr)) return hr;
+    if (!dwrite || !systemFonts || !family || !isfinite(size) || size <= 0) return E_INVALIDARG;
 
     UINT32 familyIndex = 0;
     BOOL exists = FALSE;
-    hr = collection->FindFamilyName(family, &familyIndex, &exists);
+    HRESULT hr = systemFonts->FindFamilyName(family, &familyIndex, &exists);
     if (FAILED(hr)) return hr;
     if (!exists) {
         const wchar_t* fallbacks[] = { L"Cascadia Code", L"Cascadia Mono", L"Consolas", L"Courier New" };
         for (const wchar_t* fb : fallbacks) {
-            hr = collection->FindFamilyName(fb, &familyIndex, &exists);
+            hr = systemFonts->FindFamilyName(fb, &familyIndex, &exists);
             if (FAILED(hr)) return hr;
             if (exists) {
                 family = fb;
@@ -173,7 +170,7 @@ HRESULT FontManager::buildMonoSet(const wchar_t* family, float size, SweepComPtr
     for (int i = 0; i < 4 && SUCCEEDED(hr); ++i) {
         hr = dwrite->CreateTextFormat(
             family,
-            collection.Get(),
+            systemFonts.Get(),
             (i & 1) ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
             (i & 2) ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
@@ -182,17 +179,19 @@ HRESULT FontManager::buildMonoSet(const wchar_t* family, float size, SweepComPtr
             &created[i]
         );
         if (SUCCEEDED(hr)) hr = created[i]->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        SweepComPtr<IDWriteTextLayout> measure;
-        if (SUCCEEDED(hr)) hr = dwrite->CreateTextLayout(L"M", 1, created[i].Get(), 200.0f, 200.0f, &measure);
-        DWRITE_TEXT_METRICS tm = {};
-        DWRITE_LINE_METRICS lm = {};
-        UINT32 lineCount = 0;
-        if (SUCCEEDED(hr)) hr = measure->GetMetrics(&tm);
-        if (SUCCEEDED(hr)) hr = measure->GetLineMetrics(&lm, 1, &lineCount);
-        if (SUCCEEDED(hr)) {
-            if (i == 0) width = tm.width;
-            ascent = fmaxf(ascent, lm.baseline);
-            descent = fmaxf(descent, lm.height - lm.baseline);
+        if (i == 0 && SUCCEEDED(hr)) {
+            SweepComPtr<IDWriteTextLayout> measure;
+            hr = dwrite->CreateTextLayout(L"M", 1, created[0].Get(), 200.0f, 200.0f, &measure);
+            DWRITE_TEXT_METRICS tm = {};
+            DWRITE_LINE_METRICS lm = {};
+            UINT32 lineCount = 0;
+            if (SUCCEEDED(hr)) hr = measure->GetMetrics(&tm);
+            if (SUCCEEDED(hr)) hr = measure->GetLineMetrics(&lm, 1, &lineCount);
+            if (SUCCEEDED(hr)) {
+                width = tm.width;
+                ascent = lm.baseline;
+                descent = lm.height - lm.baseline;
+            }
         }
     }
 
@@ -212,11 +211,22 @@ HRESULT FontManager::buildMonoSet(const wchar_t* family, float size, SweepComPtr
 
 HRESULT FontManager::setCodeFonts(const wchar_t* family, float editorSize, float terminalSize,
                                     float& outEdW, float& outEdH, float& outTermW, float& outTermH) {
+    if (!family) return E_INVALIDARG;
+    if (editorFonts[0] && terminalFonts[0] && uiCode &&
+        codeEdSize == editorSize && codeTermSize == terminalSize &&
+        wcscmp(codeFamily, family) == 0) {
+        return S_OK;
+    }
     HRESULT hr = buildMonoSet(family, editorSize, editorFonts, outEdW, outEdH);
     if (FAILED(hr)) return hr;
     hr = buildMonoSet(family, terminalSize, terminalFonts, outTermW, outTermH);
     if (FAILED(hr)) return hr;
     (void)buildUiCodeFonts(family);
+    wcsncpy(codeFamily, family, ARRAYSIZE(codeFamily) - 1);
+    codeFamily[ARRAYSIZE(codeFamily) - 1] = 0;
+    codeEdSize = editorSize;
+    codeTermSize = terminalSize;
+    memset(widthCache, 0, sizeof(widthCache));
     return S_OK;
 }
 
@@ -249,4 +259,48 @@ HRESULT FontManager::measureText(IDWriteTextFormat* fmt, const uint8_t* utf8, si
     outInk = D2D1::RectF(-ov.left, -ov.top, maxW + ov.right, maxH + ov.bottom);
     outLayout = layout;
     return S_OK;
+}
+
+float FontManager::measureUiWidth(uint32_t styleFlags, const uint8_t* utf8, size_t len) {
+    if (!dwrite || !utf8 || !len) return 0.0f;
+    IDWriteTextFormat* fmt = uiFont(styleFlags);
+    if (!fmt) return 0.0f;
+
+    const uint32_t styleKey = styleFlags & 15u;
+    uint64_t hash = 14695981039346656037ULL ^ styleKey;
+    for (size_t i = 0; i < len; ++i) hash = (hash ^ utf8[i]) * 1099511628211ULL;
+    const size_t slot = static_cast<size_t>(hash % widthCacheSlots);
+    WidthCacheEntry& cached = widthCache[slot];
+    if (len <= sizeof(cached.inlineKey) && cached.occupied &&
+        cached.hash == hash && cached.len == len && cached.styleFlags == styleKey &&
+        memcmp(cached.inlineKey, utf8, len) == 0) {
+        return cached.width;
+    }
+
+    wchar_t stack[2048];
+    wchar_t* wide = stack;
+    const int wcount = MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(utf8), static_cast<int>(len), nullptr, 0);
+    if (wcount <= 0) return 0.0f;
+    if (wcount > static_cast<int>(ARRAYSIZE(stack))) {
+        wide = static_cast<wchar_t*>(HeapAlloc(GetProcessHeap(), 0, static_cast<size_t>(wcount) * sizeof(wchar_t)));
+        if (!wide) return 0.0f;
+    }
+    MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(utf8), static_cast<int>(len), wide, wcount);
+
+    SweepComPtr<IDWriteTextLayout> layout;
+    const HRESULT hr = dwrite->CreateTextLayout(wide, static_cast<UINT32>(wcount), fmt, 4096.0f, 32.0f, &layout);
+    if (wide != stack) HeapFree(GetProcessHeap(), 0, wide);
+    if (FAILED(hr) || !layout) return 0.0f;
+
+    DWRITE_TEXT_METRICS tm = {};
+    if (FAILED(layout->GetMetrics(&tm))) return 0.0f;
+    if (len <= sizeof(cached.inlineKey)) {
+        cached.occupied = true;
+        cached.hash = hash;
+        cached.len = len;
+        cached.styleFlags = styleKey;
+        cached.width = tm.widthIncludingTrailingWhitespace;
+        memcpy(cached.inlineKey, utf8, len);
+    }
+    return tm.widthIncludingTrailingWhitespace;
 }
