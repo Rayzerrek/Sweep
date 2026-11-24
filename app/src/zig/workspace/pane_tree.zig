@@ -36,6 +36,41 @@ pub const PaneSlot = struct {
     bounds: Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
 };
 
+/// Postorder so terminal subtrees can be omitted without renumbering any child
+/// links. An editor's position, not its runtime pane ID, identifies focus.
+pub const EditorLayout = struct {
+    pub const Node = union(enum) {
+        editor: struct { tab: ?u32 },
+        split: struct { axis: SplitAxis, ratio: f32 },
+    };
+
+    nodes: []const Node = &.{},
+    focused: ?usize = null,
+
+    pub fn validate(self: EditorLayout) !void {
+        if (self.focused) |index| {
+            if (index >= self.nodes.len or self.nodes[index] != .editor) return error.InvalidEditorLayout;
+        }
+        if (self.nodes.len == 0) return;
+        var remaining = self.nodes.len;
+        try self.validateNode(&remaining, 0);
+        if (remaining != 0) return error.InvalidEditorLayout;
+    }
+
+    fn validateNode(self: EditorLayout, remaining: *usize, depth: usize) error{InvalidEditorLayout}!void {
+        if (remaining.* == 0 or depth > 128) return error.InvalidEditorLayout;
+        remaining.* -= 1;
+        switch (self.nodes[remaining.*]) {
+            .editor => {},
+            .split => |split| {
+                if (!std.math.isFinite(split.ratio) or split.ratio < 0.15 or split.ratio > 0.85) return error.InvalidEditorLayout;
+                try self.validateNode(remaining, depth + 1);
+                try self.validateNode(remaining, depth + 1);
+            },
+        }
+    }
+};
+
 pub const SplitNode = struct {
     id: u32,
     kind: union(enum) {
@@ -85,6 +120,81 @@ pub const PaneTree = struct {
             .zoomed_pane_id = null,
             .next_id = 2,
         };
+    }
+
+    pub fn exportEditorLayout(self: *const PaneTree, gpa: std.mem.Allocator) !EditorLayout {
+        var nodes: std.ArrayList(EditorLayout.Node) = .empty;
+        defer nodes.deinit(gpa);
+        var focused: ?usize = null;
+        _ = try appendEditorLayout(self.root, gpa, self.focused_pane_id, &nodes, &focused);
+        return .{ .nodes = try nodes.toOwnedSlice(gpa), .focused = focused };
+    }
+
+    fn appendEditorLayout(
+        node_opt: ?*const SplitNode,
+        gpa: std.mem.Allocator,
+        focused_pane: u32,
+        nodes: *std.ArrayList(EditorLayout.Node),
+        focused: *?usize,
+    ) std.mem.Allocator.Error!bool {
+        const node = node_opt orelse return false;
+        switch (node.kind) {
+            .leaf => |leaf| {
+                if (leaf.kind != .editor) return false;
+                if (leaf.id == focused_pane) focused.* = nodes.items.len;
+                try nodes.append(gpa, .{ .editor = .{ .tab = leaf.active_doc_id } });
+                return true;
+            },
+            .branch => |branch| {
+                const first = try appendEditorLayout(branch.first, gpa, focused_pane, nodes, focused);
+                const second = try appendEditorLayout(branch.second, gpa, focused_pane, nodes, focused);
+                if (first and second) try nodes.append(gpa, .{ .split = .{ .axis = branch.axis, .ratio = branch.ratio } });
+                return first or second;
+            },
+        }
+    }
+
+    pub fn initEditorLayout(gpa: std.mem.Allocator, layout_state: EditorLayout, fallback_tab: ?u32) !PaneTree {
+        try layout_state.validate();
+        if (layout_state.nodes.len == 0) return initEditor(gpa, fallback_tab);
+        var remaining = layout_state.nodes.len;
+        const root = try buildEditorLayout(gpa, layout_state.nodes, &remaining, fallback_tab);
+        return .{
+            .root = root,
+            .focused_pane_id = if (layout_state.focused) |index| @intCast(index + 1) else firstLeafId(root).?,
+            .zoomed_pane_id = null,
+            .next_id = @intCast(layout_state.nodes.len + 1),
+        };
+    }
+
+    fn buildEditorLayout(
+        gpa: std.mem.Allocator,
+        nodes: []const EditorLayout.Node,
+        remaining: *usize,
+        fallback_tab: ?u32,
+    ) std.mem.Allocator.Error!*SplitNode {
+        const id: u32 = @intCast(remaining.*);
+        remaining.* -= 1;
+        const node = try gpa.create(SplitNode);
+        errdefer gpa.destroy(node);
+        switch (nodes[remaining.*]) {
+            .editor => |editor| node.* = .{
+                .id = id,
+                .kind = .{ .leaf = .{ .id = id, .kind = .editor, .active_doc_id = editor.tab orelse fallback_tab } },
+            },
+            .split => |split| {
+                const second = try buildEditorLayout(gpa, nodes, remaining, fallback_tab);
+                errdefer second.destroy(gpa);
+                const first = try buildEditorLayout(gpa, nodes, remaining, fallback_tab);
+                node.* = .{ .id = id, .kind = .{ .branch = .{
+                    .axis = split.axis,
+                    .ratio = split.ratio,
+                    .first = first,
+                    .second = second,
+                } } };
+            },
+        }
+        return node;
     }
 
     pub fn deinit(self: *PaneTree, gpa: std.mem.Allocator) void {
@@ -407,4 +517,55 @@ test "pane tree split layout focus and close" {
 
     try std.testing.expect(tree.closePane(gpa, term_pane));
     try std.testing.expect(tree.findLeaf(term_pane) == null);
+}
+
+test "editor layout drops terminal branches and retains split ratio and focus" {
+    const gpa = std.testing.allocator;
+    var tree = try PaneTree.initEditor(gpa, 1);
+    defer tree.deinit(gpa);
+    const terminal = try tree.splitPane(gpa, 1, .vertical, 0.74, .terminal, null, 47);
+    _ = try tree.splitPane(gpa, terminal, .horizontal, 0.5, .terminal, null, 48);
+    const second = try tree.splitPane(gpa, 1, .horizontal, 0.63, .editor, 2, null);
+    const third = try tree.splitPane(gpa, second, .vertical, 0.31, .editor, 3, null);
+    tree.focused_pane_id = third;
+
+    const saved = try tree.exportEditorLayout(gpa);
+    defer gpa.free(saved.nodes);
+    try std.testing.expectEqual(@as(usize, 5), saved.nodes.len);
+    var restored = try PaneTree.initEditorLayout(gpa, saved, null);
+    defer restored.deinit(gpa);
+    try std.testing.expectEqual(@as(?u32, 3), restored.focusedLeaf().?.active_doc_id);
+    const saved_again = try restored.exportEditorLayout(gpa);
+    defer gpa.free(saved_again.nodes);
+    try std.testing.expectEqualDeep(saved, saved_again);
+}
+
+test "editor layout rejects malformed trees, out-of-range ratios, and invalid focus" {
+    const gpa = std.testing.allocator;
+    const missing_child: EditorLayout = .{ .nodes = &.{ .{ .editor = .{ .tab = 1 } }, .{ .split = .{ .axis = .horizontal, .ratio = 0.5 } } } };
+    try std.testing.expectError(error.InvalidEditorLayout, missing_child.validate());
+
+    const trailing_node: EditorLayout = .{ .nodes = &.{ .{ .editor = .{ .tab = 1 } }, .{ .editor = .{ .tab = 2 } } } };
+    try std.testing.expectError(error.InvalidEditorLayout, trailing_node.validate());
+
+    const bad_ratio: EditorLayout = .{ .nodes = &.{
+        .{ .editor = .{ .tab = 1 } },
+        .{ .editor = .{ .tab = 2 } },
+        .{ .split = .{ .axis = .vertical, .ratio = 0.9 } },
+    } };
+    try std.testing.expectError(error.InvalidEditorLayout, bad_ratio.validate());
+
+    const focus_on_split: EditorLayout = .{
+        .nodes = &.{
+            .{ .editor = .{ .tab = 1 } },
+            .{ .editor = .{ .tab = 2 } },
+            .{ .split = .{ .axis = .horizontal, .ratio = 0.5 } },
+        },
+        .focused = 2,
+    };
+    try std.testing.expectError(error.InvalidEditorLayout, focus_on_split.validate());
+
+    var fallback = try PaneTree.initEditorLayout(gpa, .{}, 9);
+    defer fallback.deinit(gpa);
+    try std.testing.expectEqual(@as(?u32, 9), fallback.focusedLeaf().?.active_doc_id);
 }
