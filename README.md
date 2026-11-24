@@ -45,6 +45,28 @@ Launch with a file or workspace directory:
 .\app\zig-out\bin\sweep.exe app\src\zig\main.zig
 ```
 
+## Format on Save
+
+Sweep formats supported files on **Save** and **Save As** using tools already installed. It sends the buffer to the formatter over stdin with the target filename where supported; the formatter is never asked to write the file. A formatting change is a single Undo step.
+
+| Files | Formatters |
+| --- | --- |
+| JavaScript, TypeScript, and supported web formats | Oxfmt, Biome, Prettier |
+| Python | Ruff, Black |
+| Zig / ZON | `zig fmt` |
+| Go | `gofmt` |
+| Rust | `rustfmt` |
+| C / C++ / Objective-C | `clang-format` |
+| Lua / Luau | StyLua |
+| POSIX shell scripts | `shfmt` |
+| Java | `google-java-format` native executable |
+
+For web projects, Sweep looks at nearby formatter configs and `package.json` dependencies, then resolves the installed package in `node_modules`, including hoisted monorepo dependencies. It uses `node.exe` to run the package entry point without a shell. For Python it looks in `.venv`, `venv`, Pixi environments and `PATH`; formatter-specific configuration distinguishes Ruff from Black when both are available. Native tools are resolved from Pixi environments or absolute directories on `PATH`. Sweep does not install packages or run project scripts to detect formatters.
+
+If no formatter is available or the web project gives equally strong signals for multiple tools, the file is saved normally. If a formatter fails or times out, Sweep saves the original buffer and shows a warning. Discovery and formatting run in the background for buffers up to 8 MiB; if you change the buffer during formatting, the stale result is discarded. Save again to format the new revision.
+
+Local formatter binaries, JavaScript configs, and plugins can execute project code. Disable formatting for untrusted projects with `editor.format_on_save = false` in `%LOCALAPPDATA%\Sweep\config.lua`.
+
 ## Language Servers
 
 Sweep automatically finds and starts an installed language server when a supported file becomes active. Open the project root as a folder so the server can use its build and dependency configuration. Suggestions appear as you type in a themed list beside the caret; `Ctrl+Space` is optional. Navigate with `↑`/`↓` or the mouse wheel, accept with `Enter`, `Tab` or a click, and dismiss with `Esc`. Completion requires a single caret in a named file.
@@ -108,6 +130,7 @@ return {
     font_family = "Cascadia Code",
     editor_font_size = 14,
     tab_size = 4,
+    format_on_save = true,
     show_line_numbers = true,
   },
 }

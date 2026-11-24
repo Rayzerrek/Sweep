@@ -17,6 +17,8 @@ const motion = @import("motion.zig");
 const lsp_mod = @import("lsp.zig");
 const config_mod = @import("config.zig");
 const session_mod = @import("session.zig");
+const format_save = @import("format_save.zig");
+const formatter = @import("formatter.zig");
 
 const Document = doc_mod.Document;
 const Selection = doc_mod.Selection;
@@ -127,6 +129,7 @@ pub const App = struct {
     pending_close_doc_id: ?u32 = null,
     pending_quit_after_close: bool = false,
     quit_discarded: std.ArrayList(u32) = .empty,
+    save_jobs: ?*format_save.Job = null,
     restore_session: bool = true,
     initial_layout_pending: bool = true,
     config_failed: bool = false,
@@ -192,6 +195,11 @@ pub const App = struct {
     }
 
     pub fn deinit(self: *App) void {
+        while (self.save_jobs) |job| {
+            self.save_jobs = job.next;
+            job.thread.join();
+            job.destroy(self.gpa);
+        }
         self.lsp.deinit(self.gpa);
         self.quit_discarded.deinit(self.gpa);
         self.clearDialogBuffers();
@@ -269,6 +277,7 @@ pub const App = struct {
             .pty_exited = onPtyExited,
             .lsp_message = onLspMessage,
             .lsp_wake = onLspWake,
+            .formatter_done = onFormatterDone,
             .tick = onTick,
             .cursor_wake = onCursorWake,
             .close_requested = onCloseRequested,
@@ -555,11 +564,21 @@ pub const App = struct {
         }
     }
 
-    fn saveDocument(self: *App, doc: *Document, force_dialog: bool) !bool {
-        var path_buf: [4096]u8 = undefined;
-        var target_path: []const u8 = doc.path orelse "";
+    fn saveDocument(self: *App, doc: *Document, force_dialog: bool, after: format_save.After) void {
+        self.beginSave(doc, force_dialog, after) catch |err| {
+            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Save Failed", @errorName(err));
+            self.finishSave(doc.id, after, false);
+        };
+    }
 
-        if (force_dialog or target_path.len == 0) {
+    fn beginSave(self: *App, doc: *Document, force_dialog: bool, after: format_save.After) !void {
+        if (force_dialog) {
+            if (self.findSaveJob(doc.id)) |job| {
+                if (job.after != .none) return;
+            }
+        }
+        if (force_dialog or doc.path == null) {
+            var path_buf: [4096]u8 = undefined;
             var out_len: usize = 0;
             const ok = platform.c.sweep_save_file_dialog(
                 doc.display_name.ptr,
@@ -568,23 +587,148 @@ pub const App = struct {
                 path_buf.len,
                 &out_len,
             );
-            if (!ok or out_len == 0) return false;
-            target_path = path_buf[0..out_len];
-            try self.setDocumentPath(doc, target_path);
+            if (!ok or out_len == 0) {
+                self.finishSave(doc.id, after, false);
+                return;
+            }
+            try self.setDocumentPath(doc, path_buf[0..out_len]);
+        }
+        const path = doc.path.?;
+
+        // Repeated requests for the current snapshot share one subprocess.
+        if (self.findSaveJob(doc.id)) |job| {
+            if (after != .none) job.after = after;
+            job.discarded = false;
+            job.repeat_revision = if (saveSnapshotMatches(doc, path, job)) null else doc.table.revision;
+            return;
         }
 
         const bytes = try doc.exportBytes(self.gpa);
+        var warning: ?[]const u8 = null;
+        if (self.settings.format_on_save and bytes.len != 0 and bytes.len <= formatter.max_bytes and formatter.supports(path)) {
+            self.startFormatJob(doc, path, bytes, after) catch {
+                warning = "Could not start formatter; saved without formatting.";
+            };
+            if (warning == null) return; // The job owns bytes.
+        }
         defer self.gpa.free(bytes);
+        self.finishSave(doc.id, after, self.persistDocument(doc, path, bytes, warning));
+    }
+
+    fn findSaveJob(self: *const App, doc_id: u32) ?*format_save.Job {
+        var next = self.save_jobs;
+        while (next) |job| : (next = job.next) {
+            if (job.doc_id == doc_id) return job;
+        }
+        return null;
+    }
+
+    fn startFormatJob(self: *App, doc: *const Document, path: []const u8, bytes: []u8, after: format_save.After) !void {
+        const target = platform.c.sweep_window_formatter_target() orelse return error.NoWindow;
+        const job = try self.gpa.create(format_save.Job);
+        errdefer self.gpa.destroy(job);
+        const owned_path = try self.gpa.dupe(u8, path);
+        errdefer self.gpa.free(owned_path);
+        job.* = .{
+            .doc_id = doc.id,
+            .revision = doc.table.revision,
+            .path = owned_path,
+            .input = bytes,
+            .target = target,
+            .next = self.save_jobs,
+            .after = after,
+        };
+        try job.start();
+        self.save_jobs = job;
+    }
+
+    fn saveSnapshotMatches(doc: *const Document, path: []const u8, job: *const format_save.Job) bool {
+        return doc.table.revision == job.revision and std.mem.eql(u8, path, job.path);
+    }
+
+    fn onFormatterDone(ctx: ?*anyopaque, completed: ?*anyopaque) callconv(.c) void {
+        const self: *App = @ptrCast(@alignCast(ctx.?));
+        var link = &self.save_jobs;
+        while (link.*) |job| : (link = &job.next) {
+            if (@as(*anyopaque, @ptrCast(job)) != completed) continue;
+            link.* = job.next;
+            job.thread.join();
+            defer job.destroy(self.gpa);
+            if (job.discarded) return;
+            const doc = self.findDoc(job.doc_id) orelse {
+                self.finishSave(job.doc_id, job.after, false);
+                return;
+            };
+            if (job.repeat_revision) |revision| {
+                if (revision == doc.table.revision) {
+                    self.saveDocument(doc, false, job.after);
+                    return;
+                }
+            }
+            const path = doc.path orelse "";
+            if (job.repeat_revision != null or !saveSnapshotMatches(doc, path, job)) {
+                self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Save Canceled", "Document changed during formatting. Save again.");
+                self.finishSave(doc.id, job.after, false);
+                return;
+            }
+
+            var bytes: []const u8 = job.input;
+            var warning = job.result.warning();
+            if (job.result == .formatted) {
+                const formatted = job.formattedBytes();
+                const changed = doc.applyFormatted(self.gpa, bytes, formatted, platform.tickMs()) catch blk: {
+                    warning = "Could not apply formatter output; saved without formatting.";
+                    break :blk false;
+                };
+                if (changed) {
+                    bytes = formatted;
+                    self.afterFormatEdit(doc);
+                }
+            }
+            self.finishSave(doc.id, job.after, self.persistDocument(doc, path, bytes, warning));
+            return;
+        }
+    }
+
+    fn afterFormatEdit(self: *App, doc: *Document) void {
+        if (self.focusedEditorDocument() == doc) {
+            self.dismissCompletion();
+            self.caret_vis_valid = false;
+            if (self.panes.focusedLeaf()) |pane| self.ensureCaretVisible(doc, pane);
+        }
+        if (doc.search.query.items.len != 0) {
+            doc.search.findAll(self.gpa, &doc.table, doc.cursors.primarySelection().head) catch {};
+            if (self.active_dialog == .find_replace and self.activeEditorDoc() == doc) {
+                const current: u32 = if (doc.search.active_match) |idx| @intCast(idx + 1) else 0;
+                platform.c.sweep_dialog_update_match_status(current, @intCast(doc.search.matches.items.len));
+            }
+        }
+    }
+
+    fn persistDocument(self: *App, doc: *Document, target_path: []const u8, bytes: []const u8, warning: ?[]const u8) bool {
         platform.writeFile(target_path, bytes) catch |err| {
             self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Save Failed", @errorName(err));
+            platform.c.sweep_window_invalidate();
             return false;
         };
         doc.markSaved();
         self.lsp.saved(self.gpa, doc);
         self.updateWindowTitle();
-        self.showToast(platform.c.SWEEP_NOTICE_SUCCESS, "Saved", doc.display_name);
+        if (warning) |message| {
+            self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Saved", message);
+        } else {
+            self.showToast(platform.c.SWEEP_NOTICE_SUCCESS, "Saved", doc.display_name);
+        }
         platform.c.sweep_window_invalidate();
         return true;
+    }
+
+    fn finishSave(self: *App, doc_id: u32, after: format_save.After, saved: bool) void {
+        switch (after) {
+            .none => {},
+            .close_tab => if (saved) self.closeDocById(doc_id, true) catch {},
+            .quit => if (saved) platform.c.sweep_window_close() else self.quit_discarded.clearRetainingCapacity(),
+        }
     }
 
     fn setDocumentPath(self: *App, doc: *Document, path: []const u8) !void {
@@ -592,10 +736,19 @@ pub const App = struct {
         self.lsp.forget(self.gpa, doc);
         if (self.lsp_focused_doc == doc.id) self.lsp_focused_doc = null;
         try doc.setFilePath(self.gpa, path);
+        if (self.findSaveJob(doc.id)) |job| job.repeat_revision = null;
     }
 
     fn closeDocById(self: *App, doc_id: u32, force: bool) !void {
         const doc = self.findDoc(doc_id) orelse return;
+        if (!force) {
+            if (self.findSaveJob(doc_id)) |job| {
+                if (job.after != .none or !doc.isDirty()) {
+                    if (job.after == .none) job.after = .close_tab;
+                    return;
+                }
+            }
+        }
         if (!force and doc.isDirty()) {
             self.pending_close_doc_id = doc_id;
             self.openConfirmCloseDialog(doc.display_name);
@@ -1946,10 +2099,10 @@ pub const App = struct {
                 }
             },
             .save_file => if (doc_opt) |d| {
-                _ = self.saveDocument(d, false) catch {};
+                self.saveDocument(d, false, .none);
             },
             .save_file_as => if (doc_opt) |d| {
-                _ = self.saveDocument(d, true) catch {};
+                self.saveDocument(d, true, .none);
             },
             .close_tab => if (doc_opt) |d| {
                 self.closeDocById(d.id, false) catch {};
@@ -4533,6 +4686,10 @@ pub const App = struct {
     fn onCloseRequested(ctx: ?*anyopaque) callconv(.c) bool {
         const self: *App = @ptrCast(@alignCast(ctx.?));
         if (self.pending_quit_after_close and self.pending_close_doc_id != null) return false;
+        var next = self.save_jobs;
+        while (next) |job| : (next = job.next) {
+            if (job.after == .quit) return false;
+        }
         for (self.docs.items) |doc| {
             if (doc.isDirty() and std.mem.indexOfScalar(u32, self.quit_discarded.items, doc.id) == null) {
                 self.pending_close_doc_id = doc.id;
@@ -4540,6 +4697,12 @@ pub const App = struct {
                 self.openConfirmCloseDialog(doc.display_name);
                 return false;
             }
+        }
+        next = self.save_jobs;
+        while (next) |job| : (next = job.next) {
+            if (job.discarded or self.findDoc(job.doc_id) == null) continue;
+            job.after = .quit;
+            return false;
         }
         if (self.restore_session) self.rememberSession() catch |err| {
             std.log.warn("could not save Sweep session: {s}", .{@errorName(err)});
@@ -4775,11 +4938,10 @@ pub const App = struct {
                     self.pending_close_doc_id = null;
                     if (ev == platform.c.SWEEP_DIALOG_EV_SAVE_CLOSE) {
                         if (self.findDoc(did)) |doc| {
-                            if (!(self.saveDocument(doc, false) catch false)) {
-                                self.pending_quit_after_close = false;
-                                self.quit_discarded.clearRetainingCapacity();
-                                return;
-                            }
+                            const after: format_save.After = if (self.pending_quit_after_close) .quit else .close_tab;
+                            self.pending_quit_after_close = false;
+                            self.saveDocument(doc, false, after);
+                            return;
                         }
                     } else if (self.pending_quit_after_close) {
                         self.quit_discarded.append(self.gpa, did) catch {
@@ -4787,6 +4949,7 @@ pub const App = struct {
                             self.quit_discarded.clearRetainingCapacity();
                             return;
                         };
+                        if (self.findSaveJob(did)) |job| job.discarded = true;
                     }
                     if (!self.pending_quit_after_close) self.closeDocById(did, true) catch {};
                 }

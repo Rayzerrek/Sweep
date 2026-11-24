@@ -29,6 +29,7 @@ pub const Settings = struct {
     terminal_font_size: u8 = 13,
     tab_size: u8 = 4,
     insert_spaces: bool = true,
+    format_on_save: bool = true,
     show_line_numbers: bool = true,
     highlight_active_line: bool = true,
     cursor_blink: bool = true,
