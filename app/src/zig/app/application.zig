@@ -192,6 +192,14 @@ pub const App = struct {
     quit_discarded: std.ArrayList(u32) = .empty,
     save_jobs: ?*format_save.Job = null,
     restore_session: bool = true,
+    session_lock: ?*anyopaque = null,
+    session_restore_failed: bool = false,
+    session_conflict: bool = false,
+    session_layout_restored: bool = false,
+    session_editor_focus: ?u32 = null,
+    session_write_warned: bool = false,
+    session_deadline: ?i64 = null,
+    session_max_deadline: i64 = 0,
     startup_thread: ?std.Thread = null,
     startup_index: ?*file_index.StartupJob = null,
     pending_quick_query: std.ArrayList(u8) = .empty,
@@ -285,6 +293,7 @@ pub const App = struct {
         self.lsp.deinit(self.gpa);
         self.trust.deinit(self.gpa);
         self.quit_discarded.deinit(self.gpa);
+        if (self.session_lock) |lock| platform.c.sweep_unlock_session(lock);
         self.clearDialogBuffers();
         self.dialog_items.deinit(self.gpa);
         self.line_buf.deinit(self.gpa);
@@ -386,6 +395,7 @@ pub const App = struct {
             .formatter_done = onFormatterDone,
             .tick = onTick,
             .cursor_wake = onCursorWake,
+            .session_wake = onSessionWake,
             .close_requested = onCloseRequested,
             .dialog_event = onDialogEvent,
             .settings_add_shell = onSettingsAddShell,
@@ -413,7 +423,13 @@ pub const App = struct {
             self.ui_shells = shell_settings.Store.load(self.gpa) catch .{ .writable = false };
             self.rebuildShellProfiles();
         }
-        if (!try self.processStartupArgs() and self.restore_session) self.restoreSession() catch {};
+        const explicit = try self.processStartupArgs();
+        if (self.restore_session) {
+            self.session_lock = platform.c.sweep_lock_session();
+            if (self.session_lock != null) self.restoreSession(!explicit) catch {
+                self.session_restore_failed = true;
+            };
+        }
         self.settings.show_sidebar = self.tree.root_path != null and show_sidebar;
         self.sidebar_anim_width = if (self.settings.show_sidebar) self.settings.sidebar_width else 0;
         self.sidebar_spring.snap(self.sidebar_anim_width);
@@ -462,45 +478,346 @@ pub const App = struct {
         return explicit;
     }
 
-    fn restoreSession(self: *App) !void {
+    fn restoreSession(self: *App, restore_workspace: bool) !void {
         const saved = (try session_mod.load(self.gpa)) orelse return;
         defer saved.deinit();
-        if (saved.value.folder) |folder| {
-            if (platform.c.sweep_path_is_dir(folder.ptr, folder.len)) self.openFolder(folder) catch {};
-        }
-        var active: ?u32 = null;
-        for (saved.value.tabs, 0..) |tab, index| {
-            if (platform.c.sweep_path_kind(tab.path.ptr, tab.path.len) != platform.c.SWEEP_PATH_FILE) continue;
-            const count = self.docs.items.len;
-            self.openFile(tab.path) catch continue;
-            if (self.docs.items.len == count) continue;
-            const doc = self.docs.items[count];
-            var caret = @min(tab.caret, doc.table.totalBytes());
-            while (caret != 0) : (caret -= 1) {
-                const byte = doc.table.byteAt(caret) orelse break;
-                if (byte & 0xc0 != 0x80) break;
+        const state = saved.value;
+        if (restore_workspace) {
+            if (state.folder) |folder| {
+                if (platform.c.sweep_path_is_dir(folder.ptr, folder.len)) self.openFolder(folder) catch {};
             }
-            doc.cursors.items.items[0] = Selection.caret(caret);
-            if (saved.value.active == index) active = doc.id;
         }
-        if (active) |id| self.assignDocToFocusedEditorPane(id);
+
+        var keys: std.ArrayList(Document.RecoveryKey) = .empty;
+        defer keys.deinit(self.gpa);
+        for (state.tabs) |tab| self.next_doc_id = @max(self.next_doc_id, tab.id + 1);
+        for (state.tabs) |tab| {
+            if (tab.recovery) |recovery| {
+                try keys.append(self.gpa, recovery.key);
+            } else if (!restore_workspace) continue;
+            const id = if (restore_workspace or self.findDoc(tab.id) == null) tab.id else blk: {
+                defer self.next_doc_id += 1;
+                break :blk self.next_doc_id;
+            };
+            try self.docs.ensureUnusedCapacity(self.gpa, 1);
+            if (try self.restoreTab(tab, id, restore_workspace)) |doc| self.docs.appendAssumeCapacity(doc);
+        }
+        session_mod.pruneRecovery(keys.items);
+        if (!restore_workspace) {
+            if (self.focusedEditorDocument() == null and self.docs.items.len != 0) {
+                self.assignDocToFocusedEditorPane(self.docs.items[0].id);
+            }
+            return;
+        }
+
+        var panes = try PaneTree.initEditorLayout(self.gpa, state.layout, state.active orelse if (self.docs.items.len != 0) self.docs.items[0].id else null);
+        errdefer panes.deinit(self.gpa);
+        var leaves: std.ArrayList(*PaneSlot) = .empty;
+        defer leaves.deinit(self.gpa);
+        try panes.collectLeaves(self.gpa, &leaves);
+        for (leaves.items) |leaf| {
+            if (self.findDoc(leaf.active_doc_id orelse continue)) |doc| {
+                if (self.ensureDocLoaded(doc)) continue;
+            }
+            leaf.active_doc_id = null;
+        }
+        const fallback = panes.focusedLeaf().?.active_doc_id orelse blk: {
+            for (leaves.items) |leaf| {
+                if (leaf.active_doc_id) |id| break :blk id;
+            }
+            const doc = self.firstUsableDoc() orelse try self.newScratchDoc();
+            break :blk doc.id;
+        };
+        for (leaves.items) |leaf| {
+            if (leaf.active_doc_id == null) leaf.active_doc_id = fallback;
+        }
+        self.panes.deinit(self.gpa);
+        self.panes = panes;
+        self.session_layout_restored = true;
     }
 
-    fn rememberSession(self: *const App) !void {
-        var tabs: std.ArrayList(session_mod.Tab) = .empty;
-        defer tabs.deinit(self.gpa);
-        var active: ?usize = null;
-        const active_doc = self.activeEditorDoc();
-        for (self.docs.items) |doc| {
-            const path = doc.path orelse continue;
-            if (active_doc == doc) active = tabs.items.len;
-            try tabs.append(self.gpa, .{ .path = path, .caret = doc.cursors.primarySelection().head });
+    fn restoreTab(self: *App, tab: session_mod.Tab, id: u32, restore_workspace: bool) !?*Document {
+        if (tab.recovery) |recovery| {
+            const snapshot = session_mod.readRecovery(recovery.key) catch blk: {
+                // Do not replace the manifest if a snapshot could not be read.
+                self.session_restore_failed = true;
+                break :blk null;
+            };
+            if (snapshot) |buffer| {
+                defer buffer.deinit();
+                var path = tab.path;
+                var baseline = recovery.base;
+                var dirty = true;
+                var recovered_name: ?[]const u8 = null;
+                defer if (recovered_name) |name| self.gpa.free(name);
+                if (path) |original| {
+                    const disk = platform.readFileAlloc(self.gpa, original) catch null;
+                    defer if (disk) |bytes| self.gpa.free(bytes);
+                    const on_disk = if (disk) |bytes| session_mod.digest(bytes) else null;
+                    const disposition = if (disk) |bytes|
+                        session_mod.recoveryDisposition(baseline, bytes, on_disk.?, buffer.bytes)
+                    else
+                        .detached;
+                    if (disposition == .already_saved) {
+                        session_mod.removeRecovery(recovery.key);
+                        if (!restore_workspace) return null;
+                        dirty = false;
+                        baseline = on_disk;
+                    } else if (disposition == .detached or self.findDocByPath(original) != null) {
+                        path = null;
+                        baseline = null;
+                        self.session_conflict = true;
+                        recovered_name = try std.fmt.allocPrint(self.gpa, "Recovered - {s}", .{baseName(original)});
+                    }
+                }
+                const doc = try self.gpa.create(Document);
+                errdefer self.gpa.destroy(doc);
+                doc.* = try Document.initFromFileBytes(self.gpa, id, path, buffer.bytes);
+                errdefer doc.deinit(self.gpa);
+                if (path == null) try self.restoreUntitledName(doc, recovered_name orelse tab.name);
+                doc.disk_digest = baseline;
+                if (dirty) {
+                    doc.markRecovered();
+                    doc.recovery_key = recovery.key;
+                    doc.recovery_revision = doc.table.revision;
+                }
+                self.applyDocSettings(doc);
+                self.restoreDocView(doc, tab.view());
+                return doc;
+            }
+            // Missing recovery snapshot: keep the existing manifest intact and warn the user.
+            self.session_restore_failed = true;
         }
-        try session_mod.save(self.gpa, .{ .folder = self.tree.root_path, .tabs = tabs.items, .active = active });
+        if (!restore_workspace) return null;
+
+        if (tab.path) |path| {
+            if (self.findDocByPath(path) != null) return null;
+        }
+        const doc = try self.gpa.create(Document);
+        errdefer self.gpa.destroy(doc);
+        if (tab.path) |path| {
+            doc.* = try Document.initFromFileBytes(self.gpa, id, path, "");
+            doc.deferred_view = tab.view();
+        } else {
+            doc.* = try Document.initEmpty(self.gpa, id, tab.name orelse "untitled");
+            self.restoreDocView(doc, tab.view());
+        }
+        self.applyDocSettings(doc);
+        return doc;
+    }
+
+    fn restoreUntitledName(self: *App, doc: *Document, name: ?[]const u8) !void {
+        const replacement = try self.gpa.dupe(u8, name orelse return);
+        self.gpa.free(doc.display_name);
+        doc.display_name = replacement;
+    }
+
+    fn findDocByPath(self: *const App, path: []const u8) ?*Document {
+        for (self.docs.items) |doc| {
+            if (std.ascii.eqlIgnoreCase(doc.path orelse continue, path)) return doc;
+        }
+        return null;
+    }
+
+    fn restoreDocView(self: *App, doc: *Document, view: Document.View) void {
+        var caret = @min(view.caret, doc.table.totalBytes());
+        while (caret != 0) : (caret -= 1) {
+            const byte = doc.table.byteAt(caret) orelse break;
+            if (byte & 0xc0 != 0x80) break;
+        }
+        doc.cursors.items.items[0] = Selection.caret(caret);
+        if (self.initial_layout_pending) {
+            // Defer scroll clamping until DirectWrite font metrics arrive in finishInitialLayout.
+            doc.pending_view = view;
+            return;
+        }
+        doc.pending_view = null;
+        const caret_y = self.ed_cell_h * @as(f32, @floatFromInt(doc.table.offsetToLineCol(caret).line));
+        const max_y = self.ed_cell_h * @as(f32, @floatFromInt(doc.lineCount() - 1));
+        const max_x = self.ed_cell_w * @as(f32, @floatFromInt(doc.table.totalBytes())) * @as(f32, @floatFromInt(doc.tab_size));
+        doc.scroll_y = @min(view.scroll_y orelse caret_y, max_y);
+        doc.target_scroll_y = doc.scroll_y;
+        doc.scroll_x = @min(view.scroll_x orelse 0, max_x);
+        doc.target_scroll_x = doc.scroll_x;
+    }
+
+    fn ensureDocLoaded(self: *App, doc: *Document) bool {
+        const view = doc.deferred_view orelse return true;
+        const loaded = self.readNamedDoc(doc.id, doc.path.?) catch |err| {
+            self.reportOpenError(err);
+            return false;
+        };
+        doc.deinit(self.gpa);
+        doc.* = loaded;
+        self.restoreDocView(doc, view);
+        return true;
+    }
+
+    fn firstUsableDoc(self: *App) ?*Document {
+        for (self.docs.items) |doc| {
+            if (doc.deferred_view == null) return doc;
+        }
+        for (self.docs.items) |doc| {
+            if (self.ensureDocLoaded(doc)) return doc;
+        }
+        return null;
+    }
+
+    fn snapshotDocument(self: *App, doc: *const Document) !Document.RecoveryKey {
+        if (doc.table.totalBytes() > session_mod.max_recovery_bytes) return error.RecoveryTooLarge;
+        const bytes = try doc.exportBytes(self.gpa);
+        defer self.gpa.free(bytes);
+        return session_mod.writeRecovery(bytes);
+    }
+
+    fn rememberSession(self: *App) !void {
+        const Update = struct { doc: *Document, key: ?Document.RecoveryKey };
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const tabs = try scratch.alloc(session_mod.Tab, self.docs.items.len);
+        const updates = try scratch.alloc(Update, tabs.len);
+        var update_count: usize = 0;
+        var committed = false;
+        defer if (!committed) {
+            for (updates[0..update_count]) |update| {
+                if (update.key) |key| session_mod.removeRecovery(key);
+            }
+        };
+        var snapshot_error: ?anyerror = null;
+        for (self.docs.items, tabs) |doc, *tab| {
+            const view: Document.View = doc.deferred_view orelse doc.pending_view orelse .{
+                .caret = doc.cursors.primarySelection().head,
+                .scroll_x = doc.target_scroll_x,
+                .scroll_y = doc.target_scroll_y,
+            };
+            const dirty = doc.isDirty() and std.mem.indexOfScalar(u32, self.quit_discarded.items, doc.id) == null;
+            const key = if (!dirty) null else if (doc.recovery_key != null and doc.recovery_revision == doc.table.revision)
+                doc.recovery_key
+            else
+                self.snapshotDocument(doc) catch |err| blk: {
+                    // A large or unwritable buffer must not block other recovery.
+                    snapshot_error = err;
+                    break :blk doc.recovery_key;
+                };
+            if (!std.meta.eql(key, doc.recovery_key)) {
+                updates[update_count] = .{ .doc = doc, .key = key };
+                update_count += 1;
+            }
+            tab.* = .{
+                .id = doc.id,
+                .path = doc.path,
+                .name = if (doc.path == null) doc.display_name else null,
+                .caret = view.caret,
+                .scroll_x = view.scroll_x,
+                .scroll_y = view.scroll_y,
+                .recovery = if (key) |snapshot| .{ .key = snapshot, .base = doc.disk_digest } else null,
+            };
+        }
+
+        var editor_panes = self.panes;
+        if (editor_panes.focusedLeaf()) |leaf| {
+            if (leaf.kind == .terminal) {
+                if (self.session_editor_focus) |id| {
+                    if (editor_panes.findLeaf(id) != null) editor_panes.focused_pane_id = id;
+                }
+            }
+        }
+        const layout = try editor_panes.exportEditorLayout(scratch);
+        var active: ?u32 = if (layout.focused) |index| layout.nodes[index].editor.tab else null;
+        if (active == null) {
+            for (layout.nodes) |node| {
+                if (node == .editor) {
+                    active = node.editor.tab;
+                    break;
+                }
+            }
+        }
+        if (active == null and tabs.len != 0) active = tabs[0].id;
+        try session_mod.save(scratch, .{ .folder = self.tree.root_path, .tabs = tabs, .active = active, .layout = layout });
+        committed = true;
+        // Old snapshots remain readable until the new manifest is durable.
+        for (updates[0..update_count]) |update| {
+            self.removeDocRecovery(update.doc);
+            update.doc.recovery_key = update.key;
+            update.doc.recovery_revision = update.doc.table.revision;
+        }
+        if (snapshot_error) |err| return err;
+    }
+
+    fn removeDocRecovery(self: *App, doc: *Document) void {
+        if (self.session_lock != null and !self.session_restore_failed) {
+            if (doc.recovery_key) |key| session_mod.removeRecovery(key);
+        }
+        doc.recovery_key = null;
+    }
+
+    fn flushSession(self: *App) void {
+        if (self.session_lock == null or self.session_restore_failed or self.initial_layout_pending) return;
+        self.session_deadline = null;
+        platform.c.sweep_window_schedule_session_wake(0);
+        self.rememberSession() catch |err| {
+            if (!self.session_write_warned) self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Session recovery not updated", @errorName(err));
+            self.session_write_warned = true;
+            return;
+        };
+        self.session_write_warned = false;
+    }
+
+    fn scheduleSession(self: *App) void {
+        if (self.session_lock == null or self.session_restore_failed or self.initial_layout_pending) return;
+        const delay = 750;
+        const now = platform.tickMs();
+        if (self.session_deadline == null) {
+            self.session_max_deadline = now + 4000;
+            platform.c.sweep_window_schedule_session_wake(delay);
+        }
+        self.session_deadline = @min(now + delay, self.session_max_deadline);
+    }
+
+    fn onSessionWake(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *App = @ptrCast(@alignCast(ctx.?));
+        const deadline = self.session_deadline orelse return;
+        const now = platform.tickMs();
+        if (deadline > now) {
+            platform.c.sweep_window_schedule_session_wake(@intCast(deadline - now));
+            return;
+        }
+        self.session_deadline = null;
+        self.rememberSession() catch |err| {
+            if (!self.session_write_warned) self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Session recovery not updated", @errorName(err));
+            self.session_write_warned = true;
+            return;
+        };
+        self.session_write_warned = false;
     }
 
     fn effectiveTabSize(self: *const App, lang: syntax.Language) u8 {
         return if (self.tab_size_overridden) self.settings.tab_size else lang.defaultTabSize();
+    }
+
+    fn applyDocSettings(self: *const App, doc: *Document) void {
+        doc.tab_size = self.effectiveTabSize(doc.language);
+        doc.insert_spaces = self.settings.insert_spaces;
+        doc.auto_closing_brackets = self.settings.auto_closing_brackets;
+        doc.auto_indent = self.settings.auto_indent;
+    }
+
+    fn readNamedDoc(self: *const App, id: u32, path: []const u8) !Document {
+        const bytes = try platform.readFileAlloc(self.gpa, path);
+        defer self.gpa.free(bytes);
+        var doc = try Document.initFromFileBytes(self.gpa, id, path, bytes);
+        if (self.restore_session) doc.disk_digest = session_mod.digest(bytes);
+        self.applyDocSettings(&doc);
+        return doc;
+    }
+
+    fn reportOpenError(self: *App, err: anyerror) void {
+        if (self.initial_layout_pending) {
+            self.startup_open_error = @errorName(err);
+        } else {
+            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Open Failed", @errorName(err));
+        }
     }
 
     fn newScratchDoc(self: *App) !*Document {
@@ -511,10 +828,8 @@ pub const App = struct {
         const doc = try self.gpa.create(Document);
         errdefer self.gpa.destroy(doc);
         doc.* = try Document.initEmpty(self.gpa, id, name);
-        doc.tab_size = self.effectiveTabSize(doc.language);
-        doc.insert_spaces = self.settings.insert_spaces;
-        doc.auto_closing_brackets = self.settings.auto_closing_brackets;
-        doc.auto_indent = self.settings.auto_indent;
+        errdefer doc.deinit(self.gpa);
+        self.applyDocSettings(doc);
         try self.docs.append(self.gpa, doc);
         self.assignDocToFocusedEditorPane(doc.id);
         if (!self.initial_layout_pending) self.updateWindowTitle();
@@ -523,43 +838,32 @@ pub const App = struct {
 
     fn openFile(self: *App, path: []const u8) !void {
         // Focus existing tab if already open.
-        for (self.docs.items) |d| {
-            if (d.path) |p| {
-                if (std.ascii.eqlIgnoreCase(p, path)) {
-                    self.sidebar_focused = false;
-                    self.assignDocToFocusedEditorPane(d.id);
-                    if (!self.initial_layout_pending) {
-                        self.updateWindowTitle();
-                        platform.c.sweep_window_invalidate();
-                    }
-                    return;
-                }
-            }
-        }
-
-        const bytes = platform.readFileAlloc(self.gpa, path) catch |err| {
-            if (self.initial_layout_pending) {
-                self.startup_open_error = @errorName(err);
-            } else {
-                self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Open Failed", @errorName(err));
+        if (self.findDocByPath(path)) |doc| {
+            self.sidebar_focused = false;
+            self.assignDocToFocusedEditorPane(doc.id);
+            if (!self.initial_layout_pending) {
+                self.updateWindowTitle();
+                platform.c.sweep_window_invalidate();
             }
             return;
-        };
-        defer self.gpa.free(bytes);
+        }
 
-        const id = self.next_doc_id;
-        self.next_doc_id += 1;
+        var loaded = self.readNamedDoc(self.next_doc_id, path) catch |err| {
+            self.reportOpenError(err);
+            return;
+        };
+        errdefer loaded.deinit(self.gpa);
         const doc = try self.gpa.create(Document);
         errdefer self.gpa.destroy(doc);
-        doc.* = try Document.initFromFileBytes(self.gpa, id, path, bytes);
-        doc.tab_size = self.effectiveTabSize(doc.language);
-        doc.insert_spaces = self.settings.insert_spaces;
-        doc.auto_closing_brackets = self.settings.auto_closing_brackets;
-        doc.auto_indent = self.settings.auto_indent;
+        doc.* = loaded;
+        self.next_doc_id += 1;
 
         // Replace untouched initial empty scratch doc.
-        if (self.docs.items.len == 1 and self.docs.items[0].path == null and !self.docs.items[0].isDirty() and self.docs.items[0].table.totalBytes() == 0) {
+        if (self.docs.items.len == 1 and self.panes.root.?.kind == .leaf and
+            self.docs.items[0].path == null and !self.docs.items[0].isDirty() and self.docs.items[0].table.totalBytes() == 0)
+        {
             const old = self.docs.items[0];
+            self.removeDocRecovery(old);
             old.deinit(self.gpa);
             self.gpa.destroy(old);
             self.docs.items[0] = doc;
@@ -580,6 +884,7 @@ pub const App = struct {
         if (!self.initial_layout_pending) self.stopWorkspaceTools(null);
         self.cancelStartupIndex();
         try self.tree.setRoot(self.gpa, dir_path);
+        self.scheduleSession();
         if (self.initial_layout_pending) {
             self.startup_index = file_index.StartupJob.start(self.gpa, dir_path) catch null;
         }
@@ -602,6 +907,7 @@ pub const App = struct {
         self.cancelSidebarInline();
         self.stopWorkspaceTools(null);
         self.tree.clear(self.gpa);
+        self.scheduleSession();
         self.selected_sidebar_node = null;
         self.hovered_sidebar_row = null;
         self.hovered_sidebar_action = null;
@@ -692,15 +998,22 @@ pub const App = struct {
         if (self.panes.focusedLeaf()) |leaf| {
             if (leaf.kind == .editor) {
                 if (leaf.active_doc_id) |id| {
-                    if (self.findDoc(id)) |d| return d;
+                    if (self.findDoc(id)) |d| {
+                        if (d.deferred_view == null) return d;
+                    }
                 }
             }
         }
-        if (self.docs.items.len > 0) return self.docs.items[0];
+        for (self.docs.items) |doc| {
+            if (doc.deferred_view == null) return doc;
+        }
         return null;
     }
 
     fn assignDocToFocusedEditorPane(self: *App, doc_id: u32) void {
+        const doc = self.findDoc(doc_id) orelse return;
+        if (!self.ensureDocLoaded(doc)) return;
+        defer self.scheduleSession();
         self.editor_chord_deadline = null;
         self.column_selection = null;
         if (!self.initial_layout_pending) self.dismissCompletion();
@@ -730,6 +1043,10 @@ pub const App = struct {
     }
 
     fn beginSave(self: *App, doc: *Document, force_dialog: bool, after: format_save.After) !void {
+        if (!self.ensureDocLoaded(doc)) {
+            self.finishSave(doc.id, after, false);
+            return;
+        }
         if (force_dialog) {
             if (self.findSaveJob(doc.id)) |job| {
                 if (job.after != .none) return;
@@ -751,6 +1068,7 @@ pub const App = struct {
                 return;
             }
             try self.setDocumentPath(doc, path_buf[0..out_len]);
+            doc.disk_digest = null;
         }
         const path = doc.path.?;
 
@@ -880,7 +1198,7 @@ pub const App = struct {
                 if (changed) {
                     bytes = formatted;
                     self.afterFormatEdit(doc);
-                    if (!job.save_requested) self.markDocChanged(doc);
+                    if (!job.save_requested) self.markDocChanged(doc) else self.scheduleSession();
                 }
             }
             if (job.save_requested) {
@@ -916,6 +1234,14 @@ pub const App = struct {
             return false;
         };
         doc.markSaved();
+        if (self.restore_session) doc.disk_digest = session_mod.digest(bytes);
+        if (doc.recovery_key != null) {
+            // Update session.json before deleting the snapshot so a crash never leaves a dangling reference.
+            self.flushSession();
+            if (doc.recovery_key != null) self.removeDocRecovery(doc);
+        } else {
+            self.scheduleSession();
+        }
         self.lsp.saved(self.gpa, doc);
         self.updateWindowTitle();
         if (warning) |message| {
@@ -931,8 +1257,14 @@ pub const App = struct {
         switch (after) {
             .none => {},
             .close_tab => if (saved) self.closeDocById(doc_id, true) catch {},
-            .quit => if (saved) platform.c.sweep_window_close() else self.quit_discarded.clearRetainingCapacity(),
+            .quit => if (saved) platform.c.sweep_window_close() else self.cancelQuitDiscards(),
         }
+    }
+
+    fn cancelQuitDiscards(self: *App) void {
+        if (self.quit_discarded.items.len == 0) return;
+        self.quit_discarded.clearRetainingCapacity();
+        self.scheduleSession();
     }
 
     fn setDocumentPath(self: *App, doc: *Document, path: []const u8) !void {
@@ -942,6 +1274,7 @@ pub const App = struct {
         try doc.setFilePath(self.gpa, path);
         if (self.findSaveJob(doc.id)) |job| job.repeat_revision = null;
         doc.tab_size = self.effectiveTabSize(doc.language);
+        self.scheduleSession();
     }
 
     fn closeDocById(self: *App, doc_id: u32, force: bool) !void {
@@ -959,6 +1292,10 @@ pub const App = struct {
             self.openConfirmCloseDialog(doc.display_name);
             return;
         }
+        var leaves: std.ArrayList(*PaneSlot) = .empty;
+        defer leaves.deinit(self.gpa);
+        try self.panes.collectLeaves(self.gpa, &leaves);
+        const old_recovery = doc.recovery_key;
         self.dismissCompletion();
         self.lsp.forget(self.gpa, doc);
         var replacement_idx: usize = 0;
@@ -971,17 +1308,21 @@ pub const App = struct {
                 break;
             }
         }
-        if (self.docs.items.len == 0) {
-            _ = try self.newScratchDoc();
-        } else {
-            var leaves: std.ArrayList(*PaneSlot) = .empty;
-            defer leaves.deinit(self.gpa);
-            try self.panes.collectLeaves(self.gpa, &leaves);
-            for (leaves.items) |leaf| {
-                if (leaf.kind == .editor and leaf.active_doc_id == doc_id) {
-                    leaf.active_doc_id = self.docs.items[@min(replacement_idx, self.docs.items.len - 1)].id;
-                }
+        var replacement: ?u32 = if (self.docs.items.len == 0) (try self.newScratchDoc()).id else null;
+        for (leaves.items) |leaf| {
+            if (leaf.kind != .editor or leaf.active_doc_id != doc_id) continue;
+            if (replacement == null) {
+                const next = self.docs.items[@min(replacement_idx, self.docs.items.len - 1)];
+                const loaded = if (self.ensureDocLoaded(next)) next else self.firstUsableDoc() orelse try self.newScratchDoc();
+                replacement = loaded.id;
             }
+            leaf.active_doc_id = replacement;
+        }
+        if (old_recovery) |key| {
+            self.flushSession();
+            if (self.session_lock != null and !self.session_restore_failed) session_mod.removeRecovery(key);
+        } else {
+            self.scheduleSession();
         }
         self.updateWindowTitle();
         platform.c.sweep_window_invalidate();
@@ -1161,8 +1502,8 @@ pub const App = struct {
     fn detachOrReplaceTerminalLeaf(self: *App, pid: u32) void {
         if (!self.panes.closePane(self.gpa, pid)) {
             if (self.panes.findLeaf(pid)) |leaf| {
-                const doc_id: ?u32 = if (self.docs.items.len > 0)
-                    self.docs.items[0].id
+                const doc_id: ?u32 = if (self.firstUsableDoc()) |d|
+                    d.id
                 else if (self.newScratchDoc()) |d|
                     d.id
                 else |_|
@@ -1172,6 +1513,7 @@ pub const App = struct {
                 leaf.terminal_id = null;
             }
         }
+        self.scheduleSession();
     }
 
     fn hideTerminalPane(self: *App, pid: u32) void {
@@ -1231,6 +1573,7 @@ pub const App = struct {
             return;
         }
         if (self.panes.closePane(self.gpa, pid)) {
+            self.scheduleSession();
             self.layoutWorkspace();
             platform.c.sweep_window_invalidate();
         }
@@ -1429,12 +1772,14 @@ pub const App = struct {
                 const leaf = self.panes.findLeaf(pid) orelse return;
                 const doc = self.docForLeaf(leaf) orelse return;
                 doc.target_scroll_y = v;
+                self.scheduleSession();
                 if (immediate) doc.scroll_y = v;
             },
             .editor_h => |pid| {
                 const leaf = self.panes.findLeaf(pid) orelse return;
                 const doc = self.docForLeaf(leaf) orelse return;
                 doc.target_scroll_x = v;
+                self.scheduleSession();
                 if (immediate) doc.scroll_x = v;
             },
         }
@@ -1549,6 +1894,7 @@ pub const App = struct {
     }
 
     fn resetCursorBlink(self: *App) void {
+        self.scheduleSession();
         self.cursor_visible = true;
         if (self.settings.cursor_blink) {
             platform.c.sweep_window_schedule_cursor_wake(530);
@@ -2483,6 +2829,7 @@ pub const App = struct {
                     if (d.cutText(self.gpa, platform.tickMs())) |txt| {
                         defer self.gpa.free(txt);
                         platform.writeClipboard(txt);
+                        self.markDocChanged(d);
                         self.updateWindowTitle();
                     } else |_| {}
                 }
@@ -2516,8 +2863,10 @@ pub const App = struct {
             },
             .tab_split_right, .tab_split_down => {
                 if (tab_doc) |id| {
+                    if (!self.ensureDocLoaded(self.findDoc(id) orelse return)) return;
                     const axis: pane_tree.SplitAxis = if (action == .tab_split_right) .horizontal else .vertical;
                     _ = self.panes.splitPane(self.gpa, self.panes.focused_pane_id, axis, 0.5, .editor, id, null) catch {};
+                    self.scheduleSession();
                     self.layoutWorkspace();
                 }
             },
@@ -2604,11 +2953,13 @@ pub const App = struct {
             .split_editor_right => {
                 const did = if (doc_opt) |d| d.id else null;
                 _ = self.panes.splitPane(self.gpa, self.panes.focused_pane_id, .horizontal, 0.5, .editor, did, null) catch {};
+                self.scheduleSession();
                 self.layoutWorkspace();
             },
             .split_editor_down => {
                 const did = if (doc_opt) |d| d.id else null;
                 _ = self.panes.splitPane(self.gpa, self.panes.focused_pane_id, .vertical, 0.5, .editor, did, null) catch {};
+                self.scheduleSession();
                 self.layoutWorkspace();
             },
             .toggle_zoom_pane => {
@@ -2869,7 +3220,10 @@ pub const App = struct {
             const focused = leaf.id == self.panes.focused_pane_id;
             if (focused) self.observeLspFocus(leaf.active_doc_id, leaf.kind == .editor);
             if (leaf.kind == .editor) {
-                if (focused) focused_vp = self.editorViewportRect(leaf);
+                if (focused) {
+                    self.session_editor_focus = leaf.id;
+                    focused_vp = self.editorViewportRect(leaf);
+                }
                 self.renderEditorPane(leaf, focused, multi, cp, sp, m);
             } else {
                 self.renderTerminalPane(leaf, focused, cp, m);
@@ -3015,6 +3369,7 @@ pub const App = struct {
     }
 
     fn markDocChanged(self: *App, doc: *Document) void {
+        self.scheduleSession();
         self.clearHover();
         if (!self.lsp_enabled or !lsp_mod.supports(doc.path orelse "")) return;
         self.doc_sync_doc_id = doc.id;
@@ -4127,8 +4482,18 @@ pub const App = struct {
             if (job.ready()) onWorkspaceIndexWake(self) else platform.c.sweep_window_schedule_workspace_index_wake(true);
         }
         self.layoutWorkspace();
-        if (self.panes.focusedLeaf()) |pane| {
-            for (self.docs.items) |doc| self.ensureCaretVisible(doc, pane);
+        for (self.docs.items) |doc| {
+            if (doc.pending_view) |view| {
+                self.restoreDocView(doc, view);
+                if (view.scroll_y == null) {
+                    if (self.panes.focusedLeaf()) |pane| self.ensureCaretVisible(doc, pane);
+                }
+            }
+        }
+        if (!self.session_layout_restored) {
+            if (self.panes.focusedLeaf()) |pane| {
+                if (self.activeEditorDoc()) |doc| self.ensureCaretVisible(doc, pane);
+            }
         }
         self.updateWindowTitle();
         self.resetCursorBlink();
@@ -4141,6 +4506,13 @@ pub const App = struct {
             self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Saved shell profiles could not be loaded", "Check %LOCALAPPDATA%\\Sweep\\shell-profiles.json.");
         } else if (self.shell_profiles_omitted) {
             self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Some Lua shell profiles were skipped", "Check for duplicate names or more than 10 custom profiles.");
+        }
+        if (self.session_restore_failed) {
+            self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Session recovery could not be loaded", "Sweep left the existing recovery files in %LOCALAPPDATA%\\Sweep.");
+        } else if (self.session_conflict) {
+            self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Unsaved changes opened as a recovered copy", "The original file changed, is unavailable, or is already open.");
+        } else if (self.restore_session and self.session_lock == null) {
+            self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Session recovery unavailable", "Only one Sweep window can own the session store at a time.");
         }
     }
 
@@ -4350,6 +4722,7 @@ pub const App = struct {
         const step = if (page) @max(self.ed_cell_h, viewport.height - self.ed_cell_h) else self.ed_cell_h;
         const delta = if (down) step else -step;
         doc.target_scroll_y = std.math.clamp(doc.target_scroll_y + delta, 0, self.maxScrollY(doc, viewport.height));
+        self.scheduleSession();
         platform.c.sweep_window_request_animation_frame();
     }
 
@@ -4579,22 +4952,22 @@ pub const App = struct {
         if (alt and !ctrl and !shift) {
             switch (vk) {
                 0x25 => {
-                    _ = self.panes.focusDirection(self.gpa, .left) catch {};
+                    if (self.panes.focusDirection(self.gpa, .left) catch false) self.scheduleSession();
                     platform.c.sweep_window_invalidate();
                     return true;
                 },
                 0x26 => {
-                    _ = self.panes.focusDirection(self.gpa, .up) catch {};
+                    if (self.panes.focusDirection(self.gpa, .up) catch false) self.scheduleSession();
                     platform.c.sweep_window_invalidate();
                     return true;
                 },
                 0x27 => {
-                    _ = self.panes.focusDirection(self.gpa, .right) catch {};
+                    if (self.panes.focusDirection(self.gpa, .right) catch false) self.scheduleSession();
                     platform.c.sweep_window_invalidate();
                     return true;
                 },
                 0x28 => {
-                    _ = self.panes.focusDirection(self.gpa, .down) catch {};
+                    if (self.panes.focusDirection(self.gpa, .down) catch false) self.scheduleSession();
                     platform.c.sweep_window_invalidate();
                     return true;
                 },
@@ -5599,6 +5972,7 @@ pub const App = struct {
         // Pane click
         if (self.panes.hitTestPane(x, y)) |pid| {
             self.panes.focused_pane_id = pid;
+            self.scheduleSession();
             const leaf = self.panes.findLeaf(pid) orelse return;
             if (leaf.kind == .terminal and clicks == 1) {
                 self.terminal_link_press = self.updateTerminalLinkHover(leaf, x, y);
@@ -5666,7 +6040,10 @@ pub const App = struct {
 
         if (self.tab_bar.drag_id != null) {
             self.updateTabLayout();
-            if (self.tab_bar.dragMove(self.docs.items, x, platform.c.sweep_animations_enabled())) platform.c.sweep_window_invalidate();
+            if (self.tab_bar.dragMove(self.docs.items, x, platform.c.sweep_animations_enabled())) {
+                self.scheduleSession();
+                platform.c.sweep_window_invalidate();
+            }
             return platform.c.SWEEP_CURSOR_ARROW;
         }
 
@@ -5687,6 +6064,7 @@ pub const App = struct {
                     .horizontal => branch.kind.branch.ratio = std.math.clamp((x - wr.x) / @max(wr.width, 1.0), 0.15, 0.85),
                     .vertical => branch.kind.branch.ratio = std.math.clamp((y - wr.y) / @max(wr.height, 1.0), 0.15, 0.85),
                 }
+                self.scheduleSession();
                 self.layoutWorkspace();
                 platform.c.sweep_window_invalidate();
                 return if (branch.kind.branch.axis == .horizontal) platform.c.SWEEP_CURSOR_SIZE_WE else platform.c.SWEEP_CURSOR_SIZE_NS;
@@ -6005,6 +6383,21 @@ pub const App = struct {
         while (next) |job| : (next = job.next) {
             if (job.after == .quit) return false;
         }
+        // Finish user-requested saves before taking the final workspace snapshot.
+        next = self.save_jobs;
+        while (next) |job| : (next = job.next) {
+            if (!job.save_requested or job.discarded or self.findDoc(job.doc_id) == null) continue;
+            job.after = .quit;
+            return false;
+        }
+        if (self.session_lock != null and !self.session_restore_failed) {
+            if (self.rememberSession()) |_| {
+                return true;
+            } else |err| {
+                std.log.warn("could not save Sweep session: {s}", .{@errorName(err)});
+            }
+        }
+        // If hot exit cannot make unsaved text durable, don't exit without asking.
         for (self.docs.items) |doc| {
             if (doc.isDirty() and std.mem.indexOfScalar(u32, self.quit_discarded.items, doc.id) == null) {
                 self.pending_close_doc_id = doc.id;
@@ -6013,15 +6406,6 @@ pub const App = struct {
                 return false;
             }
         }
-        next = self.save_jobs;
-        while (next) |job| : (next = job.next) {
-            if (job.discarded or self.findDoc(job.doc_id) == null) continue;
-            job.after = .quit;
-            return false;
-        }
-        if (self.restore_session) self.rememberSession() catch |err| {
-            std.log.warn("could not save Sweep session: {s}", .{@errorName(err)});
-        };
         return true;
     }
 
@@ -6046,7 +6430,7 @@ pub const App = struct {
                 }
                 self.pending_close_doc_id = null;
                 self.pending_quit_after_close = false;
-                self.quit_discarded.clearRetainingCapacity();
+                self.cancelQuitDiscards();
                 self.active_dialog = .none;
                 platform.c.sweep_window_invalidate();
             },
@@ -6232,11 +6616,13 @@ pub const App = struct {
                     doc.search.findAll(self.gpa, &doc.table, 0) catch {};
                 }
                 const now = platform.tickMs();
+                const revision = doc.table.revision;
                 if (ev == platform.c.SWEEP_DIALOG_EV_REPLACE) {
                     _ = doc.replaceCurrent(self.gpa, t2, now) catch false;
                 } else {
                     _ = doc.replaceAll(self.gpa, t2, now) catch 0;
                 }
+                if (doc.table.revision != revision) self.markDocChanged(doc);
                 const cur: u32 = if (doc.search.active_match) |idx| @intCast(idx + 1) else 0;
                 platform.c.sweep_dialog_update_match_status(cur, @intCast(doc.search.matches.items.len));
                 self.updateWindowTitle();
@@ -6256,7 +6642,7 @@ pub const App = struct {
                                 if (d.path) |dp| {
                                     const match = std.ascii.eqlIgnoreCase(dp, target) or
                                         (self.sidebar_target_is_dir and dp.len > target.len and (dp[target.len] == '\\' or dp[target.len] == '/') and std.ascii.eqlIgnoreCase(dp[0..target.len], target));
-                                    if (match) {
+                                    if (match and !d.isDirty()) {
                                         self.closeDocById(d.id, true) catch {};
                                     }
                                 }
@@ -6282,7 +6668,7 @@ pub const App = struct {
                     } else if (self.pending_quit_after_close) {
                         self.quit_discarded.append(self.gpa, did) catch {
                             self.pending_quit_after_close = false;
-                            self.quit_discarded.clearRetainingCapacity();
+                            self.cancelQuitDiscards();
                             return;
                         };
                         if (self.findSaveJob(did)) |job| job.discarded = true;
