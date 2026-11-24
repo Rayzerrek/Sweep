@@ -42,6 +42,7 @@ bool wideToUtf8(const wchar_t* wide, uint8_t* out, size_t cap, size_t* out_len) 
 constexpr size_t kUserPathChars = 32768;
 constexpr wchar_t kConfigFile[] = L"\\config.lua";
 constexpr wchar_t kSessionFile[] = L"\\session.json";
+constexpr wchar_t kWorkspaceTrustFile[] = L"\\workspace-trust.json";
 constexpr wchar_t kShellProfilesFile[] = L"\\shell-profiles.json";
 constexpr wchar_t kTempSuffix[] = L".tmp";
 constexpr int kGuidChars = 39; // Braces and NUL.
@@ -309,6 +310,50 @@ extern "C" int sweep_read_session(uint8_t** out_bytes, size_t* out_len) {
 
 extern "C" bool sweep_write_session(const uint8_t* bytes, size_t len) {
     return writeUserFile(kSessionFile, ARRAYSIZE(kSessionFile), SWEEP_SESSION_MAX_BYTES, bytes, len);
+}
+
+extern "C" int sweep_read_workspace_trust(uint8_t** out_bytes, size_t* out_len) {
+    return readUserFile(kWorkspaceTrustFile, ARRAYSIZE(kWorkspaceTrustFile), SWEEP_WORKSPACE_TRUST_MAX_BYTES, out_bytes, out_len);
+}
+
+extern "C" bool sweep_write_workspace_trust(const uint8_t* bytes, size_t len) {
+    return writeUserFile(kWorkspaceTrustFile, ARRAYSIZE(kWorkspaceTrustFile), SWEEP_WORKSPACE_TRUST_MAX_BYTES, bytes, len);
+}
+
+extern "C" int sweep_final_path(const uint8_t* path_utf8, size_t path_len, bool directory,
+                                uint8_t* out_utf8, size_t cap, size_t* out_len) {
+    wchar_t path[kUserPathChars];
+    if (!path_utf8 || !path_len || path_len >= kUserPathChars || !cap || cap > kUserPathChars ||
+        !utf8ToWide(path_utf8, path_len, path, ARRAYSIZE(path))) return 0;
+    constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    HANDLE handle = CreateFileW(path, FILE_READ_ATTRIBUTES, share, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        if (directory || GetLastError() != ERROR_FILE_NOT_FOUND) return 0;
+        // Never treat a dangling link as a new file in the link's parent.
+        handle = CreateFileW(path, FILE_READ_ATTRIBUTES, share, nullptr, OPEN_EXISTING,
+                             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND ? 2 : 0;
+        CloseHandle(handle);
+        return 0;
+    }
+    BY_HANDLE_FILE_INFORMATION info = {};
+    const bool expectedType = GetFileType(handle) == FILE_TYPE_DISK && GetFileInformationByHandle(handle, &info) &&
+                              ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) == directory;
+    const DWORD len = expectedType ? GetFinalPathNameByHandleW(handle, path, ARRAYSIZE(path), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS) : 0;
+    CloseHandle(handle);
+    if (!len || len >= ARRAYSIZE(path) || wcsncmp(path, L"\\\\?\\", 4) != 0) return 0;
+    const wchar_t* finalPath = path + 4;
+    if (wcsncmp(finalPath, L"UNC\\", 4) == 0) {
+        path[6] = L'\\';
+        finalPath = path + 6;
+    } else if (len < 7 || path[5] != L':' || path[6] != L'\\') {
+        return 0;
+    }
+    const int written = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, finalPath, -1,
+                                            reinterpret_cast<char*>(out_utf8), static_cast<int>(cap), nullptr, nullptr);
+    if (!written) return 0;
+    *out_len = static_cast<size_t>(written - 1);
+    return 1;
 }
 
 extern "C" int sweep_read_shell_profiles(uint8_t** out_bytes, size_t* out_len) {

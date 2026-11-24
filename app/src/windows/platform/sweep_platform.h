@@ -211,8 +211,10 @@ bool sweep_write_file(const uint8_t* path_utf8, size_t path_len, const uint8_t* 
 
 // Direct process launch. On success stdout is owned by the caller (sweep_free_buffer).
 // Returns 1 for process/IO failure, 2 for timeout, 3 for oversized stdout.
+typedef bool (*SweepFormatterAuthorize)(void* context);
 int sweep_formatter_run(const char* const* argv, size_t argc, const char* cwd,
-                        const uint8_t* input, size_t input_len, uint8_t** output, size_t* output_len);
+                        const uint8_t* input, size_t input_len, uint8_t** output, size_t* output_len,
+                        SweepFormatterAuthorize authorize, void* context);
 // Per-user Lua configuration; read returns 1 (free with sweep_free_buffer), 0 if absent, or -1 on failure.
 #define SWEEP_CONFIG_MAX_BYTES (64 * 1024)
 int sweep_read_config(uint8_t** out_bytes, size_t* out_len);
@@ -220,6 +222,13 @@ int sweep_read_config(uint8_t** out_bytes, size_t* out_len);
 #define SWEEP_SESSION_MAX_BYTES (1024 * 1024)
 int sweep_read_session(uint8_t** out_bytes, size_t* out_len);
 bool sweep_write_session(const uint8_t* bytes, size_t len);
+// Per-user external tool approvals, independent of workspace files and Lua configuration.
+#define SWEEP_WORKSPACE_TRUST_MAX_BYTES (1024 * 1024)
+int sweep_read_workspace_trust(uint8_t** out_bytes, size_t* out_len);
+bool sweep_write_workspace_trust(const uint8_t* bytes, size_t len);
+// Final path: 1 if resolved, 2 if the file leaf truly does not exist, 0 otherwise.
+int sweep_final_path(const uint8_t* path_utf8, size_t path_len, bool directory,
+                     uint8_t* out_utf8, size_t cap, size_t* out_len);
 // Per-user shell profiles, independent of Lua configuration and session restore.
 #define SWEEP_SHELL_PROFILES_MAX_BYTES (512 * 1024)
 int sweep_read_shell_profiles(uint8_t** out_bytes, size_t* out_len);
