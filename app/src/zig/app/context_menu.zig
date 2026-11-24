@@ -14,6 +14,8 @@ const label_inset: f32 = 31.0;
 const right_inset: f32 = 12.0;
 const shortcut_gap: f32 = 16.0;
 
+pub const max_items = 16;
+
 pub const Action = union(enum) {
     sb_new_file,
     sb_new_folder,
@@ -105,8 +107,8 @@ pub const ContextMenu = struct {
     y: f32 = 0,
     width: f32 = 216,
     height: f32 = 0,
-    items: [16]Item = undefined,
-    rows: [16]Row = undefined,
+    items: [max_items]Item = undefined,
+    rows: [max_items]Row = undefined,
     count: usize = 0,
     row_h: f32 = base_row_h,
     sep_h: f32 = base_sep_h,

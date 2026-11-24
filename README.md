@@ -51,7 +51,27 @@ Use the terminal header’s chevron to open a new split with a specific shell. T
 
 **Terminal: Select Default Profile…** saves your choice per Windows user. It applies to new terminals opened with `` Ctrl+` `` or `` Ctrl+Shift+` ``; existing terminals keep their shell.
 
-Sweep detects PowerShell 7, Windows PowerShell, Command Prompt, Git Bash, and WSL (when a default distribution is registered) on first use, then reuses the list until restart. **Automatic** uses the first available profile in that order. The same order is used if the saved profile is no longer installed.
+Sweep detects PowerShell 7, Windows PowerShell, Command Prompt, Git Bash, and WSL (when a default distribution is registered) on first use, then reuses the list until restart. **Automatic** uses the first available profile in that order. If none is available, it uses the first configured custom profile. A saved profile that is no longer listed falls back to **Automatic**.
+
+### Custom profiles
+
+Add `terminal.profiles` to the table returned by `%LOCALAPPDATA%\Sweep\config.lua`, then restart Sweep:
+
+```lua
+return {
+  terminal = {
+    profiles = {
+      {
+        name = "PowerShell without profile",
+        executable = [[C:\Program Files\PowerShell\7\pwsh.exe]],
+        args = [[-NoLogo -NoProfile]],
+      },
+    },
+  },
+}
+```
+
+You can define up to 10 profiles with unique names. `executable` must be an absolute path to an `.exe`. `args` is optional and is passed as a Windows command-line string: quote values containing spaces. Custom profiles appear alongside detected shells and can be set as the default. Sweep remembers the custom default by name, so reordering the list does not change it.
 
 ## Format on Save
 

@@ -12,6 +12,7 @@ const pane_tree = @import("../workspace/pane_tree.zig");
 const ghostty_api = @import("../terminal/ghostty_api.zig");
 const term_sess = @import("../terminal/terminal_session.zig");
 const shell_profiles = @import("../terminal/shell_profile.zig");
+const custom_shell = @import("../terminal/custom_shell.zig");
 const scrollbar_mod = @import("scrollbar.zig");
 const tab_bar_mod = @import("tab_bar.zig");
 const context_menu_mod = @import("context_menu.zig");
@@ -108,6 +109,7 @@ pub const App = struct {
     settings: Settings,
     ghostty: ?ghostty_api.Api,
     shell_catalog: ?shell_profiles.Catalog = null,
+    custom_shells: custom_shell.List = .{},
     terminal_hover: ?TerminalButtonHit = null,
     terminal_press: ?TerminalButtonHit = null,
 
@@ -254,6 +256,7 @@ pub const App = struct {
             self.gpa.destroy(t);
         }
         self.terminals.deinit(self.gpa);
+        self.custom_shells.deinit(self.gpa);
         platform.c.sweep_pty_drain_closed();
 
         for (self.docs.items) |d| {
@@ -273,6 +276,7 @@ pub const App = struct {
             break :blk config_mod.Config{};
         };
         self.settings = cfg.editor;
+        self.custom_shells = cfg.custom_shells;
         self.tab_size_overridden = !smoke_test and cfg.tab_size_set;
         self.restore_session = !smoke_test and cfg.restore_session;
         self.lsp_enabled = !smoke_test and cfg.lsp_enabled;
@@ -857,18 +861,25 @@ pub const App = struct {
     }
 
     fn shellCatalog(self: *App) *shell_profiles.Catalog {
-        if (self.shell_catalog == null) self.shell_catalog = shell_profiles.Catalog.load();
+        if (self.shell_catalog == null) self.shell_catalog = shell_profiles.Catalog.load(self.custom_shells.profiles);
         return &self.shell_catalog.?;
     }
 
     fn openNewTerminalSplit(self: *App, requested: ?shell_profiles.Profile) void {
-        const profile = requested orelse self.shellCatalog().default() orelse {
+        const profile = requested orelse self.defaultShell() orelse {
             self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Terminal unavailable", "No installed shell profile was found.");
             return;
         };
         self.spawnTerminal(profile) catch {
             self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Could not open terminal", profile.label());
         };
+    }
+
+    fn defaultShell(self: *App) ?shell_profiles.Profile {
+        return self.shellCatalog().default() orelse if (self.custom_shells.profiles.len == 0)
+            null
+        else
+            .{ .custom = &self.custom_shells.profiles[0] };
     }
 
     fn spawnTerminal(self: *App, profile: shell_profiles.Profile) !void {
@@ -2031,19 +2042,20 @@ pub const App = struct {
 
     fn openShellMenu(self: *App, choose_default: bool) void {
         const catalog = self.shellCatalog().*;
-        const selected = if (choose_default) catalog.preferred else catalog.default();
-        var items: [shell_profiles.profiles.len]context_menu_mod.Item = undefined;
+        const selected = if (choose_default) catalog.preferred else self.defaultShell();
+        var items: [shell_profiles.builtins.len + custom_shell.max_count]context_menu_mod.Item = undefined;
+        comptime std.debug.assert(items.len <= context_menu_mod.max_items);
         var n: usize = 0;
-        for (shell_profiles.profiles) |profile| {
-            if (profile == .auto) {
+        for (shell_profiles.builtins) |builtin| {
+            if (builtin == .auto) {
                 if (!choose_default) continue;
-            } else if (!catalog.has(profile)) continue;
-            items[n] = .{
-                .action = if (choose_default) .{ .term_set_default = profile } else .{ .term_open_profile = profile },
-                .label = profile.label(),
-                .shortcut = if (selected == profile) "Default" else "",
-                .icon = .terminal,
-            };
+            } else if (!catalog.has(builtin)) continue;
+            items[n] = shellMenuItem(.{ .builtin = builtin }, choose_default, selected);
+            n += 1;
+        }
+        for (self.custom_shells.profiles, 0..) |*profile, i| {
+            items[n] = shellMenuItem(.{ .custom = profile }, choose_default, selected);
+            items[n].separator_before = i == 0 and n > 0;
             n += 1;
         }
         if (!choose_default) {
@@ -2058,6 +2070,15 @@ pub const App = struct {
         self.context_menu.target_doc_id = null;
         const anchor = self.terminalMenuAnchor();
         self.openMenu(anchor.x, anchor.y, items[0..n]);
+    }
+
+    fn shellMenuItem(profile: shell_profiles.Profile, choose_default: bool, selected: ?shell_profiles.Profile) context_menu_mod.Item {
+        return .{
+            .action = if (choose_default) .{ .term_set_default = profile } else .{ .term_open_profile = profile },
+            .label = profile.label(),
+            .shortcut = if (std.meta.eql(selected, @as(?shell_profiles.Profile, profile))) "Default" else "",
+            .icon = .terminal,
+        };
     }
 
     fn openTabContextMenu(self: *App, x: f32, y: f32, doc_id: u32) void {

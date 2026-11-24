@@ -231,11 +231,14 @@ enum {
 };
 // Window-thread only. Detection is lazy and cached for the life of the app.
 uint32_t sweep_shell_profiles(void);
-uint32_t sweep_shell_default(void);
-bool sweep_shell_set_default(uint32_t profile);
+#define SWEEP_SHELL_NAME_BYTES 128
+uint32_t sweep_shell_default(uint8_t* custom_name, size_t* custom_len);
+bool sweep_shell_set_default(uint32_t profile, SweepText custom_name);
 
 // ConPTY integrated terminal backend
-int sweep_pty_open(uint32_t token, uint16_t cols, uint16_t rows, uint32_t profile, const uint8_t* cwd_utf8, size_t cwd_len, SweepPty** out_pty);
+int sweep_pty_open(uint32_t token, uint16_t cols, uint16_t rows, uint32_t profile,
+                   SweepText custom_executable, SweepText custom_args,
+                   const uint8_t* cwd_utf8, size_t cwd_len, SweepPty** out_pty);
 int sweep_pty_write(SweepPty* pty, const uint8_t* bytes, size_t len);
 bool sweep_pty_resize(SweepPty* pty, uint16_t cols, uint16_t rows);
 void sweep_pty_close(SweepPty* pty);

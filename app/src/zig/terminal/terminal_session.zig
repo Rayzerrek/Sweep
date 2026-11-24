@@ -94,7 +94,10 @@ pub const TerminalSession = struct {
         var pty_ptr: ?*platform.Pty = null;
         const cwd_bytes: [*c]const u8 = if (cwd) |d| (if (d.len > 0) d.ptr else null) else null;
         const cwd_len: usize = if (cwd) |d| d.len else 0;
-        const open_err = platform.c.sweep_pty_open(token, safe_cols, safe_rows, @backingInt(profile), cwd_bytes, cwd_len, &pty_ptr);
+        const open_err = switch (profile) {
+            .builtin => |builtin| platform.c.sweep_pty_open(token, safe_cols, safe_rows, @backingInt(builtin), platform.text(""), platform.text(""), cwd_bytes, cwd_len, &pty_ptr),
+            .custom => |shell| platform.c.sweep_pty_open(token, safe_cols, safe_rows, platform.c.SWEEP_SHELL_AUTO, platform.text(shell.executable), platform.text(shell.args), cwd_bytes, cwd_len, &pty_ptr),
+        };
         if (open_err != 0) return error.PtyOpenFailed;
         errdefer if (pty_ptr) |p| platform.c.sweep_pty_close(p);
 
