@@ -49,6 +49,7 @@ constexpr UINT_PTR kToastTimerId = 3;
 constexpr UINT_PTR kLspWakeTimerId = 4;
 constexpr UINT_PTR kLspOutputTimerId = 5;
 constexpr UINT_PTR kGraphicsStartupTimerId = 6;
+constexpr UINT_PTR kSessionWakeTimerId = 7;
 constexpr UINT kLspOutputMessage = WM_APP + 3;
 constexpr UINT kFormatterDoneMessage = WM_APP + 4;
 constexpr UINT_PTR kWorkspaceIndexTimerId = 8;
@@ -744,6 +745,11 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (gCallbacks.cursor_wake) gCallbacks.cursor_wake(gCallbacks.context);
             return 0;
         }
+        if (wp == kSessionWakeTimerId) {
+            KillTimer(hwnd, kSessionWakeTimerId);
+            if (gCallbacks.session_wake) gCallbacks.session_wake(gCallbacks.context);
+            return 0;
+        }
         if (wp == kToastTimerId) {
             KillTimer(hwnd, kToastTimerId);
             gToast.visible = false;
@@ -783,6 +789,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(hwnd, kCursorTimerId);
         KillTimer(hwnd, kToastTimerId);
         KillTimer(hwnd, kLspWakeTimerId);
+        KillTimer(hwnd, kSessionWakeTimerId);
         KillTimer(hwnd, kLspOutputTimerId);
         KillTimer(hwnd, kGraphicsStartupTimerId);
         gLspWakeDeadline = 0;
@@ -1000,6 +1007,12 @@ extern "C" void sweep_window_schedule_lsp_wake(uint32_t delay_ms) {
         gLspWakeDeadline = GetTickCount64() + delay_ms;
         SetTimer(mainHwnd, kLspWakeTimerId, delay_ms, nullptr);
     }
+}
+
+extern "C" void sweep_window_schedule_session_wake(uint32_t delay_ms) {
+    if (!mainHwnd) return;
+    if (delay_ms) SetTimer(mainHwnd, kSessionWakeTimerId, delay_ms, nullptr);
+    else KillTimer(mainHwnd, kSessionWakeTimerId);
 }
 
 extern "C" void sweep_window_schedule_workspace_index_wake(bool pending) {

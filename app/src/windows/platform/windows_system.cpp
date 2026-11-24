@@ -42,6 +42,11 @@ bool wideToUtf8(const wchar_t* wide, uint8_t* out, size_t cap, size_t* out_len) 
 constexpr size_t kUserPathChars = 32768;
 constexpr wchar_t kConfigFile[] = L"\\config.lua";
 constexpr wchar_t kSessionFile[] = L"\\session.json";
+constexpr wchar_t kSessionLockFile[] = L"\\session.lock";
+constexpr wchar_t kRecoveryPrefix[] = L"\\recovery-";
+constexpr wchar_t kRecoverySuffix[] = L".txt";
+constexpr size_t kRecoveryPrefixLen = ARRAYSIZE(kRecoveryPrefix) - 1;
+constexpr size_t kRecoveryNameChars = kRecoveryPrefixLen + SWEEP_RECOVERY_KEY_BYTES + ARRAYSIZE(kRecoverySuffix);
 constexpr wchar_t kWorkspaceTrustFile[] = L"\\workspace-trust.json";
 constexpr wchar_t kShellProfilesFile[] = L"\\shell-profiles.json";
 constexpr wchar_t kTempSuffix[] = L".tmp";
@@ -56,8 +61,7 @@ size_t userDirectory(wchar_t (&path)[kUserPathChars]) {
     if (!drive && !unc) return 0;
     if (isSeparator(path[len - 1])) --len;
     constexpr wchar_t subdir[] = L"\\Sweep";
-    // Keep room for either filename; the temporary name is longer.
-    if (len + ARRAYSIZE(subdir) + kGuidChars + ARRAYSIZE(kTempSuffix) > ARRAYSIZE(path)) return 0;
+    if (len + ARRAYSIZE(subdir) - 1 + kRecoveryNameChars > ARRAYSIZE(path)) return 0;
     wmemcpy(path + len, subdir, ARRAYSIZE(subdir));
     return len + ARRAYSIZE(subdir) - 1;
 }
@@ -259,16 +263,40 @@ static int readUserFile(const wchar_t* name, size_t nameChars, size_t maxBytes, 
         CloseHandle(file);
         return -1;
     }
-    DWORD got = 0;
-    const bool read = len == 0 || (ReadFile(file, bytes, len, &got, nullptr) && got == len);
-    CloseHandle(file);
-    if (!read) {
-        free(bytes);
-        return -1;
+    DWORD read_total = 0;
+    while (read_total < len) {
+        DWORD got = 0;
+        if (!ReadFile(file, bytes + read_total, len - read_total, &got, nullptr) || got == 0) {
+            free(bytes);
+            CloseHandle(file);
+            return -1;
+        }
+        read_total += got;
     }
+    CloseHandle(file);
     *out_bytes = bytes;
     *out_len = len;
     return 1;
+}
+
+static bool atomicWrite(const wchar_t* temp, const wchar_t* path, const uint8_t* bytes, DWORD len, DWORD moveFlags) {
+    HANDLE file = CreateFileW(temp, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    bool written = true;
+    DWORD written_total = 0;
+    while (written_total < len) {
+        DWORD wrote = 0;
+        if (!WriteFile(file, bytes + written_total, len - written_total, &wrote, nullptr) || wrote == 0) {
+            written = false;
+            break;
+        }
+        written_total += wrote;
+    }
+    const bool flushed = written && FlushFileBuffers(file);
+    const bool closed = CloseHandle(file) != FALSE;
+    if (flushed && closed && MoveFileExW(temp, path, moveFlags | MOVEFILE_WRITE_THROUGH)) return true;
+    DeleteFileW(temp);
+    return false;
 }
 
 static bool writeUserFile(const wchar_t* name, size_t nameChars, size_t maxBytes, const uint8_t* bytes, size_t len) {
@@ -287,17 +315,7 @@ static bool writeUserFile(const wchar_t* name, size_t nameChars, size_t maxBytes
     wmemcpy(temp + dirLen + kGuidChars, kTempSuffix, ARRAYSIZE(kTempSuffix));
     wmemcpy(path + dirLen, name, nameChars);
 
-    HANDLE file = CreateFileW(temp, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    DWORD wrote = 0;
-    const bool flushed = WriteFile(file, bytes, static_cast<DWORD>(len), &wrote, nullptr) &&
-                         wrote == len && FlushFileBuffers(file);
-    const bool closed = CloseHandle(file) != FALSE;
-    if (flushed && closed && MoveFileExW(temp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        return true;
-    }
-    DeleteFileW(temp);
-    return false;
+    return atomicWrite(temp, path, bytes, static_cast<DWORD>(len), MOVEFILE_REPLACE_EXISTING);
 }
 
 extern "C" int sweep_read_config(uint8_t** out_bytes, size_t* out_len) {
@@ -310,6 +328,112 @@ extern "C" int sweep_read_session(uint8_t** out_bytes, size_t* out_len) {
 
 extern "C" bool sweep_write_session(const uint8_t* bytes, size_t len) {
     return writeUserFile(kSessionFile, ARRAYSIZE(kSessionFile), SWEEP_SESSION_MAX_BYTES, bytes, len);
+}
+
+extern "C" void* sweep_lock_session(void) {
+    wchar_t path[kUserPathChars];
+    const size_t dirLen = userDirectory(path);
+    if (!dirLen || (!CreateDirectoryW(path, nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)) return nullptr;
+    wmemcpy(path + dirLen, kSessionLockFile, ARRAYSIZE(kSessionLockFile));
+    HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    return file == INVALID_HANDLE_VALUE ? nullptr : file;
+}
+
+extern "C" void sweep_unlock_session(void* lock) {
+    if (lock) CloseHandle(lock);
+}
+
+static bool recoveryHex(wchar_t c) {
+    return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f');
+}
+
+static bool recoveryName(const uint8_t* key, wchar_t (&name)[kRecoveryNameChars]) {
+    if (!key) return false;
+    wmemcpy(name, kRecoveryPrefix, kRecoveryPrefixLen);
+    for (size_t i = 0; i < SWEEP_RECOVERY_KEY_BYTES; ++i) {
+        if (!recoveryHex(key[i])) return false;
+        name[kRecoveryPrefixLen + i] = key[i];
+    }
+    wmemcpy(name + kRecoveryPrefixLen + SWEEP_RECOVERY_KEY_BYTES, kRecoverySuffix, ARRAYSIZE(kRecoverySuffix));
+    return true;
+}
+
+extern "C" int sweep_read_recovery(const uint8_t* key, uint8_t** out_bytes, size_t* out_len) {
+    wchar_t name[kRecoveryNameChars];
+    if (!recoveryName(key, name)) return -1;
+    return readUserFile(name, ARRAYSIZE(name), SWEEP_RECOVERY_MAX_BYTES, out_bytes, out_len);
+}
+
+extern "C" bool sweep_write_recovery(const uint8_t* bytes, size_t len, uint8_t* out_key) {
+    if ((!bytes && len > 0) || !out_key || len > SWEEP_RECOVERY_MAX_BYTES) return false;
+    GUID guid;
+    wchar_t guidText[kGuidChars];
+    if (FAILED(CoCreateGuid(&guid)) || StringFromGUID2(guid, guidText, kGuidChars) != kGuidChars) return false;
+    size_t keyLen = 0;
+    for (size_t i = 1; i < kGuidChars - 2; ++i) {
+        const wchar_t c = guidText[i];
+        if (c != L'-') out_key[keyLen++] = static_cast<uint8_t>(c >= L'A' && c <= L'F' ? c - L'A' + L'a' : c);
+    }
+    wchar_t path[kUserPathChars];
+    const size_t dirLen = userDirectory(path);
+    wchar_t name[kRecoveryNameChars];
+    if (keyLen != SWEEP_RECOVERY_KEY_BYTES || !dirLen || !recoveryName(out_key, name)) return false;
+    if (!CreateDirectoryW(path, nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
+    wmemcpy(path + dirLen, name, ARRAYSIZE(name));
+
+    wchar_t temp[kUserPathChars];
+    const size_t suffixOffset = dirLen + kRecoveryPrefixLen + SWEEP_RECOVERY_KEY_BYTES;
+    wmemcpy(temp, path, suffixOffset);
+    wmemcpy(temp + suffixOffset, kTempSuffix, ARRAYSIZE(kTempSuffix));
+    return atomicWrite(temp, path, bytes, static_cast<DWORD>(len), 0);
+}
+
+extern "C" void sweep_remove_recovery(const uint8_t* key) {
+    wchar_t path[kUserPathChars];
+    const size_t dirLen = userDirectory(path);
+    wchar_t name[kRecoveryNameChars];
+    if (!dirLen || !recoveryName(key, name)) return;
+    wmemcpy(path + dirLen, name, ARRAYSIZE(name));
+    DeleteFileW(path);
+}
+
+extern "C" void sweep_prune_recovery(const uint8_t* keys, size_t count) {
+    if (!keys && count > 0) return;
+    wchar_t path[kUserPathChars];
+    const size_t dirLen = userDirectory(path);
+    if (!dirLen) return;
+    constexpr wchar_t pattern[] = L"\\recovery-*";
+    wmemcpy(path + dirLen, pattern, ARRAYSIZE(pattern));
+    WIN32_FIND_DATAW data;
+    HANDLE search = FindFirstFileW(path, &data);
+    if (search == INVALID_HANDLE_VALUE) return;
+    do {
+        const wchar_t* name = data.cFileName;
+        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || wcslen(name) != kRecoveryNameChars - 2 ||
+            wmemcmp(name, kRecoveryPrefix + 1, kRecoveryPrefixLen - 1) != 0) continue;
+        const wchar_t* fileKey = name + kRecoveryPrefixLen - 1;
+        const wchar_t* ext = fileKey + SWEEP_RECOVERY_KEY_BYTES;
+        if (wcscmp(ext, kTempSuffix) != 0 && wcscmp(ext, kRecoverySuffix) != 0) continue;
+        uint8_t key[SWEEP_RECOVERY_KEY_BYTES];
+        size_t n = 0;
+        for (; n < ARRAYSIZE(key) && recoveryHex(fileKey[n]); ++n) key[n] = static_cast<uint8_t>(fileKey[n]);
+        if (n != ARRAYSIZE(key)) continue;
+        bool live = false;
+        if (wcscmp(ext, kRecoverySuffix) == 0) {
+            for (size_t i = 0; i < count; ++i) {
+                if (memcmp(key, keys + i * sizeof(key), sizeof(key)) == 0) {
+                    live = true;
+                    break;
+                }
+            }
+        }
+        if (!live) {
+            path[dirLen] = L'\\';
+            wmemcpy(path + dirLen + 1, name, kRecoveryNameChars - 1);
+            DeleteFileW(path);
+        }
+    } while (FindNextFileW(search, &data));
+    FindClose(search);
 }
 
 extern "C" int sweep_read_workspace_trust(uint8_t** out_bytes, size_t* out_len) {
