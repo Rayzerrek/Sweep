@@ -42,6 +42,12 @@ pub const CommandId = enum(u32) {
     collapse_folders = 44,
     trigger_suggest = 45,
     restart_lsp = 46,
+    goto_definition = 47,
+    trigger_parameter_hints = 48,
+    show_hover = 49,
+    next_problem = 50,
+    prev_problem = 51,
+    toggle_line_ending = 52,
 };
 
 pub const CommandDef = struct {
@@ -91,7 +97,13 @@ pub const catalog = [_]CommandDef{
     .{ .id = .reveal_in_explorer, .label = "File: Reveal in File Explorer", .shortcut = "" },
     .{ .id = .collapse_folders, .label = "File: Collapse All Folders", .shortcut = "" },
     .{ .id = .trigger_suggest, .label = "LSP: Trigger Suggest", .shortcut = "Ctrl+Space" },
+    .{ .id = .trigger_parameter_hints, .label = "LSP: Trigger Parameter Hints", .shortcut = "Ctrl+Shift+Space" },
+    .{ .id = .show_hover, .label = "LSP: Show Hover Documentation", .shortcut = "Ctrl+Shift+I" },
+    .{ .id = .goto_definition, .label = "LSP: Go to Definition", .shortcut = "F12" },
+    .{ .id = .next_problem, .label = "LSP: Next Problem", .shortcut = "F8" },
+    .{ .id = .prev_problem, .label = "LSP: Previous Problem", .shortcut = "Shift+F8" },
     .{ .id = .restart_lsp, .label = "LSP: Restart Language Servers", .shortcut = "" },
+    .{ .id = .toggle_line_ending, .label = "File: Toggle Line Endings (LF / CRLF)", .shortcut = "" },
 };
 
 test "command catalog has unique ids" {

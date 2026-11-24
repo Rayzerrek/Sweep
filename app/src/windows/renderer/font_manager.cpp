@@ -28,6 +28,9 @@ void FontManager::shutdown() {
     uiNormal.Reset();
     uiBold.Reset();
     uiSmall.Reset();
+    uiSmallBold.Reset();
+    uiCode.Reset();
+    uiCodeBold.Reset();
     uiTitle.Reset();
     typography.Reset();
     dwrite.Reset();
@@ -66,13 +69,78 @@ HRESULT FontManager::buildUiFonts() {
     hr = make(DWRITE_FONT_WEIGHT_NORMAL, 13.0f, uiNormal);
     if (SUCCEEDED(hr)) hr = make(DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0f, uiBold);
     if (SUCCEEDED(hr)) hr = make(DWRITE_FONT_WEIGHT_NORMAL, 11.5f, uiSmall);
+    if (SUCCEEDED(hr)) hr = make(DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.5f, uiSmallBold);
     if (SUCCEEDED(hr)) hr = make(DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0f, uiTitle);
+    if (SUCCEEDED(hr)) hr = buildUiCodeFonts(L"Cascadia Code");
+    return hr;
+}
+
+HRESULT FontManager::buildUiCodeFonts(const wchar_t* family) {
+    if (!dwrite || !family) return E_INVALIDARG;
+    SweepComPtr<IDWriteFontCollection> collection;
+    HRESULT hr = dwrite->GetSystemFontCollection(&collection);
+    if (FAILED(hr)) return hr;
+
+    UINT32 familyIndex = 0;
+    BOOL exists = FALSE;
+    hr = collection->FindFamilyName(family, &familyIndex, &exists);
+    if (FAILED(hr)) return hr;
+    if (!exists) {
+        const wchar_t* fallbacks[] = { L"Cascadia Code", L"Cascadia Mono", L"Consolas", L"Courier New" };
+        for (const wchar_t* fb : fallbacks) {
+            hr = collection->FindFamilyName(fb, &familyIndex, &exists);
+            if (FAILED(hr)) return hr;
+            if (exists) {
+                family = fb;
+                break;
+            }
+        }
+        if (!exists) return DWRITE_E_NOFONT;
+    }
+
+    auto makeCode = [&](DWRITE_FONT_WEIGHT weight, SweepComPtr<IDWriteTextFormat>& dst) -> HRESULT {
+        SweepComPtr<IDWriteTextFormat> fmt;
+        HRESULT r = dwrite->CreateTextFormat(family, collection.Get(), weight, DWRITE_FONT_STYLE_NORMAL,
+                                             DWRITE_FONT_STRETCH_NORMAL, 12.0f, L"en-us", &fmt);
+        if (SUCCEEDED(r)) r = fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        if (SUCCEEDED(r)) {
+            SweepComPtr<IDWriteInlineObject> ellipsis;
+            if (SUCCEEDED(dwrite->CreateEllipsisTrimmingSign(fmt.Get(), &ellipsis))) {
+                DWRITE_TRIMMING trimming = {};
+                trimming.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
+                fmt->SetTrimming(&trimming, ellipsis.Get());
+            }
+            dst = fmt;
+        }
+        return r;
+    };
+
+    SweepComPtr<IDWriteTextFormat> normal;
+    SweepComPtr<IDWriteTextFormat> bold;
+    hr = makeCode(DWRITE_FONT_WEIGHT_NORMAL, normal);
+    if (SUCCEEDED(hr)) hr = makeCode(DWRITE_FONT_WEIGHT_SEMI_BOLD, bold);
+    if (SUCCEEDED(hr)) {
+        SweepComPtr<IDWriteTextLayout> measure;
+        hr = dwrite->CreateTextLayout(L"M", 1, normal.Get(), 200.0f, 200.0f, &measure);
+        if (SUCCEEDED(hr)) {
+            DWRITE_TEXT_METRICS tm = {};
+            hr = measure->GetMetrics(&tm);
+            if (SUCCEEDED(hr) && isfinite(tm.width) && tm.width > 0.0f) {
+                uiCodeCellW = tm.width;
+            }
+        }
+    }
+    if (SUCCEEDED(hr)) {
+        uiCode = normal;
+        uiCodeBold = bold;
+    }
     return hr;
 }
 
 IDWriteTextFormat* FontManager::uiFont(uint32_t styleFlags) const {
-    if (styleFlags & 4) return uiSmall.Get();
     if (styleFlags & 8) return uiTitle.Get();
+    if (styleFlags & 4) return (styleFlags & 1) ? uiSmallBold.Get() : uiSmall.Get();
+    if (styleFlags & 2) return (styleFlags & 1) ? uiCodeBold.Get() : uiCode.Get();
     if (styleFlags & 1) return uiBold.Get();
     return uiNormal.Get();
 }
@@ -146,7 +214,10 @@ HRESULT FontManager::setCodeFonts(const wchar_t* family, float editorSize, float
                                     float& outEdW, float& outEdH, float& outTermW, float& outTermH) {
     HRESULT hr = buildMonoSet(family, editorSize, editorFonts, outEdW, outEdH);
     if (FAILED(hr)) return hr;
-    return buildMonoSet(family, terminalSize, terminalFonts, outTermW, outTermH);
+    hr = buildMonoSet(family, terminalSize, terminalFonts, outTermW, outTermH);
+    if (FAILED(hr)) return hr;
+    (void)buildUiCodeFonts(family);
+    return S_OK;
 }
 
 HRESULT FontManager::measureText(IDWriteTextFormat* fmt, const uint8_t* utf8, size_t len, bool ligatures,

@@ -173,6 +173,7 @@ void sweep_draw_line(float x1, float y1, float x2, float y2, float stroke, bool 
 void sweep_draw_ellipse(float cx, float cy, float rx, float ry, float stroke, uint32_t rgb, uint8_t alpha);
 void sweep_draw_text_ui(float x, float y, float max_w, float h, const uint8_t* utf8, size_t len, uint32_t style_flags, uint32_t rgb, uint8_t alpha);
 float sweep_measure_text_ui(const uint8_t* utf8, size_t len, uint32_t style_flags);
+float sweep_ui_code_cell_width(void);
 void sweep_draw_text_code(float x, float y, float max_w, float h, const uint8_t* utf8, size_t len, uint32_t style_flags, uint32_t rgb, uint8_t alpha, bool use_terminal_font);
 void sweep_push_clip(float x, float y, float w, float h);
 void sweep_pop_clip(void);
@@ -227,7 +228,7 @@ bool sweep_pty_resize(SweepPty* pty, uint16_t cols, uint16_t rows);
 void sweep_pty_close(SweepPty* pty);
 void sweep_pty_drain_closed(void);
 
-// Language servers (0 TypeScript/JavaScript, 1 Python, 2 Java, 3 Zig, 4 C/C++).
+// Language servers (0 TS/JS, 1 Python, 2 Java, 3 Zig, 4 C/C++, 5 Rust, 6 Go, 7 Lua, 8 JSON, 9 HTML, 10 CSS).
 // Window-thread calls. Launch and stop are asynchronous; stop consumes the handle.
 SweepLsp* sweep_lsp_start(uint32_t kind, uint32_t token, const uint8_t* root, size_t root_len, bool workspace_tools,
     const uint8_t* search_paths, size_t search_paths_len);

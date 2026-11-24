@@ -1,6 +1,7 @@
 const std = @import("std");
 const platform = @import("../windows/platform.zig");
 const doc_mod = @import("../editor/document.zig");
+const visual_col = @import("../editor/visual_col.zig");
 const syntax = @import("../editor/syntax.zig");
 const fuzzy = @import("../workspace/fuzzy.zig");
 const theme = @import("../workspace/theme.zig");
@@ -15,6 +16,8 @@ const tab_bar_mod = @import("tab_bar.zig");
 const context_menu_mod = @import("context_menu.zig");
 const motion = @import("motion.zig");
 const lsp_mod = @import("lsp.zig");
+const snippet_mod = @import("snippet.zig");
+const intellisense_ui = @import("intellisense_ui.zig");
 const config_mod = @import("config.zig");
 const session_mod = @import("session.zig");
 const format_save = @import("format_save.zig");
@@ -37,6 +40,20 @@ const SidebarInlineKind = enum {
     rename,
 };
 
+const SidebarActionKind = enum {
+    open_folder,
+    header_new_file,
+    header_new_folder,
+    row_delete,
+    row_rename,
+    row_new_file,
+};
+
+const SidebarActionHit = struct {
+    kind: SidebarActionKind,
+    node_idx: ?usize = null,
+};
+
 const CloseMode = enum { others, right };
 
 const CompletionWake = struct {
@@ -47,24 +64,7 @@ const CompletionWake = struct {
     trigger: ?u8,
 };
 
-const completion_row_height: f32 = 25;
-const completion_inset: f32 = 4;
-const completion_max_rows = 8;
-
-const CompletionPopup = struct {
-    bounds: Rect,
-    anchor_x: f32,
-    anchor_y: f32,
-    first: usize,
-    count: usize,
-
-    fn rowAt(self: CompletionPopup, x: f32, y: f32) ?usize {
-        if (!self.bounds.contains(x, y)) return null;
-        const local = y - self.bounds.y - completion_inset;
-        if (local < 0 or local >= @as(f32, @floatFromInt(self.count)) * completion_row_height) return null;
-        return @as(usize, @intFromFloat(local / completion_row_height));
-    }
-};
+const CompletionPopup = intellisense_ui.CompletionPopup;
 
 const ActiveDialog = enum {
     none,
@@ -105,6 +105,8 @@ pub const App = struct {
     selected_sidebar_node: ?usize = null,
     sidebar_focused: bool = false,
     hovered_sidebar_action: ?u8 = null, // 0/1 header; 3/4/5 row actions
+    pressed_sidebar_btn: ?SidebarActionHit = null,
+    middle_pressed_tab_doc: ?u32 = null,
 
     sidebar_anim_width: f32 = 0,
     sidebar_spring: motion.Spring1D = .{},
@@ -142,7 +144,15 @@ pub const App = struct {
     context_menu: context_menu_mod.ContextMenu = .{},
     lsp: lsp_mod.Manager = .{},
     completion_wake: ?CompletionWake = null,
-    completion_timer_armed: bool = false,
+    lsp_warm_deadline: ?i64 = null,
+    doc_sync_deadline: ?i64 = null,
+    doc_sync_doc_id: ?u32 = null,
+    hover_dwell_deadline: ?i64 = null,
+    hover_dwell_offset: ?usize = null,
+    hover_dwell_doc_id: ?u32 = null,
+    hover_active_offset: ?usize = null,
+    hover_bounds: ?Rect = null,
+    lsp_wake_deadline: i64 = 0,
     lsp_enabled: bool = true,
     lsp_focused_doc: ?u32 = null,
     lsp_warm_pending: bool = false,
@@ -154,9 +164,11 @@ pub const App = struct {
     completion_was_open: bool = false,
     completion_sel_y: f32 = 0,
     completion_sel_init: bool = false,
+    tab_size_overridden: bool = false,
 
     // Scratch buffers reused across frames (zero per-frame heap churn for normal lines).
     line_buf: std.ArrayList(u8) = .empty,
+    tab_expand_buf: std.ArrayList(u8) = .empty,
     tokens_buf: std.ArrayList(syntax.Token) = .empty,
     render_leaves: std.ArrayList(*PaneSlot) = .empty,
     dialog_items: std.ArrayList(platform.DialogItem) = .empty,
@@ -205,6 +217,7 @@ pub const App = struct {
         self.clearDialogBuffers();
         self.dialog_items.deinit(self.gpa);
         self.line_buf.deinit(self.gpa);
+        self.tab_expand_buf.deinit(self.gpa);
         self.tokens_buf.deinit(self.gpa);
         self.render_leaves.deinit(self.gpa);
         self.search_query.deinit(self.gpa);
@@ -236,6 +249,7 @@ pub const App = struct {
             break :blk config_mod.Config{};
         };
         self.settings = cfg.editor;
+        self.tab_size_overridden = !smoke_test and cfg.tab_size_set;
         self.restore_session = !smoke_test and cfg.restore_session;
         self.lsp_enabled = !smoke_test and cfg.lsp_enabled;
         self.lsp.workspace_tools = cfg.workspace_tools;
@@ -349,6 +363,10 @@ pub const App = struct {
         try session_mod.save(self.gpa, .{ .folder = self.tree.root_path, .tabs = tabs.items, .active = active });
     }
 
+    fn effectiveTabSize(self: *const App, lang: syntax.Language) u8 {
+        return if (self.tab_size_overridden) self.settings.tab_size else lang.defaultTabSize();
+    }
+
     fn newScratchDoc(self: *App) !*Document {
         const id = self.next_doc_id;
         self.next_doc_id += 1;
@@ -357,8 +375,10 @@ pub const App = struct {
         const doc = try self.gpa.create(Document);
         errdefer self.gpa.destroy(doc);
         doc.* = try Document.initEmpty(self.gpa, id, name);
-        doc.tab_size = self.settings.tab_size;
+        doc.tab_size = self.effectiveTabSize(doc.language);
         doc.insert_spaces = self.settings.insert_spaces;
+        doc.auto_closing_brackets = self.settings.auto_closing_brackets;
+        doc.auto_indent = self.settings.auto_indent;
         try self.docs.append(self.gpa, doc);
         self.assignDocToFocusedEditorPane(doc.id);
         self.updateWindowTitle();
@@ -390,8 +410,10 @@ pub const App = struct {
         const doc = try self.gpa.create(Document);
         errdefer self.gpa.destroy(doc);
         doc.* = try Document.initFromFileBytes(self.gpa, id, path, bytes);
-        doc.tab_size = self.settings.tab_size;
+        doc.tab_size = self.effectiveTabSize(doc.language);
         doc.insert_spaces = self.settings.insert_spaces;
+        doc.auto_closing_brackets = self.settings.auto_closing_brackets;
+        doc.auto_indent = self.settings.auto_indent;
 
         // Replace untouched initial empty scratch doc.
         if (self.docs.items.len == 1 and self.docs.items[0].path == null and !self.docs.items[0].isDirty() and self.docs.items[0].table.totalBytes() == 0) {
@@ -500,7 +522,7 @@ pub const App = struct {
                 try std.fs.path.join(self.gpa, &.{ rel_prefix, name });
             defer self.gpa.free(rel);
             const idx = try self.tree.addNode(self.gpa, name, full, rel, true, depth, parent);
-            if (depth < 3) {
+            if (depth < 8) {
                 try self.walkDirectory(full, rel, depth + 1, idx);
             }
         }
@@ -578,6 +600,7 @@ pub const App = struct {
             }
         }
         if (force_dialog or doc.path == null) {
+            self.prepareForModal(false);
             var path_buf: [4096]u8 = undefined;
             var out_len: usize = 0;
             const ok = platform.c.sweep_save_file_dialog(
@@ -737,6 +760,7 @@ pub const App = struct {
         if (self.lsp_focused_doc == doc.id) self.lsp_focused_doc = null;
         try doc.setFilePath(self.gpa, path);
         if (self.findSaveJob(doc.id)) |job| job.repeat_revision = null;
+        doc.tab_size = self.effectiveTabSize(doc.language);
     }
 
     fn closeDocById(self: *App, doc_id: u32, force: bool) !void {
@@ -1191,7 +1215,17 @@ pub const App = struct {
         }
 
         const view_w = @max(vp.width - self.gutterWidth(doc) - m.code_padding_left - 16.0, self.ed_cell_w * 4.0);
-        const caret_x = @as(f32, @floatFromInt(lc.col)) * self.ed_cell_w;
+        const lr = doc.table.lineRange(lc.line);
+        const prefix_len = @min(prim.head - lr.start, 4096);
+        var vis_col: usize = prefix_len;
+        if (prefix_len > 0) {
+            self.line_buf.resize(self.gpa, prefix_len) catch {};
+            if (self.line_buf.items.len >= prefix_len) {
+                _ = doc.table.copyRange(lr.start, lr.start + prefix_len, self.line_buf.items[0..prefix_len]);
+                vis_col = visual_col.visualColAtByte(self.line_buf.items[0..prefix_len], prefix_len, doc.tab_size);
+            }
+        }
+        const caret_x = @as(f32, @floatFromInt(vis_col)) * self.ed_cell_w;
         if (caret_x < doc.scroll_x) {
             doc.scroll_x = caret_x;
             doc.target_scroll_x = caret_x;
@@ -1215,7 +1249,7 @@ pub const App = struct {
         var us = std.mem.zeroes(platform.UserSettings);
         us.editor_font_size = self.settings.editor_font_size;
         us.terminal_font_size = self.settings.terminal_font_size;
-        us.tab_size = self.settings.tab_size;
+        us.tab_size = if (self.activeEditorDoc()) |d| d.tab_size else self.settings.tab_size;
         us.insert_spaces = self.settings.insert_spaces;
         us.show_line_numbers = self.settings.show_line_numbers;
         us.highlight_active_line = self.settings.highlight_active_line;
@@ -1460,26 +1494,19 @@ pub const App = struct {
         return null;
     }
 
-    fn beginSidebarInlineNew(self: *App, kind: SidebarInlineKind, target_node_opt: ?usize) void {
+    fn beginSidebarInlineNew(self: *App, kind: SidebarInlineKind, target: file_tree.CreateTarget) void {
         if (self.tree.root_path == null) {
             if (kind == .new_file) _ = self.newScratchDoc() catch {} else self.executeCommand(.open_folder);
             return;
         }
         if (!self.settings.show_sidebar) self.startSidebarToggle(true);
 
-        const seed = target_node_opt orelse self.selected_sidebar_node;
-        var parent_node: ?usize = null;
-        if (seed) |idx| {
-            if (idx < self.tree.nodes.items.len) {
-                const n = self.tree.nodes.items[idx];
-                parent_node = if (n.is_dir) idx else n.parent;
-            }
+        if (target == .root) {
+            self.selected_sidebar_node = null;
         }
+        const parent_node = self.tree.resolveParentDir(target);
         if (parent_node) |pid| {
-            if (pid < self.tree.nodes.items.len and !self.tree.nodes.items[pid].expanded) {
-                self.tree.nodes.items[pid].expanded = true;
-                self.tree.rebuildVisible(self.gpa) catch {};
-            }
+            self.tree.expandAncestors(self.gpa, pid) catch {};
         }
 
         var insert_vis: usize = 0;
@@ -1809,12 +1836,12 @@ pub const App = struct {
         return true;
     }
 
-    fn beginSidebarNewFile(self: *App, target_node_opt: ?usize) void {
-        self.beginSidebarInlineNew(.new_file, target_node_opt);
+    fn beginSidebarNewFile(self: *App, target: file_tree.CreateTarget) void {
+        self.beginSidebarInlineNew(.new_file, target);
     }
 
-    fn beginSidebarNewFolder(self: *App, target_node_opt: ?usize) void {
-        self.beginSidebarInlineNew(.new_folder, target_node_opt);
+    fn beginSidebarNewFolder(self: *App, target: file_tree.CreateTarget) void {
+        self.beginSidebarInlineNew(.new_folder, target);
     }
 
     fn beginSidebarRename(self: *App, path: []const u8, is_dir: bool) void {
@@ -1919,7 +1946,8 @@ pub const App = struct {
         self.context_menu.target_doc_id = null;
         self.context_menu.target_node_idx = null;
         const items = [_]context_menu_mod.Item{
-            .{ .action = .ed_cut, .label = "Cut", .shortcut = "Ctrl+X", .icon = .cut },
+            .{ .action = .ed_goto_definition, .label = "Go to Definition", .shortcut = "F12", .icon = .definition },
+            .{ .action = .ed_cut, .label = "Cut", .shortcut = "Ctrl+X", .icon = .cut, .separator_before = true },
             .{ .action = .ed_copy, .label = "Copy", .shortcut = "Ctrl+C", .icon = .copy },
             .{ .action = .ed_paste, .label = "Paste", .shortcut = "Ctrl+V", .icon = .paste },
             .{ .action = .ed_select_all, .label = "Select All", .shortcut = "Ctrl+A", .icon = .select_all, .separator_before = true },
@@ -1989,9 +2017,10 @@ pub const App = struct {
         const tab_doc = self.context_menu.target_doc_id;
         const doc = if (tab_doc) |id| self.findDoc(id) else null;
         const path = if (entry) |e| e.full_path else if (doc) |d| d.path else null;
+        const create_target: file_tree.CreateTarget = if (node) |idx| .{ .node = idx } else .root;
         switch (action) {
-            .sb_new_file => self.beginSidebarNewFile(node),
-            .sb_new_folder => self.beginSidebarNewFolder(node),
+            .sb_new_file => self.beginSidebarNewFile(create_target),
+            .sb_new_folder => self.beginSidebarNewFolder(create_target),
             .sb_rename => {
                 if (node) |idx| self.beginSidebarInlineRename(idx);
             },
@@ -2030,6 +2059,7 @@ pub const App = struct {
             .ed_select_all => {
                 if (self.activeEditorDoc()) |d| d.cursors.selectAll(self.gpa, &d.table) catch {};
             },
+            .ed_goto_definition => self.executeCommand(.goto_definition),
             .ed_toggle_comment => self.executeCommand(.toggle_line_comment),
             .ed_find => self.executeCommand(.find),
             .ed_split_right => self.executeCommand(.split_editor_right),
@@ -2149,25 +2179,32 @@ pub const App = struct {
             },
             .toggle_line_comment => if (doc_opt) |d| {
                 d.toggleLineComment(self.gpa, now) catch {};
+                self.markDocChanged(d);
             },
             .move_line_up => if (doc_opt) |d| {
                 d.moveLinesUp(self.gpa, now) catch {};
+                self.markDocChanged(d);
             },
             .move_line_down => if (doc_opt) |d| {
                 d.moveLinesDown(self.gpa, now) catch {};
+                self.markDocChanged(d);
             },
             .duplicate_line => if (doc_opt) |d| {
                 d.duplicateLines(self.gpa, now) catch {};
+                self.markDocChanged(d);
             },
             .delete_line => if (doc_opt) |d| {
                 d.deleteLines(self.gpa, now) catch {};
+                self.markDocChanged(d);
             },
             .undo => if (doc_opt) |d| {
                 _ = d.undo(self.gpa) catch {};
+                self.markDocChanged(d);
                 self.updateWindowTitle();
             },
             .redo => if (doc_opt) |d| {
                 _ = d.redo(self.gpa) catch {};
+                self.markDocChanged(d);
                 self.updateWindowTitle();
             },
             .zoom_in => {
@@ -2186,8 +2223,8 @@ pub const App = struct {
                 self.settings.editor_font_size = 14;
                 self.applyFontSettings();
             },
-            .new_file_in_workspace => self.beginSidebarNewFile(null),
-            .new_folder_in_workspace => self.beginSidebarNewFolder(null),
+            .new_file_in_workspace => self.beginSidebarNewFile(.{ .selection = self.selected_sidebar_node }),
+            .new_folder_in_workspace => self.beginSidebarNewFolder(.{ .selection = self.selected_sidebar_node }),
             .rename_file => {
                 if (self.currentSelectedOrActiveTarget()) |tgt| {
                     self.beginSidebarRename(tgt.path, tgt.is_dir);
@@ -2208,18 +2245,57 @@ pub const App = struct {
             .collapse_folders => self.collapseAllFolders(),
             .trigger_suggest => {
                 if (self.completionEditor()) |doc| {
-                    if (self.lsp_enabled and lsp_mod.supports(doc.path orelse "") and doc.cursors.items.items.len == 1) {
+                    if (self.lsp_enabled and lsp_mod.supports(doc.path orelse "") and doc.cursors.items.items.len == 1 and doc.cursors.primarySelection().isEmpty()) {
                         self.completion_wake = null;
-                        self.lsp.request(self.gpa, doc, self.tree.root_path, null) catch {};
+                        self.dismissCompletion();
+                        self.lsp.requestExplicit(self.gpa, doc, self.tree.root_path) catch {};
+                        self.reportLspFailure();
                     }
+                }
+            },
+            .trigger_parameter_hints => {
+                if (self.completionEditor()) |doc| {
+                    if (self.lsp_enabled and lsp_mod.supports(doc.path orelse "") and doc.cursors.items.items.len == 1) {
+                        self.lsp.requestSignatureHelp(self.gpa, doc, self.tree.root_path, null, false);
+                    }
+                }
+            },
+            .show_hover => {
+                if (self.completionEditor()) |doc| {
+                    if (self.lsp_enabled and doc.cursors.items.items.len == 1) {
+                        const off = doc.cursors.primarySelection().head;
+                        self.hover_active_offset = off;
+                        self.triggerHoverAt(doc, off);
+                    }
+                }
+            },
+            .goto_definition => {
+                if (self.completionEditor()) |doc| {
+                    if (self.lsp_enabled and lsp_mod.supports(doc.path orelse "")) {
+                        self.lsp.requestDefinition(self.gpa, doc, self.tree.root_path, doc.cursors.primarySelection().head, true);
+                    }
+                }
+            },
+            .next_problem => self.jumpDiagnostic(true),
+            .prev_problem => self.jumpDiagnostic(false),
+            .toggle_line_ending => {
+                if (doc_opt) |d| {
+                    const next_eol: doc_mod.LineEnding = if (d.table.line_ending == .lf) .crlf else .lf;
+                    d.convertLineEndings(self.gpa, next_eol, now) catch {};
+                    self.markDocChanged(d);
+                    self.updateWindowTitle();
+                    self.showToast(platform.c.SWEEP_NOTICE_INFO, "Line Endings", next_eol.label());
                 }
             },
             .restart_lsp => {
                 if (self.lsp_enabled) {
                     self.dismissCompletion();
+                    self.lsp.dismissSignatureHelp();
+                    self.clearHover();
                     self.lsp.restartAll(self.gpa);
                     self.lsp_focused_doc = null;
                     self.lsp_warm_pending = false;
+                    self.lsp_warm_deadline = null;
                     if (self.focusedEditorDocument()) |doc| {
                         self.observeLspFocus(doc.id, true);
                     }
@@ -2274,6 +2350,7 @@ pub const App = struct {
         self.panes.collectLeaves(self.gpa, &self.render_leaves) catch return;
 
         const multi = self.multiplePanesVisible();
+        var focused_vp: ?Rect = null;
         for (self.render_leaves.items) |leaf| {
             if (self.panes.zoomed_pane_id) |zid| {
                 if (leaf.id != zid) continue;
@@ -2281,24 +2358,92 @@ pub const App = struct {
             const focused = leaf.id == self.panes.focused_pane_id;
             if (focused) self.observeLspFocus(leaf.active_doc_id, leaf.kind == .editor);
             if (leaf.kind == .editor) {
+                if (focused) focused_vp = self.editorViewportRect(leaf);
                 self.renderEditorPane(leaf, focused, multi, cp, sp, m);
             } else {
                 self.renderTerminalPane(leaf, focused, cp, m);
             }
         }
 
-        self.completion_popup = self.layoutCompletion();
-        if (self.completion_popup) |popup| {
-            if (!self.completion_was_open) {
-                self.completion_was_open = true;
-                self.completion_opened_ms = platform.timeMs();
-                self.completion_sel_init = false;
-                if (platform.c.sweep_animations_enabled()) platform.c.sweep_window_request_animation_frame();
+        self.completion_popup = null;
+        if (self.completionEditor()) |cdoc| {
+            if (focused_vp) |vp| {
+                const code_x = vp.x + self.gutterWidth(cdoc) + m.code_padding_left;
+                self.completion_popup = intellisense_ui.layoutCompletion(
+                    &self.lsp,
+                    cdoc,
+                    vp,
+                    code_x,
+                    self.ed_cell_w,
+                    self.ed_cell_h,
+                    &self.completion_first,
+                    &self.line_buf,
+                    self.gpa,
+                );
+                if (self.completion_popup) |popup| {
+                    if (!self.completion_was_open) {
+                        self.completion_was_open = true;
+                        self.completion_opened_ms = platform.timeMs();
+                        self.completion_sel_init = false;
+                        if (platform.c.sweep_animations_enabled()) platform.c.sweep_window_request_animation_frame();
+                    }
+                    intellisense_ui.drawCompletion(
+                        &self.lsp,
+                        cdoc,
+                        popup,
+                        self.completion_hover,
+                        self.completion_pressed,
+                        self.completion_opened_ms,
+                        &self.completion_sel_y,
+                        &self.completion_sel_init,
+                        cp,
+                        sp,
+                    );
+                } else {
+                    self.completion_was_open = false;
+                    self.completion_sel_init = false;
+                }
+
+                if (self.lsp.signatureFor(cdoc)) |sh| {
+                    intellisense_ui.drawSignatureHelp(
+                        sh,
+                        cdoc,
+                        vp,
+                        code_x,
+                        self.ed_cell_w,
+                        self.ed_cell_h,
+                        self.completion_popup,
+                        &self.line_buf,
+                        self.gpa,
+                        cp,
+                    );
+                }
+
+                self.hover_bounds = null;
+                if (self.completion_popup == null and !self.context_menu.is_open) {
+                    const hv_opt = self.lsp.hoverFor(cdoc);
+                    const diags = self.lsp.diagnosticsFor(cdoc);
+                    if (hv_opt != null or self.hover_active_offset != null) {
+                        self.hover_bounds = intellisense_ui.drawHoverPopover(
+                            hv_opt,
+                            diags,
+                            self.hover_active_offset,
+                            cdoc,
+                            vp,
+                            code_x,
+                            self.ed_cell_w,
+                            self.ed_cell_h,
+                            &self.line_buf,
+                            self.gpa,
+                            cp,
+                        );
+                    }
+                }
             }
-            self.drawCompletion(popup, cp, sp);
         } else {
             self.completion_was_open = false;
             self.completion_sel_init = false;
+            self.hover_bounds = null;
         }
 
         // Paint the popup last, above the workspace.
@@ -2312,16 +2457,109 @@ pub const App = struct {
         if (!self.lsp_enabled or self.lsp_focused_doc == next) return;
         self.lsp_focused_doc = next;
         self.lsp_warm_pending = false;
+        self.lsp_warm_deadline = null;
+        self.lsp.dismissSignatureHelp();
+        self.clearHover();
         const doc = self.findDoc(next orelse return) orelse return;
         if (!lsp_mod.supports(doc.path orelse return)) return;
         self.lsp_warm_pending = true;
-        self.armCompletionTimer(1);
+        self.lsp_warm_deadline = platform.tickMs() + 1;
+        self.rescheduleLspWake();
     }
 
-    fn armCompletionTimer(self: *App, delay: u32) void {
-        if (self.completion_timer_armed) return;
-        self.completion_timer_armed = true;
+    fn rescheduleLspWake(self: *App) void {
+        var earliest: ?i64 = null;
+        inline for ([_]?i64{
+            self.lsp_warm_deadline,
+            if (self.completion_wake) |w| w.deadline else null,
+            self.doc_sync_deadline,
+            self.hover_dwell_deadline,
+        }) |cand| {
+            if (cand) |d| {
+                earliest = if (earliest) |e| @min(e, d) else d;
+            }
+        }
+        const target = earliest orelse {
+            if (self.lsp_wake_deadline != 0) {
+                self.lsp_wake_deadline = 0;
+                platform.c.sweep_window_schedule_lsp_wake(0);
+            }
+            return;
+        };
+        if (self.lsp_wake_deadline != 0 and self.lsp_wake_deadline <= target) return;
+        const now = platform.tickMs();
+        const delay: u32 = if (target <= now) 1 else @intCast(@min(target - now, 60_000));
+        self.lsp_wake_deadline = target;
         platform.c.sweep_window_schedule_lsp_wake(delay);
+    }
+
+    fn clearHover(self: *App) void {
+        self.hover_dwell_deadline = null;
+        self.hover_dwell_offset = null;
+        self.hover_dwell_doc_id = null;
+        self.hover_active_offset = null;
+        self.hover_bounds = null;
+        self.lsp.dismissHover();
+    }
+
+    fn markDocChanged(self: *App, doc: *Document) void {
+        self.clearHover();
+        if (!self.lsp_enabled or !lsp_mod.supports(doc.path orelse "")) return;
+        self.doc_sync_doc_id = doc.id;
+        self.doc_sync_deadline = platform.tickMs() + 120;
+        self.rescheduleLspWake();
+    }
+
+    fn triggerHoverAt(self: *App, doc: *Document, offset: usize) void {
+        const diags = self.lsp.diagnosticsFor(doc);
+        var has_diag = false;
+        for (diags) |d| {
+            if (offset >= d.start and offset <= @max(d.end, d.start + 1)) {
+                has_diag = true;
+                break;
+            }
+        }
+        if (has_diag) platform.c.sweep_window_invalidate();
+        if (lsp_mod.supports(doc.path orelse "")) {
+            self.lsp.requestHover(self.gpa, doc, self.tree.root_path, offset);
+        }
+    }
+
+    fn jumpDiagnostic(self: *App, forward: bool) void {
+        const doc = self.activeEditorDoc() orelse return;
+        const diags = self.lsp.diagnosticsFor(doc);
+        if (diags.len == 0) {
+            self.showToast(platform.c.SWEEP_NOTICE_INFO, "Problems", "No diagnostics in current file");
+            return;
+        }
+        const head = doc.cursors.primarySelection().head;
+        var chosen: usize = 0;
+        if (forward) {
+            chosen = 0;
+            for (diags, 0..) |d, i| {
+                if (d.start > head) {
+                    chosen = i;
+                    break;
+                }
+            }
+        } else {
+            chosen = diags.len - 1;
+            var i = diags.len;
+            while (i > 0) {
+                i -= 1;
+                if (diags[i].start < head) {
+                    chosen = i;
+                    break;
+                }
+            }
+        }
+        const target = diags[chosen];
+        doc.cursors.setSingle(self.gpa, Selection.caret(@min(target.start, doc.table.totalBytes()))) catch {};
+        if (self.panes.focusedLeaf()) |leaf| self.ensureCaretVisible(doc, leaf);
+        self.hover_active_offset = target.start;
+        self.lsp.dismissHover();
+        self.resetCursorBlink();
+        platform.c.sweep_window_invalidate();
     }
 
     fn focusedEditorDocument(self: *const App) ?*Document {
@@ -2345,6 +2583,7 @@ pub const App = struct {
         self.completion_sel_init = false;
         const repaint = self.lsp.items.items.len != 0;
         self.lsp.clear(self.gpa);
+        self.rescheduleLspWake();
         if (repaint) platform.c.sweep_window_invalidate();
     }
 
@@ -2369,10 +2608,12 @@ pub const App = struct {
         }
         self.completion_wake = null;
         self.lsp.cancelPending(self.gpa);
-        if (trigger == null and self.lsp.retargetToCaret(doc)) {
+        const can_retarget = trigger == null and !self.lsp.is_incomplete and self.lsp.retargetToCaret(doc);
+        if (can_retarget) {
             self.completion_first = 0;
             self.completion_hover = null;
             self.completion_pressed = null;
+            self.lsp.resolveSelected(self.gpa);
             platform.c.sweep_window_invalidate();
         } else if (trigger != null or self.lsp.items.items.len == 0) {
             if (self.lsp.items.items.len == 0) {
@@ -2392,29 +2633,66 @@ pub const App = struct {
             .deadline = platform.tickMs() + debounce_ms,
             .trigger = trigger,
         };
-        self.armCompletionTimer(debounce_ms);
+        self.rescheduleLspWake();
     }
 
     fn onLspWake(ctx: ?*anyopaque) callconv(.c) void {
         const self: *App = @ptrCast(@alignCast(ctx.?));
-        self.completion_timer_armed = false;
-        if (self.lsp_warm_pending) {
-            self.lsp_warm_pending = false;
-            if (self.focusedEditorDocument()) |doc| {
-                if (self.lsp_focused_doc == doc.id) self.lsp.activate(self.gpa, doc, self.tree.root_path);
+        self.lsp_wake_deadline = 0;
+        const now = platform.tickMs();
+
+        if (self.lsp_warm_deadline) |wd| {
+            if (wd <= now) {
+                self.lsp_warm_deadline = null;
+                if (self.lsp_warm_pending) {
+                    self.lsp_warm_pending = false;
+                    if (self.focusedEditorDocument()) |doc| {
+                        if (self.lsp_focused_doc == doc.id) self.lsp.activate(self.gpa, doc, self.tree.root_path);
+                    }
+                }
             }
         }
-        const wake = self.completion_wake orelse return;
-        const remaining = wake.deadline - platform.tickMs();
-        if (remaining > 0) {
-            self.armCompletionTimer(@intCast(remaining));
-            return;
+
+        if (self.completion_wake) |wake| {
+            if (wake.deadline <= now) {
+                self.completion_wake = null;
+                if (self.completionEditor()) |doc| {
+                    if (doc.id == wake.doc_id and doc.table.revision == wake.revision and
+                        doc.cursors.primarySelection().head == wake.head)
+                    {
+                        self.lsp.request(self.gpa, doc, self.tree.root_path, if (wake.trigger) |b| &.{b} else null) catch {};
+                    }
+                }
+            }
         }
-        self.completion_wake = null;
-        const doc = self.completionEditor() orelse return;
-        if (doc.id != wake.doc_id or doc.table.revision != wake.revision or
-            doc.cursors.primarySelection().head != wake.head) return;
-        self.lsp.request(self.gpa, doc, self.tree.root_path, if (wake.trigger) |b| &.{b} else null) catch {};
+
+        if (self.doc_sync_deadline) |sd| {
+            if (sd <= now) {
+                self.doc_sync_deadline = null;
+                if (self.doc_sync_doc_id) |did| {
+                    if (self.findDoc(did)) |doc| self.lsp.flushDoc(self.gpa, doc);
+                }
+                self.doc_sync_doc_id = null;
+            }
+        }
+
+        if (self.hover_dwell_deadline) |hd| {
+            if (hd <= now) {
+                self.hover_dwell_deadline = null;
+                if (self.hover_dwell_doc_id) |did| {
+                    if (self.hover_dwell_offset) |off| {
+                        if (self.completionEditor()) |doc| {
+                            if (doc.id == did and self.completion_popup == null) {
+                                self.hover_active_offset = off;
+                                self.triggerHoverAt(doc, off);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.rescheduleLspWake();
     }
 
     fn onLspMessage(ctx: ?*anyopaque, token: u32, bytes: [*c]const u8, len: usize) callconv(.c) void {
@@ -2422,6 +2700,23 @@ pub const App = struct {
         if (self.lsp.receive(self.gpa, token, if (bytes != null) bytes[0..len] else null, self.completionEditor())) {
             self.completion_popup = null;
             platform.c.sweep_window_invalidate();
+        }
+        if (self.lsp.takeDefinition(self.gpa)) |def_val| {
+            var def = def_val;
+            defer def.deinit(self.gpa);
+            if (def.empty_explicit) {
+                self.showToast(platform.c.SWEEP_NOTICE_INFO, "Definition", "No definition found");
+            } else if (def.path.len > 0) {
+                self.openFile(def.path) catch {};
+                if (self.activeEditorDoc()) |doc| {
+                    const target_off = lsp_mod.utf16ToOffset(&doc.table, def.line, def.character) orelse
+                        doc.table.lineColToOffset(def.line, def.character);
+                    doc.cursors.setSingle(self.gpa, Selection.caret(target_off)) catch {};
+                    if (self.panes.focusedLeaf()) |leaf| self.ensureCaretVisible(doc, leaf);
+                    self.resetCursorBlink();
+                    platform.c.sweep_window_invalidate();
+                }
+            }
         }
         self.reportLspFailure();
     }
@@ -2436,185 +2731,92 @@ pub const App = struct {
     fn acceptCompletion(self: *App, doc: *Document) void {
         if (!self.lsp.visible(doc)) return;
         const item = self.lsp.items.items[self.lsp.selected];
-        doc.applyTextEdits(self.gpa, item.edits, item.primary, platform.tickMs()) catch {
+        if (item.primary >= item.edits.len) {
+            self.dismissCompletion();
+            return;
+        }
+        const pe = item.edits[item.primary];
+        const line_idx = doc.table.offsetToLineCol(pe.start).line;
+        const lr = doc.table.lineRange(line_idx);
+        var indent_end = lr.start;
+        while (indent_end < lr.end) {
+            const b = doc.table.byteAt(indent_end) orelse break;
+            if (b != ' ' and b != '\t') break;
+            indent_end += 1;
+        }
+        var indent_buf: [256]u8 = undefined;
+        const indent_len = @min(indent_end - lr.start, indent_buf.len);
+        _ = doc.table.copyRange(lr.start, lr.start + indent_len, indent_buf[0..indent_len]);
+        const followed_paren = doc.table.byteAt(pe.end) == '(';
+        const is_callable = item.kind == 2 or item.kind == 3 or item.kind == 4;
+
+        const exp = snippet_mod.expand(self.gpa, pe.text, .{
+            .is_snippet = item.insert_format == 2,
+            .line_ending = doc.table.line_ending.bytes(),
+            .base_indent = indent_buf[0..indent_len],
+            .tab_size = doc.tab_size,
+            .insert_spaces = doc.insert_spaces,
+            .followed_by_open_paren = followed_paren,
+            .is_callable = is_callable,
+        }) catch {
+            self.dismissCompletion();
+            return;
+        };
+        defer self.gpa.free(exp.text);
+
+        var edits_buf: [64]lsp_mod.Edit = undefined;
+        const n = @min(item.edits.len, edits_buf.len);
+        @memcpy(edits_buf[0..n], item.edits[0..n]);
+        edits_buf[item.primary].text = exp.text;
+
+        doc.applyTextEditsWithSelection(
+            self.gpa,
+            edits_buf[0..n],
+            item.primary,
+            .{ .anchor = exp.anchor, .head = exp.head },
+            platform.tickMs(),
+        ) catch {
             self.dismissCompletion();
             self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Completion unavailable", "Could not apply the selected edit.");
             return;
         };
+        const inside_parens = exp.inside_call_parens;
         self.dismissCompletion();
+        self.markDocChanged(doc);
+        if (inside_parens) {
+            self.lsp.requestSignatureHelp(self.gpa, doc, self.tree.root_path, "(", false);
+        }
         self.updateWindowTitle();
         if (self.panes.focusedLeaf()) |pane| self.ensureCaretVisible(doc, pane);
         self.resetCursorBlink();
         platform.c.sweep_window_invalidate();
     }
 
-    fn layoutCompletion(self: *App) ?CompletionPopup {
-        if (self.lsp.items.items.len == 0) return null;
-        const doc = self.completionEditor() orelse return null;
-        if (!self.lsp.visible(doc)) return null;
-        const vp = self.editorViewportRect(self.panes.focusedLeaf().?);
-        const caret = doc.cursors.primarySelection().head;
-        const lc = doc.table.offsetToLineCol(caret);
-        const code_x = vp.x + self.gutterWidth(doc) + self.settings.metrics().code_padding_left;
-        const caret_top = vp.y + 4 + @as(f32, @floatFromInt(lc.line)) * self.ed_cell_h - doc.scroll_y;
-        const caret_bottom = caret_top + self.ed_cell_h;
-        const bottom = vp.y + vp.height;
-        if (caret_bottom <= vp.y or caret_top >= bottom) return null;
-
-        const wanted = @min(completion_max_rows, self.lsp.items.items.len);
-        const below = @max(0, bottom - caret_bottom);
-        const above = @max(0, caret_top - vp.y);
-        const insets = completion_inset * 2;
-        const open_above = below < @as(f32, @floatFromInt(wanted)) * completion_row_height + insets and above > below;
-        const rows: usize = @intFromFloat(@floor(@max(0, (if (open_above) above else below) - insets) / completion_row_height));
-        const count = @min(rows, wanted);
-        if (count == 0 or vp.x + vp.width - code_x < 120) return null;
-
-        var max_row_w: f32 = 240.0;
-        const scan_end = @min(self.lsp.items.items.len, self.completion_first + @max(count, 8));
-        for (self.lsp.items.items[self.completion_first..scan_end]) |item| {
-            const lw = platform.measureTextUi(item.label, 0);
-            const dw = if (item.detail.len > 0) platform.measureTextUi(item.detail, 4) + 18.0 else 58.0;
-            max_row_w = @max(max_row_w, 46.0 + lw + dw + 20.0);
-        }
-        const width = @min(@min(max_row_w, 460.0), vp.x + vp.width - code_x);
-        if (width < 120) return null;
-
-        const prefix_len = @min(lc.col, 4096);
-        self.line_buf.resize(self.gpa, prefix_len) catch return null;
-        _ = doc.table.copyRange(caret - lc.col, caret - lc.col + prefix_len, self.line_buf.items);
-        const col = utf8DisplayCols(self.line_buf.items) + (lc.col - prefix_len);
-        const caret_x = code_x + @as(f32, @floatFromInt(col)) * self.ed_cell_w - doc.scroll_x;
-        const height = @as(f32, @floatFromInt(count)) * completion_row_height + insets;
-        self.completion_first = @min(self.completion_first, self.lsp.items.items.len - count);
-        const popup_x = std.math.clamp(caret_x, code_x, vp.x + vp.width - width);
-        const popup_y = if (open_above) caret_top - height else caret_bottom;
-        return .{
-            .bounds = .{
-                .x = popup_x,
-                .y = popup_y,
-                .width = width,
-                .height = height,
-            },
-            .anchor_x = std.math.clamp(caret_x, popup_x, popup_x + width),
-            .anchor_y = if (open_above) popup_y + height else popup_y,
-            .first = self.completion_first,
-            .count = count,
-        };
-    }
-
-    fn completionBadge(kind: u8, sp: theme.SyntaxPalette, cp: theme.ChromePalette) struct { code: []const u8, color: u32 } {
-        return switch (kind) {
-            2, 3, 4 => .{ .code = "fn", .color = sp.function },
-            5, 10, 20 => .{ .code = "fld", .color = sp.attribute },
-            6 => .{ .code = "var", .color = cp.accent },
-            7, 8, 22, 23, 25 => .{ .code = "typ", .color = sp.type_name },
-            9 => .{ .code = "mod", .color = sp.preprocessor },
-            12, 13, 21 => .{ .code = "cst", .color = sp.constant },
-            14 => .{ .code = "kw", .color = sp.keyword },
-            15 => .{ .code = "snp", .color = sp.string },
-            17, 19 => .{ .code = "fil", .color = cp.text_muted },
-            else => .{ .code = "sym", .color = cp.text_muted },
-        };
-    }
-
-    fn drawCompletion(self: *App, popup: CompletionPopup, cp: theme.ChromePalette, sp: theme.SyntaxPalette) void {
-        const anim_on = platform.c.sweep_animations_enabled();
-        const raw_t: f32 = if (!anim_on) 1.0 else std.math.clamp(@as(f32, @floatCast((platform.timeMs() - self.completion_opened_ms) / 135.0)), 0.0, 1.0);
-        const e = motion.easeOut(raw_t);
-        const scale = 0.96 + 0.04 * e;
-        const b = motion.originScaleRect(popup.bounds, popup.anchor_x, popup.anchor_y, scale);
-        const bg = theme.mix(cp.pane_bg, cp.text_primary, 0.055);
-        const border = theme.mix(bg, cp.text_primary, 0.20);
-        const panel_a: u8 = @intFromFloat(@round(255.0 * e));
-
-        platform.drawRoundedRect(b.x - 3, b.y - 1.5, b.width + 6, b.height + 5.5, 10, 0, 0x000000, @intFromFloat(@round(34.0 * e)));
-        platform.drawRoundedRect(b.x - 1, b.y - 0.5, b.width + 2, b.height + 2.5, 8, 0, 0x000000, @intFromFloat(@round(52.0 * e)));
-        platform.drawRoundedRect(b.x, b.y, b.width, b.height, 7, 0, border, panel_a);
-        platform.drawRoundedRect(b.x + 1, b.y + 1, b.width - 2, b.height - 2, 6, 0, bg, panel_a);
-
-        // Gliding selection pill
-        if (self.lsp.selected >= popup.first and self.lsp.selected < popup.first + popup.count) {
-            const target_rel_y = @as(f32, @floatFromInt(self.lsp.selected - popup.first)) * completion_row_height;
-            if (!anim_on or !self.completion_sel_init) {
-                self.completion_sel_y = target_rel_y;
-                self.completion_sel_init = true;
-            }
-            const sel_y = b.y + (completion_inset + self.completion_sel_y) * scale;
-            const row_h = completion_row_height * scale;
-            platform.drawRoundedRect(b.x + 4, sel_y, b.width - 10, row_h, 4.5, 0, theme.mix(bg, cp.text_primary, 0.14), panel_a);
-            platform.drawRoundedRect(b.x + 5, sel_y + 5 * scale, 2.2, @max(row_h - 10 * scale, 4), 1.1, 0, cp.accent, panel_a);
-        }
-
-        for (self.lsp.items.items[popup.first..][0..popup.count], popup.first..) |item, index| {
-            const row_h = completion_row_height * scale;
-            const y = b.y + (completion_inset + @as(f32, @floatFromInt(index - popup.first)) * completion_row_height) * scale;
-            if (index == self.completion_hover or index == self.completion_pressed) {
-                if (index != self.lsp.selected or index == self.completion_pressed) {
-                    const amount: f32 = if (index == self.completion_pressed) 0.22 else 0.08;
-                    platform.drawRoundedRect(b.x + 4, y, b.width - 10, row_h, 4.5, 0, theme.mix(bg, cp.text_primary, amount), panel_a);
-                }
-            }
-
-            const badge = completionBadge(item.kind, sp, cp);
-            const badge_x = b.x + 10;
-            const badge_y = y + (row_h - 16) * 0.5;
-            const badge_bg = theme.mix(bg, badge.color, 0.16);
-            platform.drawRoundedRect(badge_x, badge_y, 24, 16, 4, 0, badge_bg, panel_a);
-            platform.drawTextUi(badge_x + 2, badge_y + 1, 20, 14, badge.code, 4, badge.color, panel_a);
-
-            const label_x = badge_x + 30;
-            const detail = if (item.detail.len != 0) item.detail else if (b.width >= 230) completionKind(item.kind) else "";
-            const detail_w: f32 = if (detail.len == 0) 0 else @min(@max(platform.measureTextUi(detail, 4) + 6, 48), b.width * 0.40);
-            const trailing: f32 = if (detail_w == 0) 12 else detail_w + 18;
-            const label_w = @max(b.width - (label_x - b.x) - trailing, 24);
-            platform.drawTextUi(label_x, y + 3, label_w, row_h - 6, item.label, 0, cp.text_primary, panel_a);
-            if (detail_w > 0) {
-                platform.drawTextUi(b.x + b.width - detail_w - 10, y + 4, detail_w, row_h - 8, detail, 4, cp.text_muted, @intFromFloat(@round(205.0 * e)));
-            }
-        }
-        const len = self.lsp.items.items.len;
-        if (len > popup.count) {
-            const track = (b.height - completion_inset * 2 * scale);
-            const tscale = track / @as(f32, @floatFromInt(len));
-            const size = @max(8, @as(f32, @floatFromInt(popup.count)) * tscale);
-            const progress = @as(f32, @floatFromInt(popup.first)) / @as(f32, @floatFromInt(len - popup.count));
-            platform.drawRoundedRect(b.x + b.width - 5, b.y + completion_inset * scale + progress * (track - size), 2, size, 1, 0, border, panel_a);
-        }
-    }
-
-    fn completionKind(kind: u8) []const u8 {
-        return switch (kind) {
-            2 => "Method",
-            3 => "Function",
-            4 => "Constructor",
-            5 => "Field",
-            6 => "Variable",
-            7 => "Class",
-            8 => "Interface",
-            9 => "Module",
-            10 => "Property",
-            12 => "Value",
-            13 => "Enum",
-            14 => "Keyword",
-            17 => "File",
-            19 => "Folder",
-            20 => "Member",
-            21 => "Constant",
-            22 => "Struct",
-            25 => "Type",
-            else => "",
-        };
-    }
-
     fn moveCompletionSelection(self: *App, rows: usize, down: bool) void {
         const last = self.lsp.items.items.len - 1;
-        self.lsp.selected = if (down) @min(self.lsp.selected + 1, last) else self.lsp.selected -| 1;
+        if (down) {
+            self.lsp.selected = if (self.lsp.selected >= last) 0 else self.lsp.selected + 1;
+        } else {
+            self.lsp.selected = if (self.lsp.selected == 0) last else self.lsp.selected - 1;
+        }
         self.completion_first = if (self.lsp.selected < self.completion_first)
             self.lsp.selected
         else
             @max(self.completion_first, self.lsp.selected + 1 -| rows);
         self.completion_hover = null;
+        self.lsp.resolveSelected(self.gpa);
+        if (platform.c.sweep_animations_enabled()) platform.c.sweep_window_request_animation_frame();
+    }
+
+    fn pageCompletionSelection(self: *App, rows: usize, down: bool) void {
+        const last = self.lsp.items.items.len - 1;
+        self.lsp.selected = if (down) @min(self.lsp.selected + rows, last) else self.lsp.selected -| rows;
+        self.completion_first = if (self.lsp.selected < self.completion_first)
+            self.lsp.selected
+        else
+            @max(self.completion_first, self.lsp.selected + 1 -| rows);
+        self.completion_hover = null;
+        self.lsp.resolveSelected(self.gpa);
         if (platform.c.sweep_animations_enabled()) platform.c.sweep_window_request_animation_frame();
     }
 
@@ -2902,17 +3104,27 @@ pub const App = struct {
                 const len = lr.end - lr.start;
                 self.line_buf.resize(self.gpa, len) catch break;
                 _ = doc.table.copyRange(lr.start, lr.end, self.line_buf.items);
-                const st_after = syntax.tokenizeLine(self.gpa, doc.language, self.line_buf.items, st_before, &self.tokens_buf) catch .normal;
+                const st_after = syntax.advanceLineState(doc.language, self.line_buf.items, st_before);
                 doc.syntax_cache.recordEndState(self.gpa, sl, st_after) catch {};
             }
         }
 
         var num_buf: [16]u8 = undefined;
         var max_vis_cols: usize = 0;
+        const diags = self.lsp.diagnosticsFor(doc);
 
         for (first_vis_line..last_vis_line) |line_idx| {
             const ly = content_y + 4.0 + @as(f32, @floatFromInt(line_idx)) * self.ed_cell_h - doc.scroll_y;
             const range = doc.table.lineRange(line_idx);
+            const line_len = range.end - range.start;
+            const max_draw_len = @min(line_len, 4096);
+            if (max_draw_len > 0) {
+                self.line_buf.resize(self.gpa, max_draw_len) catch continue;
+                _ = doc.table.copyRange(range.start, range.start + max_draw_len, self.line_buf.items);
+            } else {
+                self.line_buf.clearRetainingCapacity();
+            }
+            const line_slice = self.line_buf.items[0..max_draw_len];
 
             // Active line highlight
             if (self.settings.highlight_active_line and line_idx == prim_lc.line) {
@@ -2930,12 +3142,16 @@ pub const App = struct {
             // Search match highlights on this line
             for (doc.search.matches.items, 0..) |m_range, m_idx| {
                 if (m_range.end <= range.start or m_range.start >= range.end) continue;
-                const hs = @max(m_range.start, range.start) - range.start;
-                const he = @min(m_range.end, range.end) - range.start;
-                const hx = code_x + @as(f32, @floatFromInt(hs)) * self.ed_cell_w - doc.scroll_x;
-                const hw = @as(f32, @floatFromInt(he - hs)) * self.ed_cell_w;
-                const is_cur = doc.search.active_match == m_idx;
-                platform.drawRoundedRect(hx, ly, hw, self.ed_cell_h, 3, 0, if (is_cur) sp.search_active_bg else sp.search_match_bg, 230);
+                const hs_b = @min(@max(m_range.start, range.start) - range.start, line_slice.len);
+                const he_b = @min(@min(m_range.end, range.end) - range.start, line_slice.len);
+                const hs = visual_col.visualColAtByte(line_slice, hs_b, doc.tab_size);
+                const he = visual_col.visualColAtByte(line_slice, he_b, doc.tab_size);
+                if (he > hs) {
+                    const hx = code_x + @as(f32, @floatFromInt(hs)) * self.ed_cell_w - doc.scroll_x;
+                    const hw = @as(f32, @floatFromInt(he - hs)) * self.ed_cell_w;
+                    const is_cur = doc.search.active_match == m_idx;
+                    platform.drawRoundedRect(hx, ly, hw, self.ed_cell_h, 3, 0, if (is_cur) sp.search_active_bg else sp.search_match_bg, 230);
+                }
             }
 
             // Selection highlights on this line
@@ -2944,30 +3160,45 @@ pub const App = struct {
                 const s = sel.start();
                 const e = sel.end();
                 if (e <= range.start or s > range.end_with_eol) continue;
-                const col_s = if (s <= range.start) 0 else s - range.start;
-                const col_e = if (e >= range.end) (range.end - range.start) + @intFromBool(e > range.end) else e - range.start;
-                if (col_e > col_s) {
-                    const sx = code_x + @as(f32, @floatFromInt(col_s)) * self.ed_cell_w - doc.scroll_x;
-                    const sw = @as(f32, @floatFromInt(col_e - col_s)) * self.ed_cell_w;
+                const b_s = if (s <= range.start) 0 else @min(s - range.start, line_slice.len);
+                const b_e = if (e >= range.end) line_slice.len else @min(e - range.start, line_slice.len);
+                const vis_s = visual_col.visualColAtByte(line_slice, b_s, doc.tab_size);
+                const vis_e = visual_col.visualColAtByte(line_slice, b_e, doc.tab_size) + @intFromBool(e > range.end);
+                if (vis_e > vis_s) {
+                    const sx = code_x + @as(f32, @floatFromInt(vis_s)) * self.ed_cell_w - doc.scroll_x;
+                    const sw = @as(f32, @floatFromInt(vis_e - vis_s)) * self.ed_cell_w;
                     platform.drawRect(sx, ly, sw, self.ed_cell_h, sp.selection_bg, 255);
                 }
             }
 
-            // Syntax-highlighted code tokens
-            const line_len = range.end - range.start;
-            if (line_len > 0) {
-                const max_draw_len = @min(line_len, 4096);
-                self.line_buf.resize(self.gpa, max_draw_len) catch continue;
-                _ = doc.table.copyRange(range.start, range.start + max_draw_len, self.line_buf.items);
+            // Diagnostics squiggles & gutter dot on this line
+            intellisense_ui.drawLineDiagnostics(
+                diags,
+                range.start,
+                range.end,
+                line_slice,
+                doc.tab_size,
+                b.x,
+                code_x,
+                doc.scroll_x,
+                ly,
+                self.ed_cell_w,
+                self.ed_cell_h,
+                b.x + b.width,
+                cp,
+            );
 
+            // Syntax-highlighted code tokens
+            if (max_draw_len > 0) {
                 const st_before = doc.syntax_cache.stateBeforeLine(line_idx);
-                _ = syntax.tokenizeLine(self.gpa, doc.language, self.line_buf.items, st_before, &self.tokens_buf) catch .normal;
+                _ = syntax.tokenizeLine(self.gpa, doc.language, line_slice, st_before, &self.tokens_buf) catch .normal;
 
                 var col_cursor: usize = 0;
                 for (self.tokens_buf.items) |tok| {
-                    const tok_slice = self.line_buf.items[tok.start .. tok.start + tok.len];
+                    const tok_slice = line_slice[tok.start .. tok.start + tok.len];
+                    const tok_vis_w = visual_col.visualSpanWidth(tok_slice, col_cursor, doc.tab_size);
                     const tx = code_x + @as(f32, @floatFromInt(col_cursor)) * self.ed_cell_w - doc.scroll_x;
-                    const tw = @as(f32, @floatFromInt(tok_slice.len)) * self.ed_cell_w + 8.0;
+                    const tw = @as(f32, @floatFromInt(tok_vis_w)) * self.ed_cell_w + 8.0;
                     if (tx + tw >= code_x and tx < b.x + b.width) {
                         var has_ink = false;
                         for (tok_slice) |ch| {
@@ -2977,11 +3208,12 @@ pub const App = struct {
                             }
                         }
                         if (has_ink) {
+                            const draw_slice = visual_col.expandTabs(self.gpa, tok_slice, col_cursor, doc.tab_size, &self.tab_expand_buf) catch tok_slice;
                             const t_col = sp.colorForToken(tok.kind);
-                            platform.drawTextCode(tx, ly, tw, self.ed_cell_h, tok_slice, 0, t_col, 255, false);
+                            platform.drawTextCode(tx, ly, tw, self.ed_cell_h, draw_slice, 0, t_col, 255, false);
                         }
                     }
-                    col_cursor += utf8DisplayCols(tok_slice);
+                    col_cursor += tok_vis_w;
                 }
                 max_vis_cols = @max(max_vis_cols, col_cursor);
             }
@@ -2990,12 +3222,9 @@ pub const App = struct {
             if (focused and self.cursor_visible and doc.cursors.items.items.len > 1) {
                 for (doc.cursors.items.items) |sel| {
                     if (sel.head >= range.start and sel.head <= range.end) {
-                        const col_bytes = sel.head - range.start;
-                        var visual_col = col_bytes;
-                        if (col_bytes > 0 and col_bytes <= self.line_buf.items.len and line_len > 0) {
-                            visual_col = utf8DisplayCols(self.line_buf.items[0..@min(col_bytes, self.line_buf.items.len)]);
-                        }
-                        const cx = code_x + @as(f32, @floatFromInt(visual_col)) * self.ed_cell_w - doc.scroll_x;
+                        const col_bytes = @min(sel.head - range.start, line_slice.len);
+                        const visual_c = visual_col.visualColAtByte(line_slice, col_bytes, doc.tab_size);
+                        const cx = code_x + @as(f32, @floatFromInt(visual_c)) * self.ed_cell_w - doc.scroll_x;
                         platform.drawRoundedRect(cx, ly + 1, 2.0, self.ed_cell_h - 2, 1.0, 0, sp.cursor, 255);
                     }
                 }
@@ -3012,7 +3241,7 @@ pub const App = struct {
                 self.line_buf.resize(self.gpa, prim_bytes) catch {};
                 if (self.line_buf.items.len >= prim_bytes) {
                     _ = doc.table.copyRange(prim_range.start, prim_range.start + prim_bytes, self.line_buf.items[0..prim_bytes]);
-                    prim_vis_col = utf8DisplayCols(self.line_buf.items[0..prim_bytes]);
+                    prim_vis_col = visual_col.visualColAtByte(self.line_buf.items[0..prim_bytes], prim_bytes, doc.tab_size);
                 }
             }
             const target_cx = @as(f32, @floatFromInt(prim_vis_col)) * self.ed_cell_w;
@@ -3241,13 +3470,14 @@ pub const App = struct {
                 }
             }
             const completion_key = switch (vk) {
-                0x09, 0x0D, 0x1B, 0x26, 0x28 => true,
+                0x09, 0x0D, 0x1B, 0x21, 0x22, 0x26, 0x28 => true,
                 else => false,
             };
             if (completion_key and !ctrl and !shift and !alt and self.completion_popup != null and self.lsp.visible(doc)) {
                 const rows = self.completion_popup.?.count;
                 switch (vk) {
                     0x26, 0x28 => self.moveCompletionSelection(rows, vk == 0x28),
+                    0x21, 0x22 => self.pageCompletionSelection(rows, vk == 0x22),
                     0x09, 0x0D => {
                         self.acceptCompletion(doc);
                         return true;
@@ -3266,7 +3496,11 @@ pub const App = struct {
             0x09, 0x0D, 0x1B, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2E => true,
             else => false,
         };
-        if (is_nav_or_chord) self.dismissCompletion();
+        if (is_nav_or_chord) {
+            self.dismissCompletion();
+            if (vk != 0x1B) self.lsp.dismissSignatureHelp();
+            self.clearHover();
+        }
 
         switch (self.context_menu.handleKey(vk)) {
             .not_open => {},
@@ -3336,12 +3570,21 @@ pub const App = struct {
                 0x0D => { // Ctrl+Shift+Enter: insert line above
                     if (self.activeEditorDoc()) |d| {
                         d.insertLineAbove(self.gpa, platform.tickMs()) catch {};
+                        self.markDocChanged(d);
                         self.updateWindowTitle();
                         if (self.panes.focusedLeaf()) |l| self.ensureCaretVisible(d, l);
                         self.resetCursorBlink();
                         platform.c.sweep_window_invalidate();
                         return true;
                     }
+                },
+                'I' => {
+                    self.executeCommand(.show_hover);
+                    return true;
+                },
+                0x20 => {
+                    self.executeCommand(.trigger_parameter_hints);
+                    return true;
                 },
                 0xC0 => {
                     self.executeCommand(.split_terminal);
@@ -3362,7 +3605,7 @@ pub const App = struct {
             switch (vk) {
                 'N' => {
                     if (self.sidebar_focused and self.tree.root_path != null) {
-                        self.beginSidebarNewFile(self.selected_sidebar_node);
+                        self.beginSidebarNewFile(.{ .selection = self.selected_sidebar_node });
                     } else {
                         self.executeCommand(.new_file);
                     }
@@ -3457,6 +3700,7 @@ pub const App = struct {
                 0x0D => { // Ctrl+Enter: insert line below
                     if (self.activeEditorDoc()) |d| {
                         d.insertLineBelow(self.gpa, platform.tickMs()) catch {};
+                        self.markDocChanged(d);
                         self.updateWindowTitle();
                         if (self.panes.focusedLeaf()) |l| self.ensureCaretVisible(d, l);
                         self.resetCursorBlink();
@@ -3552,6 +3796,15 @@ pub const App = struct {
                 },
                 else => {},
             }
+        }
+
+        if (!ctrl and !alt and vk == 0x77) { // F8 / Shift+F8 next/prev diagnostic
+            self.executeCommand(if (shift) .prev_problem else .next_problem);
+            return true;
+        }
+        if (!ctrl and !shift and !alt and vk == 0x7B) { // F12 Go to Definition
+            self.executeCommand(.goto_definition);
+            return true;
         }
 
         if (!ctrl and !alt and vk == 0x72) { // F3 / Shift+F3 find next/prev
@@ -3757,7 +4010,10 @@ pub const App = struct {
         if (!ctrl and !alt) {
             switch (vk) {
                 0x1B => { // Escape
-                    if (self.active_dialog == .find_replace) {
+                    if (self.lsp.sig_help != null or self.lsp.hover_info != null or self.hover_active_offset != null) {
+                        self.lsp.dismissSignatureHelp();
+                        self.clearHover();
+                    } else if (self.active_dialog == .find_replace) {
                         platform.c.sweep_dialog_close();
                         self.active_dialog = .none;
                         doc.search.clear();
@@ -3770,14 +4026,17 @@ pub const App = struct {
                 0x08 => {
                     const revision = doc.table.revision;
                     doc.backspace(self.gpa, false, now) catch return true;
+                    if (doc.table.revision != revision) self.markDocChanged(doc);
                     if (doc.table.revision != revision and doc.cursors.items.items.len == 1) {
-                        if (!self.lsp.retargetToCaret(doc)) {
+                        if (self.lsp.is_incomplete or !self.lsp.retargetToCaret(doc)) {
                             const head = doc.cursors.primarySelection().head;
                             if (head > 0 and doc.path != null) {
                                 if (doc.table.byteAt(head - 1)) |b| self.scheduleCompletion(doc, &.{b});
                             } else {
                                 self.dismissCompletion();
                             }
+                        } else {
+                            self.lsp.resolveSelected(self.gpa);
                         }
                     } else {
                         self.dismissCompletion();
@@ -3793,12 +4052,14 @@ pub const App = struct {
                         if (doc.cutText(self.gpa, now)) |txt| {
                             defer self.gpa.free(txt);
                             platform.writeClipboard(txt);
+                            self.markDocChanged(doc);
                             self.updateWindowTitle();
                             platform.c.sweep_window_invalidate();
                         } else |_| {}
                         return true;
                     }
                     doc.deleteForward(self.gpa, false, now) catch {};
+                    self.markDocChanged(doc);
                     self.updateWindowTitle();
                     if (leaf) |l| self.ensureCaretVisible(doc, l);
                     self.resetCursorBlink();
@@ -3813,6 +4074,7 @@ pub const App = struct {
                 },
                 0x0D => {
                     doc.insertNewline(self.gpa, now) catch {};
+                    self.markDocChanged(doc);
                     self.updateWindowTitle();
                     if (leaf) |l| self.ensureCaretVisible(doc, l);
                     self.resetCursorBlink();
@@ -3821,6 +4083,7 @@ pub const App = struct {
                 },
                 0x09 => {
                     if (shift) doc.outdentLines(self.gpa, now) catch {} else doc.indentOrTab(self.gpa, now) catch {};
+                    self.markDocChanged(doc);
                     self.updateWindowTitle();
                     self.resetCursorBlink();
                     platform.c.sweep_window_invalidate();
@@ -3905,8 +4168,18 @@ pub const App = struct {
         }
 
         const doc = self.activeEditorDoc() orelse return;
-        doc.insertText(self.gpa, slice, platform.tickMs()) catch return;
+        const prev_rev = doc.table.revision;
+        doc.typeText(self.gpa, slice, platform.tickMs()) catch return;
+        if (doc.table.revision != prev_rev) self.markDocChanged(doc);
         self.scheduleCompletion(doc, slice);
+        if (self.lsp_enabled and slice.len == 1 and doc.cursors.items.items.len == 1) {
+            const ch = slice[0];
+            if (ch == ')') {
+                self.lsp.dismissSignatureHelp();
+            } else if (self.lsp.isSignatureTrigger(doc, ch) or (self.lsp.sig_help != null and ch != ' ' and ch != '\t')) {
+                self.lsp.requestSignatureHelp(self.gpa, doc, self.tree.root_path, slice, self.lsp.sig_help != null);
+            }
+        }
         self.updateWindowTitle();
         if (self.panes.focusedLeaf()) |l| self.ensureCaretVisible(doc, l);
         self.resetCursorBlink();
@@ -3918,6 +4191,8 @@ pub const App = struct {
         if (utf8 == null or len == 0) return;
         const slice = utf8[0..len];
         self.dismissCompletion();
+        self.lsp.dismissSignatureHelp();
+        self.clearHover();
 
         if (self.sidebar_inline_kind != .none) {
             self.inlineInsertText(slice);
@@ -3935,6 +4210,7 @@ pub const App = struct {
 
         const doc = self.activeEditorDoc() orelse return;
         doc.pasteText(self.gpa, slice, platform.tickMs()) catch return;
+        self.markDocChanged(doc);
         self.updateWindowTitle();
         if (self.panes.focusedLeaf()) |l| self.ensureCaretVisible(doc, l);
         self.resetCursorBlink();
@@ -4024,8 +4300,14 @@ pub const App = struct {
         const rel_y = @max(0.0, py - (pane.bounds.y + header_h + 4.0) + doc.scroll_y);
         const line_idx = @min(@as(usize, @intFromFloat(@floor(rel_y / self.ed_cell_h))), total_lines - 1);
         const rel_x = @max(0.0, px - code_x + doc.scroll_x);
-        const col: usize = @intFromFloat(@round(rel_x / self.ed_cell_w));
-        return doc.table.lineColToOffset(line_idx, col);
+        const vis_col: usize = @intFromFloat(@round(rel_x / self.ed_cell_w));
+        const lr = doc.table.lineRange(line_idx);
+        const line_len = lr.end - lr.start;
+        if (line_len == 0) return lr.start;
+        var stack_buf: [4096]u8 = undefined;
+        const copy_len = @min(line_len, stack_buf.len);
+        _ = doc.table.copyRange(lr.start, lr.start + copy_len, stack_buf[0..copy_len]);
+        return lr.start + visual_col.byteOffsetAtVisualCol(stack_buf[0..copy_len], vis_col, doc.tab_size);
     }
 
     fn clearPointerPress(self: *App) void {
@@ -4074,8 +4356,18 @@ pub const App = struct {
         const doc = self.docForLeaf(leaf) orelse return;
         const vp = self.editorViewportRect(leaf);
         const lc = doc.table.offsetToLineCol(doc.cursors.primarySelection().head);
+        const lr = doc.table.lineRange(lc.line);
+        const plen = @min(doc.cursors.primarySelection().head - lr.start, 4096);
+        var vis_c: usize = plen;
+        if (plen > 0) {
+            self.line_buf.resize(self.gpa, plen) catch {};
+            if (self.line_buf.items.len >= plen) {
+                _ = doc.table.copyRange(lr.start, lr.start + plen, self.line_buf.items[0..plen]);
+                vis_c = visual_col.visualColAtByte(self.line_buf.items[0..plen], plen, doc.tab_size);
+            }
+        }
         const code_x = vp.x + self.gutterWidth(doc) + m.code_padding_left;
-        const x = code_x + @as(f32, @floatFromInt(lc.col)) * self.ed_cell_w - doc.scroll_x;
+        const x = code_x + @as(f32, @floatFromInt(vis_c)) * self.ed_cell_w - doc.scroll_x;
         const y = vp.y + 4 + @as(f32, @floatFromInt(lc.line + 1)) * self.ed_cell_h - doc.scroll_y;
         self.openEditorContextMenu(
             std.math.clamp(x, code_x, @max(code_x, vp.x + vp.width - 8)),
@@ -4111,18 +4403,27 @@ pub const App = struct {
             return;
         }
         if (self.effectiveSidebarWidth() > 10 and self.sidebarRect().contains(x, y) and self.tree.root_path != null) {
+            const was_inserting = (self.sidebar_inline_kind == .new_file or self.sidebar_inline_kind == .new_folder);
+            const ins_vis = self.sidebar_inline_insert_vis_idx;
             if (self.sidebar_inline_kind != .none) self.cancelSidebarInline();
             self.sidebar_focused = true;
             const row_y = y - (m.titlebar_height + 34) + self.sidebar_scroll;
             if (row_y >= 0) {
-                const row: usize = @intFromFloat(@floor(row_y / 24));
-                if (row < self.tree.visible_indices.items.len) {
-                    const idx = self.tree.visible_indices.items[row];
-                    self.selected_sidebar_node = idx;
-                    self.openSidebarContextMenu(x, y, idx);
-                    return;
+                const raw_row: usize = @intFromFloat(@floor(row_y / 24));
+                const vis_row_opt: ?usize = if (was_inserting) blk: {
+                    if (raw_row == ins_vis) break :blk null;
+                    break :blk if (raw_row > ins_vis) raw_row - 1 else raw_row;
+                } else raw_row;
+                if (vis_row_opt) |row| {
+                    if (row < self.tree.visible_indices.items.len) {
+                        const idx = self.tree.visible_indices.items[row];
+                        self.selected_sidebar_node = idx;
+                        self.openSidebarContextMenu(x, y, idx);
+                        return;
+                    }
                 }
             }
+            self.selected_sidebar_node = null;
             self.openSidebarContextMenu(x, y, null);
             return;
         }
@@ -4169,14 +4470,27 @@ pub const App = struct {
             if (down) {
                 if (self.completion_popup) |popup| {
                     if (popup.bounds.contains(x, y)) {
-                        self.completion_pressed = if (popup.rowAt(x, y)) |row| popup.first + row else null;
+                        if (popup.rowAt(x, y)) |row| {
+                            const idx = popup.first + row;
+                            self.completion_pressed = idx;
+                            if (self.lsp.selected != idx) {
+                                self.lsp.selected = idx;
+                                self.lsp.resolveSelected(self.gpa);
+                            }
+                        } else {
+                            self.completion_pressed = null;
+                        }
                         platform.c.sweep_window_invalidate();
                         return;
                     }
+                    if (popup.containsAny(x, y)) return;
                 }
             }
         }
-        if (down) self.dismissCompletion();
+        if (down) {
+            self.dismissCompletion();
+            self.clearHover();
+        }
         const m = self.settings.metrics();
 
         if (btn == 1) {
@@ -4289,9 +4603,9 @@ pub const App = struct {
                 const hx0 = sidebarHeaderActionX(sb_w, 0);
                 const hx1 = sidebarHeaderActionX(sb_w, 1);
                 if (x >= hx0 and x < hx0 + 20.0) {
-                    self.beginSidebarNewFile(null);
+                    self.beginSidebarNewFile(.{ .selection = self.selected_sidebar_node });
                 } else if (x >= hx1 and x < hx1 + 20.0) {
-                    self.beginSidebarNewFolder(null);
+                    self.beginSidebarNewFolder(.{ .selection = self.selected_sidebar_node });
                 }
                 return;
             }
@@ -4326,7 +4640,7 @@ pub const App = struct {
                                 return;
                             }
                             if (node.is_dir and x >= rx_new and x < rx_new + 18.0) {
-                                self.beginSidebarNewFile(node_idx);
+                                self.beginSidebarNewFile(.{ .node = node_idx });
                                 return;
                             }
                         }
@@ -4342,8 +4656,14 @@ pub const App = struct {
                         } else {
                             self.openFile(node.full_path) catch {};
                         }
+                    } else {
+                        self.selected_sidebar_node = null;
+                        platform.c.sweep_window_invalidate();
                     }
                 }
+            } else {
+                self.selected_sidebar_node = null;
+                platform.c.sweep_window_invalidate();
             }
             return;
         }
@@ -4370,6 +4690,11 @@ pub const App = struct {
                     doc.cursors.selectWordAt(self.gpa, &doc.table, off) catch {};
                 } else if ((mods & platform.c.SWEEP_MOD_ALT) != 0) {
                     doc.cursors.addCursor(self.gpa, Selection.caret(off)) catch {};
+                } else if ((mods & platform.c.SWEEP_MOD_CTRL) != 0 and (mods & platform.c.SWEEP_MOD_SHIFT) == 0) {
+                    doc.cursors.setSingle(self.gpa, Selection.caret(off)) catch {};
+                    if (self.lsp_enabled and lsp_mod.supports(doc.path orelse "")) {
+                        self.lsp.requestDefinition(self.gpa, doc, self.tree.root_path, off, true);
+                    }
                 } else if ((mods & platform.c.SWEEP_MOD_SHIFT) != 0) {
                     const anchor = doc.cursors.primarySelection().anchor;
                     doc.cursors.setSingle(self.gpa, .{ .anchor = anchor, .head = off }) catch {};
@@ -4383,7 +4708,7 @@ pub const App = struct {
         }
     }
 
-    fn onMouseMove(ctx: ?*anyopaque, x: f32, y: f32, _: u32) callconv(.c) u32 {
+    fn onMouseMove(ctx: ?*anyopaque, x: f32, y: f32, mods: u32) callconv(.c) u32 {
         const self: *App = @ptrCast(@alignCast(ctx.?));
         if (self.completion_popup) |popup| {
             const hover = if (popup.rowAt(x, y)) |row| popup.first + row else null;
@@ -4391,7 +4716,7 @@ pub const App = struct {
                 self.completion_hover = hover;
                 platform.c.sweep_window_invalidate();
             }
-            if (popup.bounds.contains(x, y)) return platform.c.SWEEP_CURSOR_ARROW;
+            if (popup.containsAny(x, y)) return platform.c.SWEEP_CURSOR_ARROW;
         }
         const m = self.settings.metrics();
 
@@ -4532,9 +4857,37 @@ pub const App = struct {
         if (self.panes.hitTestPane(x, y)) |pid| {
             if (self.panes.findLeaf(pid)) |leaf| {
                 if (leaf.kind == .editor and y >= leaf.bounds.y + (if (self.multiplePanesVisible()) m.pane_header_height else 0)) {
+                    if (self.lsp_enabled and self.completion_popup == null and self.active_dialog == .none and !self.selecting_editor) {
+                        if (self.hover_bounds) |hb| {
+                            if (hb.contains(x, y)) return platform.c.SWEEP_CURSOR_ARROW;
+                        }
+                        if (self.docForLeaf(leaf)) |doc| {
+                            const off = self.editorOffsetAt(doc, leaf, x, y);
+                            if ((mods & platform.c.SWEEP_MOD_CTRL) != 0) {
+                                return platform.c.SWEEP_CURSOR_HAND;
+                            }
+                            if (self.hover_dwell_doc_id != doc.id or self.hover_dwell_offset != off) {
+                                const keep_existing = if (self.lsp.hoverFor(doc)) |hi|
+                                    (off >= hi.range.start and off <= hi.range.end)
+                                else
+                                    false;
+                                if (!keep_existing and self.hover_active_offset != off) {
+                                    self.clearHover();
+                                    self.hover_dwell_doc_id = doc.id;
+                                    self.hover_dwell_offset = off;
+                                    self.hover_dwell_deadline = platform.tickMs() + 380;
+                                    self.rescheduleLspWake();
+                                }
+                            }
+                        }
+                    }
                     return platform.c.SWEEP_CURSOR_IBEAM;
                 }
             }
+        }
+        if (self.hover_dwell_deadline != null or self.hover_active_offset != null or self.lsp.hover_info != null) {
+            self.clearHover();
+            platform.c.sweep_window_invalidate();
         }
         return platform.c.SWEEP_CURSOR_ARROW;
     }
@@ -4630,7 +4983,7 @@ pub const App = struct {
             if (now_ms - self.completion_opened_ms < 135.0) any_anim = true;
             if (self.completion_popup) |popup| {
                 if (self.completion_sel_init and self.lsp.selected >= popup.first and self.lsp.selected < popup.first + popup.count) {
-                    const target_rel_y = @as(f32, @floatFromInt(self.lsp.selected - popup.first)) * completion_row_height;
+                    const target_rel_y = @as(f32, @floatFromInt(self.lsp.selected - popup.first)) * intellisense_ui.completion_row_height;
                     if (motion.expSmooth(&self.completion_sel_y, target_rel_y, dt_ms, 26.0, 0.25)) any_anim = true;
                 }
             }
@@ -4844,7 +5197,14 @@ pub const App = struct {
 
                 self.settings.editor_font_size = @intCast(std.math.clamp(us.editor_font_size, 9, 32));
                 self.settings.terminal_font_size = @intCast(std.math.clamp(us.terminal_font_size, 9, 32));
-                self.settings.tab_size = @intCast(std.math.clamp(us.tab_size, 2, 8));
+                const new_tab_size: u8 = @intCast(std.math.clamp(us.tab_size, 2, 8));
+                const prev_shown_tab_size: u8 = if (self.activeEditorDoc()) |d| d.tab_size else self.settings.tab_size;
+                if (new_tab_size != prev_shown_tab_size) {
+                    self.tab_size_overridden = true;
+                    self.settings.tab_size = new_tab_size;
+                } else if (self.tab_size_overridden) {
+                    self.settings.tab_size = new_tab_size;
+                }
                 self.settings.insert_spaces = us.insert_spaces;
                 self.settings.show_line_numbers = us.show_line_numbers;
                 self.settings.highlight_active_line = us.highlight_active_line;
@@ -4852,8 +5212,10 @@ pub const App = struct {
                 self.settings.setFontFamily(new_fam);
 
                 for (self.docs.items) |d| {
-                    d.tab_size = self.settings.tab_size;
+                    d.tab_size = self.effectiveTabSize(d.language);
                     d.insert_spaces = self.settings.insert_spaces;
+                    d.auto_closing_brackets = self.settings.auto_closing_brackets;
+                    d.auto_indent = self.settings.auto_indent;
                 }
                 self.syncPlatformThemeAndMetrics();
                 if (font_changed) self.applyFontSettings() else self.layoutWorkspace();
