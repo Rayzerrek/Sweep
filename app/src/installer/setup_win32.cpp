@@ -149,7 +149,9 @@ bool createShortcut(const wchar_t* lnk_path, const wchar_t* target_exe, const wc
 
     SweepComPtr<IPersistFile> pf;
     if (FAILED(link->QueryInterface(IID_PPV_ARGS(&pf)))) return false;
-    return SUCCEEDED(pf->Save(lnk_path, TRUE));
+    if (FAILED(pf->Save(lnk_path, TRUE))) return false;
+    SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW, lnk_path, nullptr);
+    return true;
 }
 
 bool startMenuShortcutPath(wchar_t* out, size_t cap) {
@@ -501,23 +503,30 @@ bool performInstallOrModify(
 
     if (progress_fn) progress_fn(progress_ctx, 0.86f, L"Configuring shortcuts...");
     wchar_t sm_lnk[512] = {};
-    if (startMenuShortcutPath(sm_lnk, ARRAYSIZE(sm_lnk))) {
-        if (state.opt_start_menu) {
-            wchar_t sm_dir[512] = {};
-            if (getKnownFolder(FOLDERID_Programs, sm_dir, ARRAYSIZE(sm_dir))) createDirRecursive(sm_dir);
-            createShortcut(sm_lnk, sweep_exe, target_dir, L"Sweep Code Editor");
-        } else {
-            DeleteFileW(sm_lnk);
+    if (state.opt_start_menu) {
+        if (!startMenuShortcutPath(sm_lnk, ARRAYSIZE(sm_lnk))) {
+            setError(err_buf, err_cap, L"Could not resolve Start Menu folder.");
+            return false;
         }
+        wchar_t sm_dir[512] = {};
+        if (getKnownFolder(FOLDERID_Programs, sm_dir, ARRAYSIZE(sm_dir))) createDirRecursive(sm_dir);
+        if (!createShortcut(sm_lnk, sweep_exe, target_dir, L"Sweep Code Editor")) {
+            setError(err_buf, err_cap, L"Could not create Start Menu shortcut.");
+            return false;
+        }
+    } else if (startMenuShortcutPath(sm_lnk, ARRAYSIZE(sm_lnk))) {
+        DeleteFileW(sm_lnk);
     }
 
     wchar_t dt_lnk[512] = {};
-    if (desktopShortcutPath(dt_lnk, ARRAYSIZE(dt_lnk))) {
-        if (state.opt_desktop_shortcut) {
-            createShortcut(dt_lnk, sweep_exe, target_dir, L"Sweep Code Editor");
-        } else {
-            DeleteFileW(dt_lnk);
+    if (state.opt_desktop_shortcut) {
+        if (!desktopShortcutPath(dt_lnk, ARRAYSIZE(dt_lnk)) ||
+            !createShortcut(dt_lnk, sweep_exe, target_dir, L"Sweep Code Editor")) {
+            setError(err_buf, err_cap, L"Could not create Desktop shortcut.");
+            return false;
         }
+    } else if (desktopShortcutPath(dt_lnk, ARRAYSIZE(dt_lnk))) {
+        DeleteFileW(dt_lnk);
     }
 
     if (progress_fn) progress_fn(progress_ctx, 0.91f, L"Updating PATH...");

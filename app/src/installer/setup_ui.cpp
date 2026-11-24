@@ -880,6 +880,7 @@ struct WorkerArgs {
 };
 
 DWORD WINAPI workerThreadProc(LPVOID param) {
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     auto* args = static_cast<WorkerArgs*>(param);
     wchar_t err[256] = {};
     bool ok = false;
@@ -904,6 +905,7 @@ DWORD WINAPI workerThreadProc(LPVOID param) {
     LeaveCriticalSection(&g.worker.lock);
 
     free(args);
+    if (SUCCEEDED(comHr)) CoUninitialize();
     PostMessageW(g.hwnd, kMsgWorkerDone, 0, 0);
     return 0;
 }
