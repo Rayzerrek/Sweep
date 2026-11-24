@@ -190,7 +190,11 @@ return {
 
 Set `editor.theme = "light"` and restart Sweep to switch to Sweep Paper. Set `editor.syntax_highlighting = false` for plain editor text without changing terminal colors or language-server features. Unknown file extensions use plain text automatically.
 
-On normal exit, Sweep stores the workspace folder, named tabs in order, the active tab, and their caret positions in `%LOCALAPPDATA%\Sweep\session.json`. Launch without a file or folder argument to restore it. Unsaved text, terminal processes, and split layouts are not restored.
+Sweep restores the last workspace folder, tab order, active tab, caret and scroll positions, and editor splits when launched without a file or folder argument. Clean inactive file tabs are read when selected. Terminal processes and terminal-only splits are not restored.
+
+With `restore_session = true`, Sweep checkpoints unsaved named and untitled buffers after a short pause and on normal exit. The session manifest (`session.json`) and plain-text recovery buffers (`recovery-*.txt`) are stored under `%LOCALAPPDATA%\Sweep`. A successful save or explicit discard removes its recovery buffer. If a file changed on disk, Sweep opens the unsaved text as a separate **Recovered** tab and leaves the original alone. File or folder arguments take precedence over the previous layout; any unsaved buffers are still recovered.
+
+Only one running Sweep window owns the session store. Checkpointing a very large changed buffer can briefly pause the editor. Set `restore_session = false` to disable session restore and recovery. If Sweep cannot checkpoint unsaved text on exit, it asks you to save or discard it instead.
 
 ## Tabs and Context Menus
 
