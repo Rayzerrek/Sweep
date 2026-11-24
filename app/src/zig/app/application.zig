@@ -327,6 +327,7 @@ pub const App = struct {
             .drop_file = onDropFile,
             .pty_output = onPtyOutput,
             .pty_exited = onPtyExited,
+            .pty_started = onPtyStarted,
             .lsp_message = onLspMessage,
             .lsp_wake = onLspWake,
             .formatter_done = onFormatterDone,
@@ -951,15 +952,6 @@ pub const App = struct {
             return;
         };
 
-        var cwd_buf: [4096]u8 = undefined;
-        var cwd_len: usize = 0;
-        const cwd: ?[]const u8 = if (self.tree.root_path) |r|
-            r
-        else if (platform.c.sweep_current_dir(&cwd_buf, cwd_buf.len, &cwd_len))
-            cwd_buf[0..cwd_len]
-        else
-            null;
-
         const tid = self.next_term_id;
         self.next_term_id += 1;
         const tok = self.next_pty_token;
@@ -968,13 +960,22 @@ pub const App = struct {
         try self.terminals.ensureUnusedCapacity(self.gpa, 1);
         const sess = try self.gpa.create(TerminalSession);
         errdefer self.gpa.destroy(sess);
-        sess.* = try TerminalSession.init(tid, tok, api_ptr, 80, 16, profile, cwd, self.settings.activeTheme());
-        errdefer sess.deinit(self.gpa);
-
-        const ratio: f32 = if (self.panes.focusedLeaf()) |leaf| (if (leaf.kind == .terminal) 0.5 else 0.74) else 0.74;
-        _ = try self.panes.splitPane(self.gpa, self.panes.focused_pane_id, .vertical, ratio, .terminal, null, tid);
+        const old_focus = self.panes.focused_pane_id;
+        const old_zoom = self.panes.zoomed_pane_id;
+        const leaf = self.panes.focusedLeaf() orelse return error.PaneNotFound;
+        const ratio: f32 = if (leaf.kind == .terminal) 0.5 else 0.74;
+        const pane_id = try self.panes.splitPane(self.gpa, old_focus, .vertical, ratio, .terminal, null, tid);
+        errdefer {
+            _ = self.panes.closePane(self.gpa, pane_id);
+            self.panes.focused_pane_id = old_focus;
+            self.panes.zoomed_pane_id = old_zoom;
+            self.layoutWorkspaceImpl(false);
+        }
+        self.layoutWorkspaceImpl(false);
+        const pane = self.panes.focusedLeaf() orelse unreachable;
+        sess.* = try TerminalSession.init(tid, pane_id, tok, api_ptr, self.terminalGrid(pane.bounds), profile, self.tree.root_path, self.settings.activeTheme());
+        self.resizeTerminalPanes();
         self.terminals.appendAssumeCapacity(sess);
-        self.layoutWorkspace();
         platform.c.sweep_window_invalidate();
     }
 
@@ -1262,23 +1263,27 @@ pub const App = struct {
     fn layoutWorkspaceImpl(self: *App, resize_pty: bool) void {
         const m = self.settings.metrics();
         self.panes.layout(self.workspaceRect(), m.pane_gap);
-        if (!resize_pty) return;
+        if (resize_pty) self.resizeTerminalPanes();
+    }
 
-        var leaves: std.ArrayList(*PaneSlot) = .empty;
-        defer leaves.deinit(self.gpa);
-        self.panes.collectLeaves(self.gpa, &leaves) catch return;
-        for (leaves.items) |leaf| {
-            if (leaf.kind == .terminal) {
-                if (leaf.terminal_id) |tid| {
-                    if (self.findTerminal(tid)) |term| {
-                        const usable_w = @max(leaf.bounds.width - terminal_pad_x * 2, self.term_cell_w * 2);
-                        const usable_h = @max(leaf.bounds.height - terminal_header_h - terminal_pad_y * 2, self.term_cell_h);
-                        const cols: u16 = @intFromFloat(@max(2.0, @floor(usable_w / self.term_cell_w)));
-                        const rows: u16 = @intFromFloat(@max(1.0, @floor(usable_h / self.term_cell_h)));
-                        term.resize(cols, rows, @intFromFloat(self.term_cell_w), @intFromFloat(self.term_cell_h));
-                    }
-                }
+    fn terminalGrid(self: *const App, bounds: Rect) term_sess.Grid {
+        const usable_w = bounds.width - terminal_pad_x * 2;
+        const usable_h = bounds.height - terminal_header_h - terminal_pad_y * 2;
+        const scale = self.dpi / 96.0;
+        return .{
+            .cols = @intFromFloat(std.math.clamp(@floor(usable_w / self.term_cell_w), 2, 32767)),
+            .rows = @intFromFloat(std.math.clamp(@floor(usable_h / self.term_cell_h), 1, 32767)),
+            .cell_w_px = @intFromFloat(@max(1, @round(self.term_cell_w * scale))),
+            .cell_h_px = @intFromFloat(@max(1, @round(self.term_cell_h * scale))),
+        };
+    }
+
+    fn resizeTerminalPanes(self: *App) void {
+        for (self.terminals.items) |term| {
+            if (self.panes.zoomed_pane_id) |zoomed| {
+                if (zoomed != term.pane_id) continue;
             }
+            if (self.panes.findLeaf(term.pane_id)) |pane| term.resize(self.terminalGrid(pane.bounds));
         }
     }
 
@@ -3501,6 +3506,14 @@ pub const App = struct {
         const focus_alpha: u8 = if (focused) @intFromFloat(@round(75.0 + 85.0 * self.pane_focus_t)) else 75;
         platform.drawRoundedRect(b.x, b.y, b.width, b.height, pane_rad, 1.0, cp.border, focus_alpha);
 
+        if (term.starting) {
+            const width = b.width - terminal_pad_x * 2;
+            if (width > 0 and b.height >= header_h + 18) {
+                platform.drawTextUi(b.x + terminal_pad_x, b.y + header_h + terminal_pad_y, width, 16, "Starting shell...", 4, cp.text_muted, 255);
+            }
+            return;
+        }
+
         term.updateSnapshot(self.gpa) catch return;
 
         const gx = b.x + terminal_pad_x;
@@ -3508,10 +3521,11 @@ pub const App = struct {
         platform.pushClip(b.x, b.y + header_h, b.width, @max(b.height - header_h, 0));
         defer platform.popClip();
 
-        if (term.cells.items.len >= @as(usize, term.cols) * term.rows) {
-            for (0..term.rows) |r| {
+        const cols: usize = term.grid.cols;
+        if (term.cells.items.len >= cols * term.grid.rows) {
+            for (0..term.grid.rows) |r| {
                 const ry = gy + @as(f32, @floatFromInt(r)) * self.term_cell_h;
-                const row_cells = term.cells.items[r * term.cols .. (r + 1) * term.cols];
+                const row_cells = term.cells.items[r * cols .. (r + 1) * cols];
 
                 // Merge contiguous non-default cell backgrounds on each row.
                 var bg_c: usize = 0;
@@ -5235,6 +5249,24 @@ pub const App = struct {
                 platform.c.sweep_window_invalidate();
                 return;
             }
+        }
+    }
+
+    fn onPtyStarted(ctx: ?*anyopaque, token: u32, error_code: u32) callconv(.c) void {
+        const self: *App = @ptrCast(@alignCast(ctx.?));
+        for (self.terminals.items) |term| {
+            if (term.token != token) continue;
+            if (error_code == 0) {
+                term.starting = false;
+                platform.c.sweep_window_invalidate();
+            } else {
+                const label = term.profile.label();
+                var buf: [192]u8 = undefined;
+                const detail = std.fmt.bufPrint(&buf, "{s} (Windows error 0x{X})", .{ label, error_code }) catch label;
+                self.closePane(term.pane_id);
+                self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Could not open terminal", detail);
+            }
+            return;
         }
     }
 
