@@ -1,6 +1,44 @@
 #include "windows_renderer.h"
 #include <math.h>
 
+struct WindowsRenderer::Graphics {
+    SweepComPtr<IDXGIFactory4> factory;
+    SweepComPtr<ID3D12Device> device;
+    SweepComPtr<ID3D12CommandQueue> queue;
+    bool usesWarp = false;
+};
+
+struct WindowsRenderer::StartupJob {
+    volatile LONG references = 2;
+    volatile LONG complete = 0;
+    HRESULT result = E_PENDING;
+    Graphics graphics;
+
+    static void* operator new(size_t, void* storage) noexcept { return storage; }
+
+    static StartupJob* create() {
+        void* storage = HeapAlloc(GetProcessHeap(), 0, sizeof(StartupJob));
+        return storage ? new (storage) StartupJob : nullptr;
+    }
+
+    void destroy() {
+        this->~StartupJob();
+        HeapFree(GetProcessHeap(), 0, this);
+    }
+
+    void release() {
+        if (!InterlockedDecrement(&references)) destroy();
+    }
+
+    static DWORD WINAPI run(void* param) {
+        auto* job = static_cast<StartupJob*>(param);
+        job->result = prepareGraphics(job->graphics);
+        InterlockedExchange(&job->complete, 1);
+        job->release();
+        return 0;
+    }
+};
+
 WindowsRenderer::~WindowsRenderer() {
     shutdown();
 }
@@ -10,36 +48,67 @@ HRESULT WindowsRenderer::initialize(HWND window, bool allowComposition) {
 
     HRESULT hr = fonts.initialize();
     if (FAILED(hr)) return hr;
+    if (allowComposition && SUCCEEDED(startupCanvas.initialize(window, fonts.d2dFactory()))) {
+        if (auto* job = StartupJob::create()) {
+            if (HANDLE thread = CreateThread(nullptr, 0, StartupJob::run, job, 0, nullptr)) {
+                CloseHandle(thread);
+                startup = job;
+                softwareReady = true;
+                return S_OK;
+            }
+            job->destroy();
+        }
+    }
 
-    hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&dxgiFactory));
+    startupCanvas.shutdown();
+    Graphics graphics;
+    hr = prepareGraphics(graphics);
+    return FAILED(hr) ? hr : attachGraphics(window, allowComposition, graphics);
+}
+
+bool WindowsRenderer::finishStartup(HWND window) {
+    if (!startup || !InterlockedCompareExchange(&startup->complete, 0, 0)) return false;
+    if (SUCCEEDED(startup->result) && FAILED(attachGraphics(window, true, startup->graphics))) releaseDevice();
+    startup->release();
+    startup = nullptr;
+    return true;
+}
+
+HRESULT WindowsRenderer::prepareGraphics(Graphics& graphics) {
+    HRESULT hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&graphics.factory));
     if (FAILED(hr)) return hr;
 
     for (UINT idx = 0;; ++idx) {
         SweepComPtr<IDXGIAdapter1> adapter;
-        hr = dxgiFactory->EnumAdapters1(idx, &adapter);
+        hr = graphics.factory->EnumAdapters1(idx, &adapter);
         if (hr == DXGI_ERROR_NOT_FOUND) break;
         if (FAILED(hr)) return hr;
         DXGI_ADAPTER_DESC1 desc = {};
         if (FAILED(adapter->GetDesc1(&desc))) continue;
         if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
-        if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) break;
+        if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&graphics.device)))) break;
     }
 
-    usesWarp = !device;
-    if (usesWarp) {
+    graphics.usesWarp = !graphics.device;
+    if (graphics.usesWarp) {
         SweepComPtr<IDXGIAdapter> warp;
-        hr = dxgiFactory->EnumWarpAdapter(IID_PPV_ARGS(&warp));
+        hr = graphics.factory->EnumWarpAdapter(IID_PPV_ARGS(&warp));
         if (FAILED(hr)) return hr;
-        hr = D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device));
+        hr = D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&graphics.device));
         if (FAILED(hr)) return hr;
     }
 
     D3D12_COMMAND_QUEUE_DESC qdesc = {};
     qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    hr = device->CreateCommandQueue(&qdesc, IID_PPV_ARGS(&queue));
-    if (FAILED(hr)) return hr;
+    return graphics.device->CreateCommandQueue(&qdesc, IID_PPV_ARGS(&graphics.queue));
+}
 
-    hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
+HRESULT WindowsRenderer::attachGraphics(HWND window, bool allowComposition, const Graphics& graphics) {
+    dxgiFactory = graphics.factory;
+    device = graphics.device;
+    queue = graphics.queue;
+    usesWarp = graphics.usesWarp;
+    HRESULT hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
     if (FAILED(hr)) return hr;
 
     fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -69,7 +138,7 @@ HRESULT WindowsRenderer::initialize(HWND window, bool allowComposition) {
             SUCCEEDED(dcompDevice->CreateVisual(&dcompVisual)) &&
             SUCCEEDED(dcompVisual->SetContent(chain.Get())) &&
             SUCCEEDED(dcompTarget->SetRoot(dcompVisual.Get())) &&
-            SUCCEEDED(dcompDevice->Commit())) {
+            (softwareReady || SUCCEEDED(dcompDevice->Commit()))) {
             compReady = true;
         } else {
             dcompVisual.Reset();
@@ -143,6 +212,7 @@ void WindowsRenderer::releaseBuffers() {
 }
 
 HRESULT WindowsRenderer::resize(UINT width, UINT height, float dpi) {
+    if (softwareReady && !swapChain) return startupCanvas.resize(width, height, dpi);
     if (!ready() || inFrame || !width || !height || !isfinite(dpi) || dpi <= 0.0f) return E_INVALIDARG;
     if (width == pixelWidth && height == pixelHeight && dpi == targetDpi) return S_OK;
     HRESULT hr = waitIdle();
@@ -160,12 +230,20 @@ HRESULT WindowsRenderer::resize(UINT width, UINT height, float dpi) {
 }
 
 HRESULT WindowsRenderer::beginFrame(uint32_t backgroundRgb, uint8_t opacity) {
+    if (softwareReady && !swapChain) {
+        const auto hr = startupCanvas.begin(backgroundRgb);
+        softwareFrame = SUCCEEDED(hr);
+        return hr;
+    }
     if (!ready() || inFrame) return E_UNEXPECTED;
     frameIndex = swapChain->GetCurrentBackBufferIndex();
     HRESULT hr = waitForFence(frames[frameIndex].fenceValue);
-    if (FAILED(hr)) return hr;
-    hr = ui.beginFrame(frameIndex);
-    if (FAILED(hr)) return hr;
+    if (SUCCEEDED(hr)) hr = ui.beginFrame(frameIndex);
+    if (FAILED(hr)) {
+        if (!softwareReady) return hr;
+        releaseDevice();
+        return beginFrame(backgroundRgb, opacity);
+    }
 
     clipDepth = 0;
     const D3D12_RECT fullClip = { 0, 0, static_cast<LONG>(pixelWidth), static_cast<LONG>(pixelHeight) };
@@ -178,22 +256,45 @@ HRESULT WindowsRenderer::beginFrame(uint32_t backgroundRgb, uint8_t opacity) {
     };
     hr = ui.beginPass(frames[frameIndex].buffer.Get(), frames[frameIndex].rtv, fullClip, pixelWidth, pixelHeight, targetDpi, &clear);
     if (SUCCEEDED(hr)) inFrame = true;
+    if (FAILED(hr) && softwareReady) {
+        releaseDevice();
+        return beginFrame(backgroundRgb, opacity);
+    }
     return hr;
 }
 
 HRESULT WindowsRenderer::endFrame() {
+    if (softwareFrame) {
+        softwareFrame = false;
+        return startupCanvas.end();
+    }
     if (!inFrame) return E_UNEXPECTED;
     HRESULT hr = ui.endPass(queue.Get());
     inFrame = false;
-    if (FAILED(hr)) return hr;
-    const UINT64 v = nextFence++;
-    hr = queue->Signal(fence.Get(), v);
-    if (FAILED(hr)) return hr;
-    frames[frameIndex].fenceValue = v;
-    return swapChain->Present(1, 0);
+    if (SUCCEEDED(hr)) {
+        const UINT64 v = nextFence++;
+        hr = queue->Signal(fence.Get(), v);
+        if (SUCCEEDED(hr)) {
+            frames[frameIndex].fenceValue = v;
+            hr = swapChain->Present(1, 0);
+        }
+    }
+    if (softwareReady && hr == S_OK) {
+        if (dcompDevice) hr = dcompDevice->Commit();
+        if (SUCCEEDED(hr)) {
+            startupCanvas.shutdown();
+            softwareReady = false;
+        }
+    }
+    if (softwareReady && FAILED(hr)) {
+        waitIdle();
+        releaseDevice();
+    }
+    return hr;
 }
 
 void WindowsRenderer::pushClip(float left, float top, float right, float bottom) {
+    if (softwareFrame) return startupCanvas.pushClip(left, top, right, bottom);
     if (!inFrame || clipDepth >= ARRAYSIZE(clips)) return;
     const float s = dpiScale();
     D3D12_RECT r = {
@@ -222,6 +323,7 @@ void WindowsRenderer::pushClip(float left, float top, float right, float bottom)
 }
 
 void WindowsRenderer::popClip() {
+    if (softwareFrame) return startupCanvas.popClip();
     if (!inFrame || clipDepth == 0) return;
     clipDepth--;
     if (clipDepth > 0) {
@@ -234,7 +336,6 @@ void WindowsRenderer::popClip() {
 
 void WindowsRenderer::releaseDevice() {
     ui.shutdown();
-    fonts.shutdown();
     releaseBuffers();
     renderViews.Reset();
     if (dcompTarget) dcompTarget->SetRoot(nullptr);
@@ -254,11 +355,19 @@ void WindowsRenderer::releaseDevice() {
     }
     pixelWidth = pixelHeight = 0;
     nextFence = 1;
+    usesWarp = false;
     inFrame = false;
 }
 
 HRESULT WindowsRenderer::shutdown() {
+    if (startup) {
+        startup->release();
+        startup = nullptr;
+    }
+    startupCanvas.shutdown();
+    softwareReady = softwareFrame = false;
     HRESULT hr = waitIdle();
     releaseDevice();
+    fonts.shutdown();
     return hr;
 }
