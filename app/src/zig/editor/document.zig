@@ -164,6 +164,7 @@ pub const Document = struct {
     }
 
     pub fn ensureSyntaxStateBefore(self: *Document, gpa: std.mem.Allocator, target_line: usize) !void {
+        if (!self.language.tracksLineState()) return;
         const total = self.table.lineCount();
         try self.syntax_cache.ensureLineCount(gpa, total);
         const limit = @min(target_line, total);
@@ -174,7 +175,10 @@ pub const Document = struct {
                 const st_before = self.syntax_cache.stateBeforeLine(sl);
                 const lr = self.table.lineRange(sl);
                 const len = lr.end - lr.start;
-                if (len <= line_buf.len) {
+                if (self.table.contiguousSlice(lr.start, lr.end)) |bytes| {
+                    const st_after = syntax.advanceLineState(self.language, bytes, st_before);
+                    try self.syntax_cache.recordEndState(gpa, sl, st_after);
+                } else if (len <= line_buf.len) {
                     _ = self.table.copyRange(lr.start, lr.end, line_buf[0..len]);
                     const st_after = syntax.advanceLineState(self.language, line_buf[0..len], st_before);
                     try self.syntax_cache.recordEndState(gpa, sl, st_after);

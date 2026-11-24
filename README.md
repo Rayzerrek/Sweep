@@ -8,7 +8,8 @@ A fast, native Windows code editor built for Sublime Text speed with a native Wi
 - **GPU-accelerated rendering**: Single D3D12 device and command queue, shared shelf-packed `R8_UNORM` glyph atlas with DirectWrite grayscale gamma blending and OpenType ligatures, and SDF rounded chrome.
 - **Native Windows UI & dialogs**: Borderless window with Windows caption gestures and owned Win32 dialogs. Command Palette, Quick Open, Go to Line, and Settings block editor input; floating Find & Replace lets you keep editing.
 - **Integrated terminal**: Embedded ConPTY + `libghostty-vt` terminal panes living inside the unified split-pane tree alongside editor panes.
-- **Graphite workspace**: Neutral selection and focus states, clean pill tabs, and color reserved for syntax and terminal output.
+- **Dark and light workspace themes**: Sweep Graphite (dark) and Sweep Paper (light) theme the editor, window chrome, dialogs, and integrated terminal.
+- **Syntax highlighting**: Automatic lexical highlighting by file extension, including multiline strings and JSONC block comments. No language server required.
 - **Language-aware completion**: Lazy LSP sessions with universal system-wide server discovery for 11 language families (TypeScript/JavaScript, Python, Java, Zig, C/C++, Rust, Go, Lua, JSON, HTML, CSS), snippet expansion, signature help, live diagnostics, hover docs, and Go to Definition. Servers are installed separately.
 
 ## Project Layout
@@ -163,6 +164,8 @@ return {
   restore_session = true,
   lsp = { enabled = true, workspace_tools = true },
   editor = {
+    theme = "dark", -- "light" selects Sweep Paper
+    syntax_highlighting = true,
     font_family = "Cascadia Code",
     editor_font_size = 14,
     tab_size = 2,
@@ -171,6 +174,8 @@ return {
   },
 }
 ```
+
+Set `editor.theme = "light"` and restart Sweep to switch to Sweep Paper. Set `editor.syntax_highlighting = false` for plain editor text without changing terminal colors or language-server features. Unknown file extensions use plain text automatically.
 
 On normal exit, Sweep stores the workspace folder, named tabs in order, the active tab, and their caret positions in `%LOCALAPPDATA%\Sweep\session.json`. Launch without a file or folder argument to restore it. Unsaved text, terminal processes, and split layouts are not restored.
 

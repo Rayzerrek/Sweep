@@ -24,6 +24,8 @@ pub const UiMetrics = struct {
 };
 
 pub const Settings = struct {
+    theme: theme.Choice = .dark,
+    syntax_highlighting: bool = true,
     font_family: [128]u8 = initFontFamily("Cascadia Code"),
     editor_font_size: u8 = 14,
     terminal_font_size: u8 = 13,
@@ -51,11 +53,6 @@ pub const Settings = struct {
 
     pub fn metrics(self: *const Settings) UiMetrics {
         return UiMetrics.forSidebar(if (self.show_sidebar) self.sidebar_width else 0);
-    }
-
-    pub fn activeTheme(self: *const Settings) theme.Theme {
-        _ = self;
-        return theme.default_theme;
     }
 
     fn initFontFamily(comptime name: []const u8) [128]u8 {
