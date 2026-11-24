@@ -15,6 +15,7 @@ pub const Job = struct {
     thread: std.Thread = undefined,
     next: ?*Job,
     after: After,
+    save_requested: bool,
     repeat_revision: ?u64 = null,
     discarded: bool = false,
     output: ?[*]u8 = null,
@@ -28,6 +29,17 @@ pub const Job = struct {
         timed_out,
         too_large,
         invalid_output,
+
+        pub fn issue(self: Result) ?[]const u8 {
+            return switch (self) {
+                .formatted => null,
+                .skipped => "No compatible formatter was found for this document.",
+                .failed => "Formatter failed.",
+                .timed_out => "Formatter timed out.",
+                .too_large => "Formatter output was too large.",
+                .invalid_output => "Formatter returned invalid text.",
+            };
+        }
 
         pub fn warning(self: Result) ?[]const u8 {
             return switch (self) {

@@ -109,7 +109,7 @@ Local formatter binaries, JavaScript configs, and plugins can execute project co
 
 Sweep automatically finds and starts an installed language server when a supported file becomes active. Open the project root as a folder so the server can use its build and dependency configuration. Suggestions appear as you type in a themed list beside the caret with vector symbol icons, fuzzy match highlighting, parameter signatures, and documentation flyouts; `Ctrl+Space` is optional. Navigate with `↑`/`↓` or `PageUp`/`PageDown` or the mouse wheel, accept with `Enter`, `Tab` or a click, and dismiss with `Esc`.
 
-Sweep supports LSP snippet tabstops, `completionItem/resolve` (auto-imports and lazy documentation), `textDocument/signatureHelp` (`Ctrl+Shift+Space`), live `textDocument/publishDiagnostics` squiggles (`F8` / `Shift+F8`), `textDocument/hover` (mouse dwell or `Ctrl+Shift+I`), and `textDocument/definition` (`F12` or `Ctrl+Click`).
+Sweep supports LSP snippet tabstops, `completionItem/resolve` (auto-imports and lazy documentation), `textDocument/signatureHelp` (`Ctrl+Shift+Space`), live `textDocument/publishDiagnostics` squiggles (`F8` / `Shift+F8`), `textDocument/hover` (mouse dwell or `Ctrl+K Ctrl+I`), and `textDocument/definition` (`F12` or `Ctrl+Click`).
 
 | Language | Servers on `PATH` / standard installs | Executable override |
 | --- | --- | --- |
@@ -205,11 +205,24 @@ Open the context menu with a right click, the Menu key, or `Shift+F10`. Use `↑
 | `Ctrl+,` | Settings |
 | `Ctrl+B` | Toggle File Explorer Sidebar |
 | `Ctrl+\`` / `Ctrl+Shift+\`` | Toggle Integrated Terminal / New Terminal Split |
-| `Ctrl+\` / `Ctrl+Shift+\` | Split Editor Right / Down |
+| `Ctrl+\` | Split Editor Right |
 | `Ctrl+Shift+E` | Toggle Pane Zoom |
-| `Alt+Arrow` | Focus Pane Direction / Move Line Up & Down |
-| `Ctrl+D` | Select Next Occurrence (Multi-cursor) |
-| `Ctrl+/` | Toggle Line Comment |
-| `Ctrl+Shift+D` / `Ctrl+Shift+K` | Duplicate Line / Delete Line |
+| `Alt+↑` / `Alt+↓` | Move Line Up / Down |
+| `Shift+Alt+↑` / `Shift+Alt+↓` | Copy Line Up / Down |
+| `Ctrl+Shift+K` | Delete Line |
+| `Ctrl+Shift+Enter` / `Ctrl+Enter` | Insert Line Above / Below |
+| `Ctrl+[` / `Ctrl+]` | Outdent / Indent Lines |
+| `Ctrl+/` / `Shift+Alt+A` | Toggle Line / Block Comment in supported languages |
+| `Ctrl+K Ctrl+C` / `Ctrl+K Ctrl+U` | Add / Remove Line Comment |
+| `Ctrl+K Ctrl+X` | Trim Trailing Whitespace |
+| `Ctrl+D` / `Ctrl+K Ctrl+D` | Add / Move Last Selection to Next Occurrence |
+| `Ctrl+Shift+L` / `Ctrl+F2` | Select All Occurrences of Selection / Current Word |
+| `Ctrl+L` / `Ctrl+U` | Select Current Line / Undo Last Cursor Operation |
+| `Ctrl+Alt+↑` / `Ctrl+Alt+↓` | Insert Cursor Above / Below |
+| `Shift+Alt+I` | Insert a Cursor at the End of Each Selected Line |
+| `Ctrl+Shift+Alt+Arrow` / `Ctrl+Shift+Alt+PageUp/PageDown` | Column Selection |
+| `Ctrl+Shift+\` | Jump to Matching Bracket |
+| `Shift+Alt+F` | Format Document without saving (supported file types and installed formatter) |
+| `Alt+Enter` in Find | Select All Find Matches |
 | `Ctrl+N` / `Ctrl+O` / `Ctrl+S` / `Ctrl+W` | New / Open / Save / Close Tab |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom In / Out / Reset |

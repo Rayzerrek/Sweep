@@ -267,25 +267,7 @@ pub const CursorSet = struct {
     }
 
     pub fn selectWordAt(self: *CursorSet, gpa: std.mem.Allocator, table: *const PieceTable, offset_in: usize) !void {
-        const total = table.totalBytes();
-        if (total == 0) {
-            try self.setSingle(gpa, Selection.caret(0));
-            return;
-        }
-        const offset = @min(offset_in, total);
-        var s = offset;
-        var e = offset;
-        while (s > 0) {
-            const b = table.byteAt(s - 1) orelse break;
-            if (!isWordByte(b)) break;
-            s -= 1;
-        }
-        while (e < total) {
-            const b = table.byteAt(e) orelse break;
-            if (!isWordByte(b)) break;
-            e += 1;
-        }
-        try self.setSingle(gpa, .{ .anchor = s, .head = e });
+        try self.setSingle(gpa, wordAt(table, offset_in));
     }
 
     pub fn selectLineAt(self: *CursorSet, gpa: std.mem.Allocator, table: *const PieceTable, line_idx: usize) !void {
@@ -293,51 +275,106 @@ pub const CursorSet = struct {
         try self.setSingle(gpa, .{ .anchor = range.start, .head = range.end_with_eol });
     }
 
-    /// Sublime-style Ctrl+D: if primary has no selection, select its word; otherwise find next occurrence and add cursor.
+    /// Expand the caret's word, or add the next unselected literal match.
     pub fn selectNextOccurrence(self: *CursorSet, gpa: std.mem.Allocator, table: *const PieceTable) !bool {
+        return self.advanceOccurrence(gpa, table, false);
+    }
+
+    /// Move the most recently added selection without changing the other selections.
+    pub fn skipNextOccurrence(self: *CursorSet, gpa: std.mem.Allocator, table: *const PieceTable) !bool {
+        return self.advanceOccurrence(gpa, table, true);
+    }
+
+    fn advanceOccurrence(self: *CursorSet, gpa: std.mem.Allocator, table: *const PieceTable, move: bool) !bool {
         const prim = self.primarySelection();
         if (prim.isEmpty()) {
-            const total = table.totalBytes();
-            var s = prim.head;
-            var e = prim.head;
-            while (s > 0) {
-                const b = table.byteAt(s - 1) orelse break;
-                if (!isWordByte(b)) break;
-                s -= 1;
-            }
-            while (e < total) {
-                const b = table.byteAt(e) orelse break;
-                if (!isWordByte(b)) break;
-                e += 1;
-            }
-            if (e > s) {
-                self.items.items[@min(self.primary, self.items.items.len - 1)] = .{ .anchor = s, .head = e };
-                self.normalize();
-                return true;
-            }
-            return false;
+            const word = wordAt(table, prim.head);
+            if (word.isEmpty()) return false;
+            self.items.items[self.primary] = word;
+            self.normalize();
+            return true;
         }
 
-        const needle = try table.copyRangeAlloc(gpa, prim.start(), prim.end());
-        defer gpa.free(needle);
-        if (needle.len == 0) return false;
+        const borrowed = table.singleSlice();
+        const owned = if (borrowed == null) try table.toOwnedBytes(gpa) else null;
+        defer if (owned) |bytes| gpa.free(bytes);
+        const text = borrowed orelse owned.?;
+        const needle = text[prim.start()..prim.end()];
 
-        const haystack = try table.toOwnedBytes(gpa);
-        defer gpa.free(haystack);
-
-        const last_end = self.items.items[self.items.items.len - 1].end();
-        const found_pos = std.mem.indexOfPos(u8, haystack, last_end, needle) orelse
-            std.mem.indexOfPos(u8, haystack, 0, needle) orelse return false;
-
-        // Do not add if an existing cursor already covers this range.
-        for (self.items.items) |cur| {
-            if (cur.start() == found_pos and cur.end() == found_pos + needle.len) {
-                return false;
+        var index = self.primary + 1;
+        const next = self.findUnselected(text, needle, prim.end(), &index) orelse wrapped: {
+            index = 0;
+            break :wrapped self.findUnselected(text[0..prim.start()], needle, 0, &index) orelse return false;
+        };
+        if (move) {
+            const items = self.items.items;
+            const old = self.primary;
+            if (index > old) {
+                index -= 1;
+                std.mem.copyForwards(Selection, items[old..index], items[old + 1 .. index + 1]);
+            } else {
+                std.mem.copyBackwards(Selection, items[index + 1 .. old + 1], items[index..old]);
             }
+            items[index] = next;
+        } else {
+            try self.items.insert(gpa, index, next);
         }
-
-        try self.addCursor(gpa, .{ .anchor = found_pos, .head = found_pos + needle.len });
+        self.primary = index;
         return true;
+    }
+
+    fn findUnselected(self: *const CursorSet, text: []const u8, needle: []const u8, from: usize, index: *usize) ?Selection {
+        const items = self.items.items;
+        var pos = from;
+        search: while (std.mem.indexOfPos(u8, text, pos, needle)) |start| {
+            const end = start + needle.len;
+            while (index.* < items.len) : (index.* += 1) {
+                const cur = items[index.*];
+                // Nonempty matches can abut without merging. Don't insert a
+                // match where an existing caret already sits.
+                if (cur.end() < start or (cur.end() == start and !cur.isEmpty())) continue;
+                if (cur.start() > end or (cur.start() == end and !cur.isEmpty())) break;
+                pos = @max(start + 1, cur.end() + @intFromBool(cur.isEmpty()));
+                continue :search;
+            }
+            return .{ .anchor = start, .head = end };
+        }
+        return null;
+    }
+
+    pub fn insertCursorsAtLineEnds(self: *CursorSet, gpa: std.mem.Allocator, table: *const PieceTable) !void {
+        var next: std.ArrayList(Selection) = .empty;
+        defer next.deinit(gpa);
+        var primary: usize = 0;
+        for (self.items.items, 0..) |sel, idx| {
+            if (sel.isEmpty()) continue;
+            const start_line = table.offsetToLineCol(sel.start()).line;
+            const end = table.offsetToLineCol(sel.end());
+            // The final line gets a cursor at the selection endpoint, unless
+            // the selection stops before any of that line's text.
+            for (start_line..end.line + @intFromBool(end.col != 0)) |line| {
+                const line_end = table.lineRange(line).end;
+                const offset = @min(line_end, sel.end());
+                if (next.items.len == 0 or next.items[next.items.len - 1].head != offset) {
+                    try next.append(gpa, Selection.caret(offset));
+                }
+                if (idx == self.primary and line == start_line) primary = next.items.len - 1;
+            }
+        }
+        if (next.items.len == 0) return;
+        std.mem.swap(std.ArrayList(Selection), &self.items, &next);
+        self.primary = primary;
+    }
+
+    pub fn jumpToBracket(self: *CursorSet, table: *const PieceTable) void {
+        var changed = false;
+        for (self.items.items) |*sel| {
+            if (bracketDestination(table, sel.head)) |offset| {
+                sel.* = Selection.caret(offset);
+                changed = true;
+            }
+        }
+        if (changed) self.normalize();
     }
 
     pub fn addCursorVertical(self: *CursorSet, gpa: std.mem.Allocator, table: *const PieceTable, delta_lines: isize) !void {
@@ -369,34 +406,125 @@ pub const CursorSet = struct {
     }
 
     pub fn selectAllOccurrences(self: *CursorSet, gpa: std.mem.Allocator, table: *const PieceTable) !usize {
-        if (self.primarySelection().isEmpty()) {
-            if (!try self.selectNextOccurrence(gpa, table)) return 0;
-        }
         const prim = self.primarySelection();
-        const needle = try table.copyRangeAlloc(gpa, prim.start(), prim.end());
-        defer gpa.free(needle);
-        if (needle.len == 0) return 0;
+        return self.collectOccurrences(gpa, table, if (prim.isEmpty()) wordAt(table, prim.head) else prim, false);
+    }
 
-        const haystack = try table.toOwnedBytes(gpa);
-        defer gpa.free(haystack);
+    pub fn selectAllWords(self: *CursorSet, gpa: std.mem.Allocator, table: *const PieceTable) !usize {
+        return self.collectOccurrences(gpa, table, wordAt(table, self.primarySelection().head), true);
+    }
+
+    fn collectOccurrences(self: *CursorSet, gpa: std.mem.Allocator, table: *const PieceTable, source: Selection, whole_word: bool) !usize {
+        if (source.isEmpty()) return 0;
+        const borrowed = table.singleSlice();
+        const owned = if (borrowed == null) try table.toOwnedBytes(gpa) else null;
+        defer if (owned) |bytes| gpa.free(bytes);
+        const text = borrowed orelse owned.?;
+        const needle = text[source.start()..source.end()];
 
         self.items.clearRetainingCapacity();
+        self.primary = 0;
         var pos: usize = 0;
-        var primary_idx: usize = 0;
-        while (std.mem.indexOfPos(u8, haystack, pos, needle)) |found| {
-            if (found == prim.start()) primary_idx = self.items.items.len;
-            try self.items.append(gpa, .{ .anchor = found, .head = found + needle.len });
-            pos = found + needle.len;
+        while (std.mem.indexOfPos(u8, text, pos, needle)) |found| {
+            const end = found + needle.len;
+            if (whole_word and ((found > 0 and isWordByte(text[found - 1])) or
+                (end < text.len and isWordByte(text[end]))))
+            {
+                pos = found + 1;
+                continue;
+            }
+            const idx = self.items.items.len;
+            try self.items.append(gpa, .{ .anchor = found, .head = end });
+            if (found == source.start()) self.primary = idx;
+            pos = end;
         }
-        if (self.items.items.len == 0) {
-            try self.items.append(gpa, prim);
-            self.primary = 0;
-            return 0;
-        }
-        self.primary = primary_idx;
         return self.items.items.len;
     }
 };
+
+fn wordAt(table: *const PieceTable, offset_in: usize) Selection {
+    const offset = @min(offset_in, table.totalBytes());
+    var start = offset;
+    var end = offset;
+    while (start > 0 and isWordByte(table.byteAt(start - 1).?)) start -= 1;
+    while (table.byteAt(end)) |byte| {
+        if (!isWordByte(byte)) break;
+        end += 1;
+    }
+    return .{ .anchor = start, .head = end };
+}
+
+fn bracketDestination(table: *const PieceTable, offset: usize) ?usize {
+    // At a boundary prefer the bracket starting at the caret.
+    if (matchingBracketAt(table, offset)) |match| return match;
+    if (offset > 0) {
+        if (matchingBracketAt(table, offset - 1)) |match| return match;
+    }
+    const open = scanBrackets(table, offset, .backward, true) orelse return null;
+    const close = scanBrackets(table, offset, .forward, true) orelse return null;
+    return if (otherBracket(open.byte) == close.byte) close.offset else null;
+}
+
+fn matchingBracketAt(table: *const PieceTable, offset: usize) ?usize {
+    const byte = table.byteAt(offset) orelse return null;
+    const other = otherBracket(byte) orelse return null;
+    const match = (if (isOpeningBracket(byte))
+        scanBrackets(table, offset + 1, .forward, true)
+    else
+        scanBrackets(table, offset, .backward, true)) orelse return null;
+    return if (match.byte == other) match.offset else null;
+}
+
+fn otherBracket(byte: u8) ?u8 {
+    return switch (byte) {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        ')' => '(',
+        ']' => '[',
+        '}' => '{',
+        else => null,
+    };
+}
+
+fn isOpeningBracket(byte: u8) bool {
+    return byte == '(' or byte == '[' or byte == '{';
+}
+
+const BracketDirection = enum { forward, backward };
+const Bracket = struct { offset: usize, byte: u8 };
+
+fn scanBrackets(table: *const PieceTable, from: usize, comptime direction: BracketDirection, comptime check_types: bool) ?Bracket {
+    var expected: [128]u8 = undefined;
+    const total = table.totalBytes();
+    var pos = from;
+    var depth: usize = 0;
+    while (if (direction == .forward) pos < total else pos > 0) {
+        if (direction == .backward) pos -= 1;
+        const byte = table.byteAt(pos).?;
+        if (otherBracket(byte)) |mate| {
+            if (isOpeningBracket(byte) == (direction == .forward)) {
+                if (check_types and depth < expected.len) expected[depth] = mate;
+                depth += 1;
+            } else {
+                if (depth == 0) return .{ .offset = pos, .byte = byte };
+                depth -= 1;
+                if (check_types) {
+                    const want = if (depth < expected.len) expected[depth] else overflow: {
+                        // Recover deeper stack entries by scanning back from this
+                        // bracket, without allocating or imposing a nesting limit.
+                        const reverse: BracketDirection = if (direction == .forward) .backward else .forward;
+                        const previous = scanBrackets(table, if (direction == .forward) pos else pos + 1, reverse, false).?;
+                        break :overflow otherBracket(previous.byte).?;
+                    };
+                    if (byte != want) return null;
+                }
+            }
+        }
+        if (direction == .forward) pos += 1;
+    }
+    return null;
+}
 
 pub fn isWordByte(b: u8) bool {
     return std.ascii.isAlphanumeric(b) or b == '_' or b >= 0x80;
@@ -538,4 +666,132 @@ test "cursor Ctrl+D select next occurrence and utf8" {
     try std.testing.expectEqual(table.totalBytes(), cs.primarySelection().head);
     cs.moveLeft(&table, false);
     try std.testing.expectEqual(z_pos, cs.primarySelection().head);
+}
+
+test "line-end cursors skip the excluded line and keep the final selection column" {
+    const gpa = std.testing.allocator;
+    var table = try PieceTable.initFromBytes(gpa, "abc\r\n\r\nwxyz\r\nlast");
+    defer table.deinit(gpa);
+    var cs = try CursorSet.init(gpa);
+    defer cs.deinit(gpa);
+
+    try cs.setSingle(gpa, Selection.caret(2));
+    try cs.insertCursorsAtLineEnds(gpa, &table);
+    try std.testing.expectEqual(Selection.caret(2), cs.primarySelection());
+
+    try cs.setSingle(gpa, .{ .anchor = 7, .head = 1 });
+    try cs.addCursor(gpa, Selection.caret(13));
+    try cs.addCursor(gpa, .{ .anchor = 8, .head = 9 });
+    try cs.insertCursorsAtLineEnds(gpa, &table);
+    try std.testing.expectEqualSlices(Selection, &.{
+        Selection.caret(3), Selection.caret(5), Selection.caret(9),
+    }, cs.items.items);
+    try std.testing.expectEqual(Selection.caret(9), cs.primarySelection());
+}
+
+test "change all uses words rather than substring highlights" {
+    const gpa = std.testing.allocator;
+    var table = try PieceTable.initFromBytes(gpa, "foo foo_bar seafood Foo fo! ");
+    defer table.deinit(gpa);
+    try table.insert(gpa, 26, "o");
+    var cs = try CursorSet.init(gpa);
+    defer cs.deinit(gpa);
+
+    try cs.setSingle(gpa, Selection.caret(25));
+    try std.testing.expectEqual(@as(usize, 2), try cs.selectAllWords(gpa, &table));
+    try std.testing.expectEqualSlices(Selection, &.{
+        .{ .anchor = 0, .head = 3 }, .{ .anchor = 24, .head = 27 },
+    }, cs.items.items);
+    try std.testing.expectEqual(@as(usize, 1), cs.primary);
+    try std.testing.expectEqual(@as(usize, 4), try cs.selectAllOccurrences(gpa, &table));
+
+    try cs.setSingle(gpa, Selection.caret(28));
+    try std.testing.expectEqual(@as(usize, 0), try cs.selectAllWords(gpa, &table));
+    try std.testing.expectEqual(Selection.caret(28), cs.primarySelection());
+}
+
+test "skipping and adding occurrences follow the last selection across wrap" {
+    const gpa = std.testing.allocator;
+    var table = try PieceTable.initFromBytes(gpa, "foo foo foo foo");
+    defer table.deinit(gpa);
+    var cs = try CursorSet.init(gpa);
+    defer cs.deinit(gpa);
+
+    try cs.setSingle(gpa, Selection.caret(9));
+    for ([_]usize{ 8, 12, 0 }) |offset| {
+        try std.testing.expect(try cs.selectNextOccurrence(gpa, &table));
+        try std.testing.expectEqual(offset, cs.primarySelection().start());
+    }
+    try std.testing.expect(try cs.skipNextOccurrence(gpa, &table));
+    try std.testing.expectEqualSlices(Selection, &.{
+        .{ .anchor = 4, .head = 7 }, .{ .anchor = 8, .head = 11 }, .{ .anchor = 12, .head = 15 },
+    }, cs.items.items);
+    try std.testing.expectEqual(@as(usize, 4), cs.primarySelection().start());
+    try std.testing.expect(try cs.skipNextOccurrence(gpa, &table));
+    try std.testing.expectEqual(@as(usize, 0), cs.primarySelection().start());
+    try std.testing.expect(try cs.selectNextOccurrence(gpa, &table));
+    try std.testing.expectEqual(@as(usize, 4), cs.primarySelection().start());
+    try std.testing.expect(!try cs.skipNextOccurrence(gpa, &table));
+    try std.testing.expectEqual(@as(usize, 4), cs.items.items.len);
+}
+
+test "adjacent occurrence selections remain separate through a skip" {
+    const gpa = std.testing.allocator;
+    var table = try PieceTable.initFromBytes(gpa, "aaaaaa");
+    defer table.deinit(gpa);
+    var cs = try CursorSet.init(gpa);
+    defer cs.deinit(gpa);
+
+    try cs.setSingle(gpa, .{ .anchor = 2, .head = 4 });
+    try std.testing.expect(try cs.selectNextOccurrence(gpa, &table));
+    try std.testing.expectEqual(@as(usize, 4), cs.primarySelection().start());
+    try std.testing.expect(try cs.skipNextOccurrence(gpa, &table));
+    try std.testing.expectEqualSlices(Selection, &.{
+        .{ .anchor = 0, .head = 2 }, .{ .anchor = 2, .head = 4 },
+    }, cs.items.items);
+}
+
+test "bracket jump finds the nearest enclosing pair and leaves unmatched selections intact" {
+    const gpa = std.testing.allocator;
+    var table = try PieceTable.initFromBytes(gpa, "{ a [ xyz (t) ] } xx (}");
+    defer table.deinit(gpa);
+    var cs = try CursorSet.init(gpa);
+    defer cs.deinit(gpa);
+
+    try cs.setSingle(gpa, Selection.caret(7));
+    for ([_]usize{ 14, 4, 14 }) |offset| {
+        cs.jumpToBracket(&table);
+        try std.testing.expectEqual(Selection.caret(offset), cs.primarySelection());
+    }
+    try cs.setSingle(gpa, Selection.caret(0));
+    cs.jumpToBracket(&table);
+    try std.testing.expectEqual(Selection.caret(16), cs.primarySelection());
+    try cs.setSingle(gpa, Selection.caret(13));
+    cs.jumpToBracket(&table);
+    try std.testing.expectEqual(Selection.caret(10), cs.primarySelection());
+
+    const unmatched: Selection = .{ .anchor = 20, .head = 21, .preferred_col = 30 };
+    try cs.setSingle(gpa, unmatched);
+    cs.jumpToBracket(&table);
+    try std.testing.expectEqual(unmatched, cs.primarySelection());
+}
+
+test "bracket jump checks nested bracket types even past the inline stack" {
+    const gpa = std.testing.allocator;
+    const open: [130]u8 = @splat('[');
+    const close: [130]u8 = @splat(']');
+    var table = try PieceTable.initFromBytes(gpa, "{" ++ open ++ "(x)" ++ close ++ "}");
+    defer table.deinit(gpa);
+    var cs = try CursorSet.init(gpa);
+    defer cs.deinit(gpa);
+
+    cs.jumpToBracket(&table);
+    try std.testing.expectEqual(Selection.caret(table.totalBytes() - 1), cs.primarySelection());
+    cs.jumpToBracket(&table);
+    try std.testing.expectEqual(Selection.caret(0), cs.primarySelection());
+
+    try table.delete(gpa, 1 + open.len + 2, 1);
+    try table.insert(gpa, 1 + open.len + 2, "]");
+    cs.jumpToBracket(&table);
+    try std.testing.expectEqual(Selection.caret(0), cs.primarySelection());
 }
