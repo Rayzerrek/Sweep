@@ -3,6 +3,10 @@
 
 namespace sweep::dialog {
 
+static float clamp01(float v) {
+    return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+}
+
 static COLORREF blendColor(COLORREF a, COLORREF b, float t) {
     return RGB(
         static_cast<BYTE>(GetRValue(a) + (GetRValue(b) - GetRValue(a)) * t + 0.5f),
@@ -223,51 +227,162 @@ void paintDialogBackground(HDC dc, RECT client) {
     }
 }
 
-static void drawListItemRow(const DRAWITEMSTRUCT& dis) {
-    const int idx = static_cast<int>(dis.itemID);
+static void drawListItemRow(HDC dc, int idx, const RECT& itemRect) {
     if (idx < 0 || static_cast<size_t>(idx) >= state.visibleCount) return;
     const ItemData& item = state.items[state.visibleIndices[idx]];
-    const bool selected = (dis.itemState & ODS_SELECTED) != 0;
+    const bool selected = (idx == state.selectedListIndex);
     const bool hovered = (!selected && idx == state.hoveredListIndex);
 
-    FillRect(dis.hDC, &dis.rcItem, state.bgBrush);
     if (selected || hovered) {
-        RECT row = dis.rcItem;
+        RECT row = itemRect;
         InflateRect(&row, -px(2), -px(1));
         const COLORREF fill = selected ? selectionBg() : hoverBg();
-        fillRoundedRect(dis.hDC, row, fill, fill, static_cast<float>(px(5)));
+        fillRoundedRect(dc, row, fill, fill, static_cast<float>(px(5)));
     }
 
-    SetBkMode(dis.hDC, TRANSPARENT);
-    RECT label = dis.rcItem;
+    SetBkMode(dc, TRANSPARENT);
+    RECT label = itemRect;
     label.left += px(10);
     label.right -= px(10);
-    HGDIOBJ old = SelectObject(dis.hDC, state.font);
+    HGDIOBJ old = SelectObject(dc, state.font);
     if (item.detail[0]) {
-        SelectObject(dis.hDC, state.smallFont);
+        SelectObject(dc, state.smallFont);
         SIZE size = {};
-        GetTextExtentPoint32W(dis.hDC, item.detail, static_cast<int>(wcslen(item.detail)), &size);
+        GetTextExtentPoint32W(dc, item.detail, static_cast<int>(wcslen(item.detail)), &size);
         RECT detail = label;
         const LONG maxWidth = (detail.right - detail.left) / 2;
         const LONG textW = size.cx < maxWidth ? size.cx : maxWidth;
         if (state.kind == SWEEP_DIALOG_COMMAND_PALETTE) {
-            RECT cap = { detail.right - textW - px(12), dis.rcItem.top + px(6), detail.right, dis.rcItem.bottom - px(6) };
-            fillRoundedRect(dis.hDC, cap, fieldBg(), toColorRef(state.palette.border), static_cast<float>(px(4)));
+            RECT cap = { detail.right - textW - px(12), itemRect.top + px(6), detail.right, itemRect.bottom - px(6) };
+            fillRoundedRect(dc, cap, fieldBg(), toColorRef(state.palette.border), static_cast<float>(px(4)));
             detail = cap;
-            SetTextColor(dis.hDC, toColorRef(state.palette.text_muted));
-            DrawTextW(dis.hDC, item.detail, -1, &detail, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SetTextColor(dc, toColorRef(state.palette.text_muted));
+            DrawTextW(dc, item.detail, -1, &detail, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
             label.right = cap.left - px(12);
         } else {
             detail.left = detail.right - textW;
-            SetTextColor(dis.hDC, toColorRef(state.palette.text_muted));
-            DrawTextW(dis.hDC, item.detail, -1, &detail, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SetTextColor(dc, toColorRef(state.palette.text_muted));
+            DrawTextW(dc, item.detail, -1, &detail, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS | DT_NOPREFIX);
             label.right = detail.left - px(14);
         }
     }
-    SelectObject(dis.hDC, selected ? state.boldFont : state.font);
-    SetTextColor(dis.hDC, toColorRef(state.palette.text_primary));
-    DrawTextW(dis.hDC, item.label, -1, &label, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-    SelectObject(dis.hDC, old);
+    SelectObject(dc, selected ? state.boldFont : state.font);
+    SetTextColor(dc, toColorRef(state.palette.text_primary));
+    DrawTextW(dc, item.label, -1, &label, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(dc, old);
+}
+
+ListScrollMetrics computeListScrollMetrics(float viewportW, float viewportH, float scrollDip, float hoverT) {
+    constexpr float hitThickness = 12.0f;
+    constexpr float trackThickness = 9.0f;
+    constexpr float minThumb = 28.0f;
+    constexpr float topPad = 4.0f;
+    constexpr float bottomPad = 4.0f;
+
+    const float contentLen = static_cast<float>(state.visibleCount) * listRowHeightDip;
+    const float maxScroll = fmaxf(contentLen - viewportH, 0.0f);
+    const bool scrollable = contentLen > viewportH + 1.0f && viewportH > 48.0f;
+    const float trackX = viewportW - trackThickness - 1.0f;
+    const float trackY = topPad;
+    const float trackW = trackThickness;
+    const float trackH = fmaxf(viewportH - topPad - bottomPad, 1.0f);
+    const float clampedHover = clamp01(hoverT);
+    const float thickness = 4.0f + 3.0f * clampedHover;
+    const float thumbH = fminf(fmaxf(trackH * (viewportH / fmaxf(contentLen, 1.0f)), minThumb), trackH);
+    const float ratio = maxScroll > 0.0f ? clamp01(scrollDip / maxScroll) : 0.0f;
+
+    return {
+        .hitX = viewportW - hitThickness,
+        .hitW = hitThickness,
+        .trackX = trackX,
+        .trackY = trackY,
+        .trackW = trackW,
+        .trackH = trackH,
+        .thumbX = trackX + trackW - thickness - 1.0f,
+        .thumbY = trackY + (trackH - thumbH) * ratio,
+        .thumbW = thickness,
+        .thumbH = thumbH,
+        .maxScroll = maxScroll,
+        .viewportH = viewportH,
+        .scrollable = scrollable,
+    };
+}
+
+static void paintListScrollbar(HDC dc, const ListScrollMetrics& m) {
+    if (!m.scrollable) return;
+    const float h = clamp01(state.listScrollHoverT);
+    const float act = clamp01(state.listScrollActivityT);
+    const COLORREF paneBg = surfaceBg();
+    const COLORREF ink = toColorRef(state.palette.text_primary);
+    const COLORREF muted = toColorRef(state.palette.text_muted);
+    const COLORREF border = toColorRef(state.palette.border);
+
+    COLORREF underThumb = paneBg;
+    if (h > 0.02f) {
+        const COLORREF trackBase = blendColor(paneBg, ink, 0.045f);
+        const COLORREF trackFill = blendColor(paneBg, trackBase, (125.0f / 255.0f) * h);
+        const COLORREF trackBorder = blendColor(paneBg, border, (70.0f / 255.0f) * h);
+        RECT tr = { px(m.trackX), px(m.trackY), px(m.trackX + m.trackW), px(m.trackY + m.trackH) };
+        if (tr.right <= tr.left) tr.right = tr.left + 1;
+        if (tr.bottom <= tr.top) tr.bottom = tr.top + 1;
+        fillRoundedRect(dc, tr, trackFill, trackBorder, static_cast<float>(px(4.5f)));
+        underThumb = trackFill;
+    }
+
+    const float restAlpha = (58.0f + 52.0f * act) / 255.0f;
+    const float alpha = state.listScrollDragging ? (220.0f / 255.0f) : (restAlpha + ((168.0f / 255.0f) - restAlpha) * h);
+    const COLORREF thumbBase = state.listScrollDragging ? ink : blendColor(muted, ink, 0.45f * h);
+    const COLORREF thumbFill = blendColor(underThumb, thumbBase, clamp01(alpha));
+
+    RECT th = { px(m.thumbX), px(m.thumbY), px(m.thumbX + m.thumbW), px(m.thumbY + m.thumbH) };
+    if (th.right <= th.left) th.right = th.left + 1;
+    if (th.bottom <= th.top) th.bottom = th.top + 1;
+    fillRoundedRect(dc, th, thumbFill, thumbFill, static_cast<float>(th.right - th.left) * 0.5f);
+}
+
+void paintDialogList(HDC dc, HWND list) {
+    RECT rc = {};
+    GetClientRect(list, &rc);
+    if (rc.right <= 0 || rc.bottom <= 0) return;
+
+    HDC memDc = CreateCompatibleDC(dc);
+    HBITMAP memBmp = memDc ? CreateCompatibleBitmap(dc, rc.right, rc.bottom) : nullptr;
+    HGDIOBJ oldBmp = nullptr;
+    HDC targetDc = dc;
+    if (memDc && memBmp) {
+        oldBmp = SelectObject(memDc, memBmp);
+        targetDc = memDc;
+    }
+
+    FillRect(targetDc, &rc, state.bgBrush);
+
+    const float viewportW = static_cast<float>(rc.right) / state.scale;
+    const float viewportH = static_cast<float>(rc.bottom) / state.scale;
+    const ListScrollMetrics m = computeListScrollMetrics(viewportW, viewportH, state.listScrollY, state.listScrollHoverT);
+    const LONG rowRight = m.scrollable ? (rc.right - px(12.0f)) : rc.right;
+
+    if (state.visibleCount > 0) {
+        int first = static_cast<int>(floorf(state.listScrollY / listRowHeightDip));
+        if (first < 0) first = 0;
+        int last = static_cast<int>(floorf((state.listScrollY + viewportH) / listRowHeightDip));
+        const int maxIdx = static_cast<int>(state.visibleCount) - 1;
+        if (last > maxIdx) last = maxIdx;
+        for (int i = first; i <= last; ++i) {
+            const float topDip = static_cast<float>(i) * listRowHeightDip - state.listScrollY;
+            const float bottomDip = static_cast<float>(i + 1) * listRowHeightDip - state.listScrollY;
+            RECT rowRc = { 0, px(topDip), rowRight, px(bottomDip) };
+            drawListItemRow(targetDc, i, rowRc);
+        }
+    }
+
+    paintListScrollbar(targetDc, m);
+
+    if (targetDc == memDc) {
+        BitBlt(dc, 0, 0, rc.right, rc.bottom, memDc, 0, 0, SRCCOPY);
+        SelectObject(memDc, oldBmp);
+    }
+    if (memBmp) DeleteObject(memBmp);
+    if (memDc) DeleteDC(memDc);
 }
 
 static void drawButtonItem(const DRAWITEMSTRUCT& dis) {
@@ -381,9 +496,7 @@ static void drawComboItem(const DRAWITEMSTRUCT& dis) {
 }
 
 void drawOwnerItem(const DRAWITEMSTRUCT& dis) {
-    if (dis.CtlType == ODT_LISTBOX) {
-        drawListItemRow(dis);
-    } else if (dis.CtlType == ODT_COMBOBOX) {
+    if (dis.CtlType == ODT_COMBOBOX) {
         drawComboItem(dis);
     } else if (dis.CtlType == ODT_BUTTON) {
         drawButtonItem(dis);

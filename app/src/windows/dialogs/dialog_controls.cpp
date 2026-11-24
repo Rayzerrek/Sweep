@@ -1,5 +1,6 @@
 #include "dialog_internal.h"
 #include <uxtheme.h>
+#include <math.h>
 #include <stdio.h>
 #include <wctype.h>
 
@@ -53,6 +54,13 @@ static LRESULT CALLBACK editSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         }
         return 0;
     }
+    if (msg == WM_MOUSEWHEEL &&
+        (state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN)) {
+        if (HWND list = GetDlgItem(state.window, idList)) {
+            SendMessageW(list, WM_MOUSEWHEEL, wp, lp);
+            return 0;
+        }
+    }
     if (msg == WM_CHAR && wp == 1) return 0; // Ctrl+A was handled on keydown.
     if ((msg == WM_SETFOCUS || msg == WM_KILLFOCUS) && state.active) {
         if (msg == WM_SETFOCUS) state.lastDialogFocus = hwnd;
@@ -62,46 +70,311 @@ static LRESULT CALLBACK editSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
-static int listItemAtPoint(HWND list, LPARAM lp) {
-    const POINT point = { static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
-    const LRESULT hit = SendMessageW(list, LB_ITEMFROMPOINT, 0, lp);
-    if (HIWORD(hit) != 0) return -1;
-    const int index = LOWORD(hit);
-    RECT row = {};
-    if (SendMessageW(list, LB_GETITEMRECT, index, reinterpret_cast<LPARAM>(&row)) == LB_ERR) return -1;
-    return PtInRect(&row, point) ? index : -1;
+void resetListScrollState() {
+    state.hoveredListIndex = -1;
+    state.selectedListIndex = -1;
+    state.pressedListIndex = -1;
+    state.listScrollY = 0.0f;
+    state.listTargetScrollY = 0.0f;
+    state.listScrollHoverT = 0.0f;
+    state.listScrollActivityT = 0.0f;
+    state.listScrollGrabOffset = 0.0f;
+    state.listScrollLastTickMs = 0;
+    state.listScrollLastActivityMs = 0;
+    state.listScrollHovered = false;
+    state.listScrollDragging = false;
+    state.listScrollTimerActive = false;
 }
 
-static void setHoveredRow(HWND list, int index) {
-    const int previous = state.hoveredListIndex;
-    if (previous == index) return;
-    state.hoveredListIndex = index;
-    const int indices[] = { previous, index };
-    for (const int rowIndex : indices) {
-        RECT row = {};
-        if (rowIndex >= 0 && SendMessageW(list, LB_GETITEMRECT, rowIndex, reinterpret_cast<LPARAM>(&row)) != LB_ERR) {
-            InvalidateRect(list, &row, FALSE);
-        }
+static float clampFloat(float v, float lo, float hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static void listViewportDip(HWND list, float& outW, float& outH) {
+    RECT rc = {};
+    GetClientRect(list, &rc);
+    const float inv = state.scale > 0.0f ? (1.0f / state.scale) : 1.0f;
+    outW = static_cast<float>(rc.right) * inv;
+    outH = static_cast<float>(rc.bottom) * inv;
+}
+
+static void clampListScroll(HWND list) {
+    float vw = 0.0f, vh = 0.0f;
+    listViewportDip(list, vw, vh);
+    const ListScrollMetrics m = computeListScrollMetrics(vw, vh, state.listScrollY, state.listScrollHoverT);
+    state.listScrollY = clampFloat(state.listScrollY, 0.0f, m.maxScroll);
+    state.listTargetScrollY = clampFloat(state.listTargetScrollY, 0.0f, m.maxScroll);
+}
+
+static void ensureListScrollTimer(HWND list) {
+    if (!list || state.listScrollTimerActive) return;
+    if (SetTimer(list, timerIdListScroll, 16, nullptr) != 0) {
+        state.listScrollTimerActive = true;
     }
 }
 
-static LRESULT CALLBACK listSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+static void stopListScrollTimer(HWND list) {
+    if (!list || !state.listScrollTimerActive) return;
+    KillTimer(list, timerIdListScroll);
+    state.listScrollTimerActive = false;
+}
+
+static void notifyListScrollActivity(HWND list) {
+    const ULONGLONG now = GetTickCount64();
+    state.listScrollActivityT = 1.0f;
+    state.listScrollLastActivityMs = now;
+    state.listScrollLastTickMs = now;
+    ensureListScrollTimer(list);
+}
+
+static void ensureListItemVisible(HWND list, int index) {
+    if (index < 0 || static_cast<size_t>(index) >= state.visibleCount) return;
+    float vw = 0.0f, vh = 0.0f;
+    listViewportDip(list, vw, vh);
+    if (vh <= 0.0f) return;
+    const float itemTop = static_cast<float>(index) * listRowHeightDip;
+    const float itemBottom = itemTop + listRowHeightDip;
+    const ListScrollMetrics m = computeListScrollMetrics(vw, vh, state.listScrollY, state.listScrollHoverT);
+    float nextScroll = state.listScrollY;
+    if (itemTop < nextScroll) {
+        nextScroll = itemTop;
+    } else if (itemBottom > nextScroll + vh) {
+        nextScroll = itemBottom - vh;
+    } else {
+        return;
+    }
+    nextScroll = clampFloat(nextScroll, 0.0f, m.maxScroll);
+    state.listScrollY = nextScroll;
+    state.listTargetScrollY = nextScroll;
+    if (m.scrollable) {
+        notifyListScrollActivity(list);
+    }
+}
+
+static int listItemAtDip(HWND list, float xDip, float yDip) {
+    if (xDip < 0.0f || yDip < 0.0f || state.visibleCount == 0) return -1;
+    float vw = 0.0f, vh = 0.0f;
+    listViewportDip(list, vw, vh);
+    if (xDip >= vw || yDip >= vh) return -1;
+    const ListScrollMetrics m = computeListScrollMetrics(vw, vh, state.listScrollY, state.listScrollHoverT);
+    if (m.scrollable && xDip >= m.hitX) return -1;
+    const int idx = static_cast<int>(floorf((yDip + state.listScrollY) / listRowHeightDip));
+    if (idx < 0 || static_cast<size_t>(idx) >= state.visibleCount) return -1;
+    return idx;
+}
+
+static LRESULT CALLBACK customListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     trackControlState(hwnd, msg);
-    if (msg == WM_MOUSEMOVE) {
-        setHoveredRow(hwnd, listItemAtPoint(hwnd, lp));
-    } else if (msg == WM_MOUSELEAVE || msg == WM_MOUSEWHEEL || msg == WM_VSCROLL) {
-        setHoveredRow(hwnd, -1);
-    } else if ((msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) && listItemAtPoint(hwnd, lp) < 0) {
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps = {};
+        HDC dc = BeginPaint(hwnd, &ps);
+        if (dc) paintDialogList(dc, hwnd);
+        EndPaint(hwnd, &ps);
         return 0;
-    } else if (msg == WM_LBUTTONUP && GetCapture() == hwnd) {
-        const int index = listItemAtPoint(hwnd, lp);
-        if (index >= 0) {
-            SendMessageW(hwnd, LB_SETCURSEL, index, 0);
-            acceptCurrentDialog();
+    }
+    case WM_SIZE:
+        clampListScroll(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_MOUSEMOVE: {
+        const float inv = state.scale > 0.0f ? (1.0f / state.scale) : 1.0f;
+        const float xDip = static_cast<float>(static_cast<short>(LOWORD(lp))) * inv;
+        const float yDip = static_cast<float>(static_cast<short>(HIWORD(lp))) * inv;
+        float vw = 0.0f, vh = 0.0f;
+        listViewportDip(hwnd, vw, vh);
+        const ListScrollMetrics m = computeListScrollMetrics(vw, vh, state.listScrollY, state.listScrollHoverT);
+
+        if (state.listScrollDragging) {
+            const float freeTrack = fmaxf(m.trackH - m.thumbH, 1.0f);
+            const float ratio = clampFloat((yDip - state.listScrollGrabOffset - m.trackY) / freeTrack, 0.0f, 1.0f);
+            state.listScrollY = ratio * m.maxScroll;
+            state.listTargetScrollY = state.listScrollY;
+            notifyListScrollActivity(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
+
+        const bool overSb = m.scrollable && xDip >= m.hitX && xDip <= m.hitX + m.hitW;
+        bool redraw = false;
+        if (state.listScrollHovered != overSb) {
+            state.listScrollHovered = overSb;
+            state.listScrollLastTickMs = GetTickCount64();
+            ensureListScrollTimer(hwnd);
+            redraw = true;
+        }
+        const int nextHover = overSb ? -1 : listItemAtDip(hwnd, xDip, yDip);
+        if (state.hoveredListIndex != nextHover) {
+            state.hoveredListIndex = nextHover;
+            redraw = true;
+        }
+        if (redraw) InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
     }
-    return DefSubclassProc(hwnd, msg, wp, lp);
+    case WM_MOUSELEAVE: {
+        bool redraw = false;
+        if (state.hoveredListIndex != -1) {
+            state.hoveredListIndex = -1;
+            redraw = true;
+        }
+        if (state.listScrollHovered) {
+            state.listScrollHovered = false;
+            state.listScrollLastTickMs = GetTickCount64();
+            ensureListScrollTimer(hwnd);
+            redraw = true;
+        }
+        if (redraw) InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        const float inv = state.scale > 0.0f ? (1.0f / state.scale) : 1.0f;
+        const float xDip = static_cast<float>(static_cast<short>(LOWORD(lp))) * inv;
+        const float yDip = static_cast<float>(static_cast<short>(HIWORD(lp))) * inv;
+        float vw = 0.0f, vh = 0.0f;
+        listViewportDip(hwnd, vw, vh);
+        const ListScrollMetrics m = computeListScrollMetrics(vw, vh, state.listScrollY, state.listScrollHoverT);
+
+        if (m.scrollable && xDip >= m.hitX) {
+            if (yDip >= m.thumbY && yDip <= m.thumbY + m.thumbH) {
+                state.listScrollDragging = true;
+                state.listScrollGrabOffset = yDip - m.thumbY;
+                SetCapture(hwnd);
+                notifyListScrollActivity(hwnd);
+            } else {
+                const float dir = (yDip < m.thumbY) ? -1.0f : 1.0f;
+                state.listTargetScrollY = clampFloat(state.listTargetScrollY + dir * (m.viewportH * 0.85f), 0.0f, m.maxScroll);
+                notifyListScrollActivity(hwnd);
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
+        const int idx = listItemAtDip(hwnd, xDip, yDip);
+        if (idx >= 0) {
+            state.pressedListIndex = idx;
+            state.selectedListIndex = idx;
+            SetCapture(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        const float inv = state.scale > 0.0f ? (1.0f / state.scale) : 1.0f;
+        const float xDip = static_cast<float>(static_cast<short>(LOWORD(lp))) * inv;
+        const float yDip = static_cast<float>(static_cast<short>(HIWORD(lp))) * inv;
+        if (state.listScrollDragging) {
+            state.listScrollDragging = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            POINT pt = {};
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            float vw = 0.0f, vh = 0.0f;
+            listViewportDip(hwnd, vw, vh);
+            const ListScrollMetrics m = computeListScrollMetrics(vw, vh, state.listScrollY, state.listScrollHoverT);
+            const float curXDip = static_cast<float>(pt.x) * inv;
+            const float curYDip = static_cast<float>(pt.y) * inv;
+            state.listScrollHovered = m.scrollable && curXDip >= m.hitX && curXDip <= m.hitX + m.hitW &&
+                curYDip >= 0.0f && curYDip <= vh;
+            state.listScrollLastTickMs = GetTickCount64();
+            ensureListScrollTimer(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (state.pressedListIndex >= 0) {
+            state.pressedListIndex = -1;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            const int idx = listItemAtDip(hwnd, xDip, yDip);
+            if (idx >= 0) {
+                state.selectedListIndex = idx;
+                acceptCurrentDialog();
+                return 0;
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONDBLCLK: {
+        const float inv = state.scale > 0.0f ? (1.0f / state.scale) : 1.0f;
+        const float xDip = static_cast<float>(static_cast<short>(LOWORD(lp))) * inv;
+        const float yDip = static_cast<float>(static_cast<short>(HIWORD(lp))) * inv;
+        const int idx = listItemAtDip(hwnd, xDip, yDip);
+        if (idx >= 0) {
+            state.selectedListIndex = idx;
+            acceptCurrentDialog();
+        }
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+    case WM_CANCELMODE:
+        if (state.listScrollDragging || state.pressedListIndex >= 0) {
+            state.listScrollDragging = false;
+            state.pressedListIndex = -1;
+            state.listScrollLastTickMs = GetTickCount64();
+            ensureListScrollTimer(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_MOUSEWHEEL: {
+        const float notches = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wp)) / static_cast<float>(WHEEL_DELTA);
+        float vw = 0.0f, vh = 0.0f;
+        listViewportDip(hwnd, vw, vh);
+        const ListScrollMetrics m = computeListScrollMetrics(vw, vh, state.listScrollY, state.listScrollHoverT);
+        if (m.scrollable) {
+            state.listTargetScrollY = clampFloat(state.listTargetScrollY - notches * (listRowHeightDip * 2.5f), 0.0f, m.maxScroll);
+            state.hoveredListIndex = -1;
+            notifyListScrollActivity(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_TIMER:
+        if (wp == timerIdListScroll) {
+            const ULONGLONG now = GetTickCount64();
+            float dt = (state.listScrollLastTickMs == 0 || now <= state.listScrollLastTickMs)
+                ? 16.0f
+                : static_cast<float>(now - state.listScrollLastTickMs);
+            if (dt < 1.0f) dt = 1.0f;
+            if (dt > 48.0f) dt = 48.0f;
+            state.listScrollLastTickMs = now;
+
+            const float targetHover = (state.listScrollHovered || state.listScrollDragging) ? 1.0f : 0.0f;
+            if (state.listScrollHoverT < targetHover) {
+                state.listScrollHoverT = fminf(targetHover, state.listScrollHoverT + dt / 110.0f);
+            } else if (state.listScrollHoverT > targetHover) {
+                state.listScrollHoverT = fmaxf(targetHover, state.listScrollHoverT - dt / 110.0f);
+            }
+
+            if (state.listScrollDragging) {
+                state.listScrollActivityT = 1.0f;
+                state.listScrollLastActivityMs = now;
+            } else if (now > state.listScrollLastActivityMs && (now - state.listScrollLastActivityMs) > 500) {
+                state.listScrollActivityT = fmaxf(0.0f, state.listScrollActivityT - dt / 900.0f);
+            }
+
+            if (fabsf(state.listTargetScrollY - state.listScrollY) > 0.35f) {
+                state.listScrollY += (state.listTargetScrollY - state.listScrollY) * fminf(1.0f, dt / 55.0f);
+            } else {
+                state.listScrollY = state.listTargetScrollY;
+            }
+
+            const bool stillAnimating = (state.listScrollHoverT != targetHover) ||
+                (state.listScrollActivityT > 0.001f) ||
+                state.listScrollDragging ||
+                (state.listScrollY != state.listTargetScrollY);
+            if (!stillAnimating) {
+                stopListScrollTimer(hwnd);
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        break;
+    case WM_DESTROY:
+        stopListScrollTimer(hwnd);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 static LRESULT CALLBACK buttonSubclassProc(HWND ctrl, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
@@ -169,16 +442,22 @@ bool createDialogControls() {
     bool complete = false;
 
     if (state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN) {
+        WNDCLASSW lwc = {};
+        lwc.style = CS_DBLCLKS;
+        lwc.lpfnWndProc = customListProc;
+        lwc.hInstance = inst;
+        lwc.lpszClassName = L"SweepDialogList";
+        lwc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+        RegisterClassW(&lwc);
+
         const wchar_t* cue = state.kind == SWEEP_DIALOG_COMMAND_PALETTE ? L"Type a command..." : L"Search files by name (add :line)...";
         HWND query = makeEdit(idQuery, state.initialQuery, cue);
         HWND list = CreateWindowExW(
-            0, L"LISTBOX", L"",
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_NOINTEGRALHEIGHT,
+            0, L"SweepDialogList", L"",
+            WS_CHILD | WS_VISIBLE,
             0, 0, 10, 10, state.window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(idList)), inst, nullptr
         );
-        list = withSubclass(list, listSubclassProc);
         complete = query && list;
-        if (list) setDarkScrollTheme(list);
     } else if (state.kind == SWEEP_DIALOG_QUICK_INPUT) {
         complete = makeLabel(idTitle, state.title) && makeEdit(idQuery, state.initialQuery, state.description);
     } else if (state.kind == SWEEP_DIALOG_FIND_REPLACE) {
@@ -279,7 +558,8 @@ void refreshDialogControlMetrics() {
         else if (id == idMatchBadge || id == idShellHint || id == idShellStatus) font = state.smallFont;
         SendMessageW(ctrl, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
         if (id == idList) {
-            SendMessageW(ctrl, LB_SETITEMHEIGHT, 0, px(34));
+            clampListScroll(ctrl);
+            InvalidateRect(ctrl, nullptr, FALSE);
         } else if (id == idSetTheme || id == idSetFontFamily) {
             SendMessageW(ctrl, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), px(24));
             SendMessageW(ctrl, CB_SETITEMHEIGHT, 0, px(28));
@@ -289,7 +569,7 @@ void refreshDialogControlMetrics() {
 
 void refreshDialogThemes() {
     if (!state.window) return;
-    const int ids[] = { idList, idSetTheme, idSetFontFamily };
+    const int ids[] = { idSetTheme, idSetFontFamily };
     for (const int id : ids) {
         if (HWND ctrl = GetDlgItem(state.window, id)) setDarkScrollTheme(ctrl);
     }
@@ -396,19 +676,22 @@ void layoutDialogControls() {
 void populateDialogList(uint32_t selectedVal) {
     HWND list = GetDlgItem(state.window, idList);
     if (!list) return;
-    setHoveredRow(list, -1);
-    SendMessageW(list, WM_SETREDRAW, FALSE, 0);
-    SendMessageW(list, LB_RESETCONTENT, 0, 0);
     int selIdx = 0;
     for (size_t i = 0; i < state.visibleCount; ++i) {
         const auto& item = state.items[state.visibleIndices[i]];
-        SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item.label));
-        if (item.value == selectedVal) selIdx = static_cast<int>(i);
+        if (item.value == selectedVal) {
+            selIdx = static_cast<int>(i);
+            break;
+        }
     }
-    if (state.visibleCount > 0) {
-        SendMessageW(list, LB_SETCURSEL, selIdx, 0);
+    state.selectedListIndex = state.visibleCount > 0 ? selIdx : -1;
+    state.hoveredListIndex = -1;
+    state.pressedListIndex = -1;
+    state.listScrollY = 0.0f;
+    state.listTargetScrollY = 0.0f;
+    if (state.selectedListIndex >= 0) {
+        ensureListItemVisible(list, state.selectedListIndex);
     }
-    SendMessageW(list, WM_SETREDRAW, TRUE, 0);
     ShowWindow(list, state.visibleCount ? SW_SHOWNA : SW_HIDE);
     RECT rows = {};
     GetWindowRect(list, &rows);
@@ -419,16 +702,18 @@ void populateDialogList(uint32_t selectedVal) {
 
 bool navigateListFromEdit(HWND list, WPARAM key) {
     if (key != VK_UP && key != VK_DOWN && key != VK_PRIOR && key != VK_NEXT) return false;
-    const int count = static_cast<int>(SendMessageW(list, LB_GETCOUNT, 0, 0));
+    const int count = static_cast<int>(state.visibleCount);
     if (count <= 0) return true;
-    int sel = static_cast<int>(SendMessageW(list, LB_GETCURSEL, 0, 0));
-    if (sel < 0) sel = 0;
+    int sel = state.selectedListIndex;
+    if (sel < 0 || sel >= count) sel = 0;
     if (key == VK_UP) sel = (sel == 0) ? count - 1 : sel - 1;
     else if (key == VK_DOWN) sel = (sel + 1 >= count) ? 0 : sel + 1;
     else if (key == VK_PRIOR) sel = sel > 8 ? sel - 8 : 0;
     else sel = sel + 8 < count ? sel + 8 : count - 1;
-    setHoveredRow(list, -1);
-    SendMessageW(list, LB_SETCURSEL, sel, 0);
+    state.hoveredListIndex = -1;
+    state.selectedListIndex = sel;
+    ensureListItemVisible(list, sel);
+    InvalidateRect(list, nullptr, FALSE);
     return true;
 }
 

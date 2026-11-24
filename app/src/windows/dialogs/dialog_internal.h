@@ -43,7 +43,26 @@ constexpr int idShellArgs = 160;
 constexpr int idShellAdd = 161;
 constexpr int idShellStatus = 162;
 
+constexpr UINT_PTR timerIdListScroll = 1;
+constexpr float listRowHeightDip = 34.0f;
+
 constexpr size_t maxItems = 256;
+
+struct ListScrollMetrics {
+    float hitX = 0.0f;
+    float hitW = 0.0f;
+    float trackX = 0.0f;
+    float trackY = 0.0f;
+    float trackW = 0.0f;
+    float trackH = 0.0f;
+    float thumbX = 0.0f;
+    float thumbY = 0.0f;
+    float thumbW = 0.0f;
+    float thumbH = 0.0f;
+    float maxScroll = 0.0f;
+    float viewportH = 0.0f;
+    bool scrollable = false;
+};
 
 struct ItemData {
     uint32_t value = 0;
@@ -83,6 +102,18 @@ struct DialogState {
     int themeSelectionOnOpen = -1;
     int fontSelectionOnOpen = -1;
     int hoveredListIndex = -1;
+    int selectedListIndex = -1;
+    int pressedListIndex = -1;
+    float listScrollY = 0.0f;
+    float listTargetScrollY = 0.0f;
+    float listScrollHoverT = 0.0f;
+    float listScrollActivityT = 0.0f;
+    float listScrollGrabOffset = 0.0f;
+    ULONGLONG listScrollLastTickMs = 0;
+    ULONGLONG listScrollLastActivityMs = 0;
+    bool listScrollHovered = false;
+    bool listScrollDragging = false;
+    bool listScrollTimerActive = false;
     bool active = false;
     bool ownerDisabled = false;
     bool backdropPressed = false;
@@ -128,5 +159,8 @@ void paintDialogBackground(HDC dc, RECT client);
 RECT editFrame(HWND edit);
 void paintComboControl(HDC dc, HWND combo);
 void drawOwnerItem(const DRAWITEMSTRUCT& dis);
+ListScrollMetrics computeListScrollMetrics(float viewportW, float viewportH, float scrollDip, float hoverT);
+void paintDialogList(HDC dc, HWND list);
+void resetListScrollState();
 
 } // namespace sweep::dialog

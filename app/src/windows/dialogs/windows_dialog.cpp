@@ -186,6 +186,7 @@ void closeDialogWindow(bool restoreFocus) {
     state.lastDialogFocus = nullptr;
     state.hoveredControl = nullptr;
     state.backdropPressed = false;
+    resetListScrollState();
     if (IsWindow(state.backdrop) && GetCapture() == state.backdrop) ReleaseCapture();
     if (state.ownerDisabled && IsWindow(state.owner)) EnableWindow(state.owner, TRUE);
     state.ownerDisabled = false;
@@ -226,9 +227,8 @@ void acceptCurrentDialog() {
         notifyEvent(SWEEP_DIALOG_EV_CHOOSE, 0, q, nullptr);
         return;
     }
-    HWND list = GetDlgItem(state.window, idList);
-    if (list) {
-        int sel = static_cast<int>(SendMessageW(list, LB_GETCURSEL, 0, 0));
+    if (GetDlgItem(state.window, idList)) {
+        int sel = state.selectedListIndex;
         if (sel < 0 && state.visibleCount > 0) sel = 0;
         if (sel >= 0 && static_cast<size_t>(sel) < state.visibleCount) {
             const uint32_t val = state.items[state.visibleIndices[sel]].value;
@@ -406,13 +406,20 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         EndPaint(hwnd, &ps);
         return 0;
     }
+    case WM_MOUSEWHEEL:
+        if (state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN) {
+            if (HWND list = GetDlgItem(hwnd, idList)) {
+                SendMessageW(list, WM_MOUSEWHEEL, wp, lp);
+                return 0;
+            }
+        }
+        break;
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORLISTBOX: {
-        const bool list = reinterpret_cast<HWND>(lp) == GetDlgItem(hwnd, idList);
         HDC hdc = reinterpret_cast<HDC>(wp);
         SetTextColor(hdc, toColorRef(state.palette.text_primary));
-        SetBkColor(hdc, list ? surfaceBg() : fieldBg());
-        return reinterpret_cast<LRESULT>(list ? state.bgBrush : state.fieldBrush);
+        SetBkColor(hdc, fieldBg());
+        return reinterpret_cast<LRESULT>(state.fieldBrush);
     }
     case WM_CTLCOLORSTATIC: {
         HDC hdc = reinterpret_cast<HDC>(wp);
@@ -449,10 +456,6 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             wchar_t q[512] = {};
             GetWindowTextW(GetDlgItem(hwnd, idQuery), q, ARRAYSIZE(q));
             notifyEvent(SWEEP_DIALOG_EV_QUERY, 0, q, nullptr);
-            return 0;
-        }
-        if (id == idList && code == LBN_DBLCLK) {
-            acceptCurrentDialog();
             return 0;
         }
         if (state.kind == SWEEP_DIALOG_FIND_REPLACE && code == BN_CLICKED) {
@@ -754,7 +757,7 @@ extern "C" int sweep_dialog_open(SweepDialogRequest req) {
 
     state.kind = req.kind;
     state.selected = req.selected;
-    state.hoveredListIndex = -1;
+    resetListScrollState();
     state.themeSelectionOnOpen = -1;
     state.fontSelectionOnOpen = -1;
     state.palette = req.palette;
