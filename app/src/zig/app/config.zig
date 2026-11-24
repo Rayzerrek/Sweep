@@ -187,30 +187,11 @@ fn readShellProfile(state: *State) !custom_shell.Profile {
     while (fields.next()) |key| {
         const field = std.meta.stringToEnum(std.meta.FieldEnum(custom_shell.Profile), key) orelse continue;
         if (lua.lua_type(state, -1) != lua.LUA_TSTRING) return error.InvalidConfigValue;
-        const text = readString(state, -1);
-        if (!std.unicode.utf8ValidateSlice(text) or std.mem.findScalar(u8, text, 0) != null) return error.InvalidConfigValue;
         switch (field) {
-            .name => {
-                if (text.len > custom_shell.max_name_bytes or std.mem.trim(u8, text, " ").len != text.len) return error.InvalidConfigValue;
-                for (text) |byte| if (byte < 32 or byte == 127) return error.InvalidConfigValue;
-                profile.name = text;
-            },
-            .executable => {
-                if (text.len > custom_shell.max_command_part_bytes or std.mem.findScalar(u8, text, '"') != null or
-                    !std.ascii.endsWithIgnoreCase(text, ".exe")) return error.InvalidConfigValue;
-                switch (std.fs.path.getWin32PathType(u8, text)) {
-                    .drive_absolute, .unc_absolute => {},
-                    else => return error.InvalidConfigValue,
-                }
-                profile.executable = text;
-            },
-            .args => {
-                if (text.len > custom_shell.max_command_part_bytes) return error.InvalidConfigValue;
-                profile.args = text;
-            },
+            inline else => |f| @field(profile, @tagName(f)) = readString(state, -1),
         }
     }
-    if (profile.name.len == 0 or profile.executable.len == 0) return error.InvalidConfigValue;
+    profile.validate() catch return error.InvalidConfigValue;
     return profile;
 }
 

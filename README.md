@@ -55,7 +55,9 @@ Sweep detects PowerShell 7, Windows PowerShell, Command Prompt, Git Bash, and WS
 
 ### Custom profiles
 
-Add `terminal.profiles` to the table returned by `%LOCALAPPDATA%\Sweep\config.lua`, then restart Sweep:
+Open **Settings → Terminal → Add Shell Profile**. Enter a name, use **Browse…** to select the executable (or paste its full `.exe` path), and enter any optional Windows command-line arguments. **Add Profile** saves it in `%LOCALAPPDATA%\Sweep\shell-profiles.json` and makes it available in the terminal menu immediately. No `config.lua` or restart is needed.
+
+You can also add `terminal.profiles` to the table returned by `%LOCALAPPDATA%\Sweep\config.lua`. Lua changes are read on restart:
 
 ```lua
 return {
@@ -71,7 +73,7 @@ return {
 }
 ```
 
-You can define up to 10 profiles with unique names. `executable` must be an absolute path to an `.exe`. `args` is optional and is passed as a Windows command-line string: quote values containing spaces. Custom profiles appear alongside detected shells and can be set as the default. Sweep remembers the custom default by name, so reordering the list does not change it.
+The terminal menu supports up to 10 custom profiles with unique names across Settings and Lua. Settings profiles take precedence if a later Lua edit introduces a name conflict or exceeds the combined limit. For both sources, quote argument values containing spaces. Use **Terminal: Select Default Profile…** to make a custom profile the default. Sweep remembers it by name, so reordering the list does not change it.
 
 ## Format on Save
 

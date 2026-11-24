@@ -137,6 +137,7 @@ typedef struct {
     void (*cursor_wake)(void* ctx);
     bool (*close_requested)(void* ctx);
     void (*dialog_event)(void* ctx, uint32_t ev, uint32_t value, const uint8_t* text, size_t len, const uint8_t* text2, size_t len2, SweepUserSettings settings);
+    const char* (*settings_add_shell)(void* ctx, SweepText name, SweepText executable, SweepText args);
     // Runs on the window thread. bytes is borrowed; NULL means launch failure or exit.
     void (*lsp_message)(void* ctx, uint32_t token, const uint8_t* bytes, size_t len);
     void (*lsp_wake)(void* ctx);
@@ -208,6 +209,10 @@ int sweep_formatter_run(const char* const* argv, size_t argc, const char* cwd,
 #define SWEEP_SESSION_MAX_BYTES (1024 * 1024)
 int sweep_read_session(uint8_t** out_bytes, size_t* out_len);
 bool sweep_write_session(const uint8_t* bytes, size_t len);
+// Per-user shell profiles, independent of Lua configuration and session restore.
+#define SWEEP_SHELL_PROFILES_MAX_BYTES (512 * 1024)
+int sweep_read_shell_profiles(uint8_t** out_bytes, size_t* out_len);
+bool sweep_write_shell_profiles(const uint8_t* bytes, size_t len);
 bool sweep_path_is_dir(const uint8_t* path_utf8, size_t path_len);
 bool sweep_path_exists(const uint8_t* path_utf8, size_t path_len);
 bool sweep_create_dir(const uint8_t* path_utf8, size_t path_len);
@@ -232,6 +237,7 @@ enum {
 // Window-thread only. Detection is lazy and cached for the life of the app.
 uint32_t sweep_shell_profiles(void);
 #define SWEEP_SHELL_NAME_BYTES 128
+#define SWEEP_SHELL_COMMAND_PART_BYTES 4095
 uint32_t sweep_shell_default(uint8_t* custom_name, size_t* custom_len);
 bool sweep_shell_set_default(uint32_t profile, SweepText custom_name);
 

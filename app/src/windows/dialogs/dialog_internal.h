@@ -31,6 +31,17 @@ constexpr int idSetLineNumbers = 144;
 constexpr int idSetActiveLine = 145;
 constexpr int idSetCursorBlink = 146;
 constexpr int idSetTermFontSize = 151;
+constexpr int idShellHeading = 152;
+constexpr int idShellHint = 153;
+constexpr int idShellNameLabel = 154;
+constexpr int idShellName = 155;
+constexpr int idShellPathLabel = 156;
+constexpr int idShellPath = 157;
+constexpr int idShellBrowse = 158;
+constexpr int idShellArgsLabel = 159;
+constexpr int idShellArgs = 160;
+constexpr int idShellAdd = 161;
+constexpr int idShellStatus = 162;
 
 constexpr size_t maxItems = 256;
 

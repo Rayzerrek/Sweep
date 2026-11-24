@@ -226,7 +226,24 @@ bool createDialogControls() {
             makeButton(idSetCursorBlink, L"Cursor Blink");
 
         swprintf(numBuf, ARRAYSIZE(numBuf), L"%u", state.settings.terminal_font_size);
-        complete = complete && makeEdit(idSetTermFontSize, numBuf, L"13", true) && makeButton(idClose, L"Done");
+        complete = complete && makeEdit(idSetTermFontSize, numBuf, L"13", true) &&
+            makeLabel(idShellHeading, L"Add Shell Profile") &&
+            makeLabel(idShellHint, L"Added profiles appear in the terminal menu immediately.") &&
+            makeLabel(idShellNameLabel, L"Name") &&
+            makeEdit(idShellName, L"", L"e.g. PowerShell without profile") &&
+            makeLabel(idShellPathLabel, L"Executable") &&
+            makeEdit(idShellPath, L"", L"Full path to an .exe file") &&
+            makeButton(idShellBrowse, L"Browse...") &&
+            makeLabel(idShellArgsLabel, L"Arguments") &&
+            makeEdit(idShellArgs, L"", L"Optional, e.g. -NoLogo -NoProfile") &&
+            makeButton(idShellAdd, L"Add Profile") &&
+            makeLabel(idShellStatus, L"") &&
+            makeButton(idClose, L"Done");
+        if (complete) {
+            SendDlgItemMessageW(state.window, idShellName, EM_SETLIMITTEXT, SWEEP_SHELL_NAME_BYTES, 0);
+            SendDlgItemMessageW(state.window, idShellPath, EM_SETLIMITTEXT, SWEEP_SHELL_COMMAND_PART_BYTES, 0);
+            SendDlgItemMessageW(state.window, idShellArgs, EM_SETLIMITTEXT, SWEEP_SHELL_COMMAND_PART_BYTES, 0);
+        }
 
         refreshSettingsVisibility();
     } else if (state.kind == SWEEP_DIALOG_CONFIRM_CLOSE) {
@@ -250,8 +267,8 @@ void refreshDialogControlMetrics() {
     for (HWND ctrl = GetWindow(state.window, GW_CHILD); ctrl; ctrl = GetWindow(ctrl, GW_HWNDNEXT)) {
         const int id = GetDlgCtrlID(ctrl);
         HFONT font = state.font;
-        if (id == idTitle) font = state.boldFont;
-        else if (id == idMatchBadge) font = state.smallFont;
+        if (id == idTitle || id == idShellHeading) font = state.boldFont;
+        else if (id == idMatchBadge || id == idShellHint || id == idShellStatus) font = state.smallFont;
         SendMessageW(ctrl, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
         if (id == idList) {
             SendMessageW(ctrl, LB_SETITEMHEIGHT, 0, px(34));
@@ -277,6 +294,7 @@ void refreshSettingsVisibility() {
     show(idSetCursorBlink, p == 0);
 
     show(idSetTermFontSize, p == 1);
+    for (int id = idShellHeading; id <= idShellStatus; ++id) show(id, p == 1);
 }
 
 void layoutDialogControls() {
@@ -332,6 +350,19 @@ void layoutDialogControls() {
 
         // Terminal page
         place(idSetTermFontSize, rx + px(82), y0 + 0 * rowH + px(4), px(80), px(22));
+        const int fieldX = px(141);
+        const int right = w - px(28);
+        place(idShellHeading, px(24), px(169), right - px(24), px(20));
+        place(idShellHint, px(24), px(193), right - px(24), px(20));
+        place(idShellNameLabel, px(24), px(230), px(106), px(22));
+        place(idShellName, fieldX, px(225), right - fieldX, px(25));
+        place(idShellPathLabel, px(24), px(272), px(106), px(22));
+        place(idShellPath, fieldX, px(267), right - fieldX - px(91), px(25));
+        place(idShellBrowse, right - px(79), px(264), px(79), px(30));
+        place(idShellArgsLabel, px(24), px(314), px(106), px(22));
+        place(idShellArgs, fieldX, px(309), right - fieldX, px(25));
+        place(idShellAdd, right - px(108), px(352), px(108), px(30));
+        place(idShellStatus, px(24), px(359), right - px(148), px(22));
     } else if (state.kind == SWEEP_DIALOG_CONFIRM_CLOSE) {
         if (GetDlgItem(state.window, idDiscardClose)) {
             place(idSaveClose, w - px(294), h - px(48), px(86), px(32));
