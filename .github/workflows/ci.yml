@@ -42,12 +42,17 @@ jobs:
       - name: Build Sweep (ReleaseSafe)
         run: pixi run --locked build-release
 
+      - name: Build Sweep Installer (ReleaseSafe)
+        run: pixi run --locked build-installer
+
       - name: Run headless smoke test
         timeout-minutes: 2
         shell: pwsh
         run: |
           $p = Start-Process -FilePath .\app\zig-out\bin\sweep.exe -ArgumentList '--smoke-test' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Smoke test failed with exit code $($p.ExitCode)" }
+          $s = Start-Process -FilePath .\app\zig-out\bin\sweep-setup.exe -ArgumentList '--smoke-test' -Wait -PassThru
+          if ($s.ExitCode -ne 0) { throw "Installer smoke test failed with exit code $($s.ExitCode)" }
 
       - name: Include third-party notices in the artifact
         run: Copy-Item THIRD-PARTY-NOTICES.md app/zig-out/bin/
