@@ -13,6 +13,7 @@ const ghostty_api = @import("../terminal/ghostty_api.zig");
 const term_sess = @import("../terminal/terminal_session.zig");
 const shell_profiles = @import("../terminal/shell_profile.zig");
 const custom_shell = @import("../terminal/custom_shell.zig");
+const shell_settings = @import("shell_settings.zig");
 const scrollbar_mod = @import("scrollbar.zig");
 const tab_bar_mod = @import("tab_bar.zig");
 const context_menu_mod = @import("context_menu.zig");
@@ -110,6 +111,10 @@ pub const App = struct {
     ghostty: ?ghostty_api.Api,
     shell_catalog: ?shell_profiles.Catalog = null,
     custom_shells: custom_shell.List = .{},
+    ui_shells: shell_settings.Store = .{},
+    visible_shells: [custom_shell.max_count]*const custom_shell.Profile = undefined,
+    visible_shells_len: usize = 0,
+    shell_profiles_omitted: bool = false,
     terminal_hover: ?TerminalButtonHit = null,
     terminal_press: ?TerminalButtonHit = null,
 
@@ -257,6 +262,7 @@ pub const App = struct {
         }
         self.terminals.deinit(self.gpa);
         self.custom_shells.deinit(self.gpa);
+        self.ui_shells.deinit(self.gpa);
         platform.c.sweep_pty_drain_closed();
 
         for (self.docs.items) |d| {
@@ -277,6 +283,10 @@ pub const App = struct {
         };
         self.settings = cfg.editor;
         self.custom_shells = cfg.custom_shells;
+        if (!smoke_test) {
+            self.ui_shells = shell_settings.Store.load(self.gpa) catch .{ .writable = false };
+            self.rebuildShellProfiles();
+        }
         self.tab_size_overridden = !smoke_test and cfg.tab_size_set;
         self.restore_session = !smoke_test and cfg.restore_session;
         self.lsp_enabled = !smoke_test and cfg.lsp_enabled;
@@ -324,6 +334,7 @@ pub const App = struct {
             .cursor_wake = onCursorWake,
             .close_requested = onCloseRequested,
             .dialog_event = onDialogEvent,
+            .settings_add_shell = onSettingsAddShell,
         };
 
         self.syncPlatformThemeAndMetrics();
@@ -860,8 +871,60 @@ pub const App = struct {
         self.openNewTerminalSplit(null);
     }
 
+    fn customProfiles(self: *const App) []const *const custom_shell.Profile {
+        return self.visible_shells[0..self.visible_shells_len];
+    }
+
+    fn containsCustomProfile(self: *const App, name: []const u8) bool {
+        for (self.customProfiles()) |profile| {
+            if (std.ascii.eqlIgnoreCase(profile.name, name)) return true;
+        }
+        return false;
+    }
+
+    fn rebuildShellProfiles(self: *App) void {
+        self.visible_shells_len = 0;
+        self.shell_profiles_omitted = false;
+        for (self.ui_shells.items[0..self.ui_shells.len]) |*profile| {
+            self.visible_shells[self.visible_shells_len] = profile;
+            self.visible_shells_len += 1;
+        }
+        for (self.custom_shells.profiles) |*profile| {
+            if (self.visible_shells_len == self.visible_shells.len or self.containsCustomProfile(profile.name)) {
+                self.shell_profiles_omitted = true;
+                continue;
+            }
+            self.visible_shells[self.visible_shells_len] = profile;
+            self.visible_shells_len += 1;
+        }
+        self.shell_catalog = null;
+    }
+
+    fn onSettingsAddShell(ctx: ?*anyopaque, name: platform.c.SweepText, executable: platform.c.SweepText, args: platform.c.SweepText) callconv(.c) [*c]const u8 {
+        const self: *App = @ptrCast(@alignCast(ctx.?));
+        const profile: custom_shell.Profile = .{
+            .name = if (name.length != 0) std.mem.trim(u8, name.bytes[0..name.length], " ") else "",
+            .executable = if (executable.length != 0) std.mem.trim(u8, executable.bytes[0..executable.length], " ") else "",
+            .args = if (args.length != 0) args.bytes[0..args.length] else "",
+        };
+        profile.validate() catch |err| return switch (err) {
+            error.InvalidName => "Enter a name (up to 128 UTF-8 bytes).",
+            error.InvalidExecutable => "Enter the full path to an .exe file.",
+            error.InvalidArguments => "Arguments are too long or contain invalid text.",
+        };
+        if (self.containsCustomProfile(profile.name)) return "A custom profile already has that name.";
+        if (self.visible_shells_len == self.visible_shells.len) return "The 10-profile limit has been reached.";
+        const path = profile.executable;
+        if (!platform.c.sweep_path_exists(path.ptr, path.len) or platform.c.sweep_path_is_dir(path.ptr, path.len)) {
+            return "The executable was not found.";
+        }
+        self.ui_shells.append(self.gpa, profile) catch return "Could not save shell-profiles.json.";
+        self.rebuildShellProfiles();
+        return null;
+    }
+
     fn shellCatalog(self: *App) *shell_profiles.Catalog {
-        if (self.shell_catalog == null) self.shell_catalog = shell_profiles.Catalog.load(self.custom_shells.profiles);
+        if (self.shell_catalog == null) self.shell_catalog = shell_profiles.Catalog.load(self.customProfiles());
         return &self.shell_catalog.?;
     }
 
@@ -876,10 +939,10 @@ pub const App = struct {
     }
 
     fn defaultShell(self: *App) ?shell_profiles.Profile {
-        return self.shellCatalog().default() orelse if (self.custom_shells.profiles.len == 0)
+        return self.shellCatalog().default() orelse if (self.visible_shells_len == 0)
             null
         else
-            .{ .custom = &self.custom_shells.profiles[0] };
+            .{ .custom = self.visible_shells[0] };
     }
 
     fn spawnTerminal(self: *App, profile: shell_profiles.Profile) !void {
@@ -2053,7 +2116,7 @@ pub const App = struct {
             items[n] = shellMenuItem(.{ .builtin = builtin }, choose_default, selected);
             n += 1;
         }
-        for (self.custom_shells.profiles, 0..) |*profile, i| {
+        for (self.customProfiles(), 0..) |profile, i| {
             items[n] = shellMenuItem(.{ .custom = profile }, choose_default, selected);
             items[n].separator_before = i == 0 and n > 0;
             n += 1;
@@ -3606,6 +3669,11 @@ pub const App = struct {
             }
             self.updateWindowTitle();
             if (self.config_failed) self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Lua configuration ignored", "Check %LOCALAPPDATA%\\Sweep\\config.lua.");
+            if (!self.ui_shells.writable) {
+                self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Saved shell profiles could not be loaded", "Check %LOCALAPPDATA%\\Sweep\\shell-profiles.json.");
+            } else if (self.shell_profiles_omitted) {
+                self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Some Lua shell profiles were skipped", "Check for duplicate names or more than 10 custom profiles.");
+            }
         } else {
             self.layoutWorkspace();
         }

@@ -203,6 +203,10 @@ void paintDialogBackground(HDC dc, RECT client) {
             drawEditFrame(dc, idSetTabSize);
         } else {
             drawEditFrame(dc, idSetTermFontSize);
+            fillSolid(dc, { rowLeft, px(150), rowRight, px(150) + 1 }, border);
+            drawEditFrame(dc, idShellName);
+            drawEditFrame(dc, idShellPath);
+            drawEditFrame(dc, idShellArgs);
         }
         return;
     }
@@ -277,7 +281,7 @@ static void drawButtonItem(const DRAWITEMSTRUCT& dis) {
     const COLORREF border = focused ? focusBorder() : toColorRef(state.palette.border);
     FillRect(dis.hDC, &dis.rcItem, state.bgBrush);
 
-    const bool primary = id == idSaveClose || id == idFindNext ||
+    const bool primary = id == idSaveClose || id == idFindNext || id == idShellAdd ||
         (id == idClose && state.kind == SWEEP_DIALOG_SETTINGS);
     const bool pageTab = id == idPageEditor || id == idPageTerminal;
     bool isToggleOn = false;

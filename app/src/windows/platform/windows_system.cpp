@@ -39,12 +39,13 @@ bool wideToUtf8(const wchar_t* wide, uint8_t* out, size_t cap, size_t* out_len) 
     return true;
 }
 
-constexpr size_t kSessionPathChars = 32768;
+constexpr size_t kUserPathChars = 32768;
 constexpr wchar_t kSessionFile[] = L"\\session.json";
+constexpr wchar_t kShellProfilesFile[] = L"\\shell-profiles.json";
 constexpr wchar_t kTempSuffix[] = L".tmp";
 constexpr int kGuidChars = 39; // Braces and NUL.
 
-size_t sessionDirectory(wchar_t (&path)[kSessionPathChars]) {
+size_t userDirectory(wchar_t (&path)[kUserPathChars]) {
     size_t len = GetEnvironmentVariableW(L"LOCALAPPDATA", path, ARRAYSIZE(path));
     if (len < 3 || len >= ARRAYSIZE(path)) return 0;
     const auto isSeparator = [](wchar_t c) { return c == L'\\' || c == L'/'; };
@@ -229,15 +230,15 @@ extern "C" bool sweep_write_file(const uint8_t* path_utf8, size_t path_len, cons
     return true;
 }
 
-extern "C" int sweep_read_session(uint8_t** out_bytes, size_t* out_len) {
+static int readUserFile(const wchar_t* name, size_t nameChars, size_t maxBytes, uint8_t** out_bytes, size_t* out_len) {
     if (!out_bytes || !out_len) return -1;
     *out_bytes = nullptr;
     *out_len = 0;
 
-    wchar_t path[kSessionPathChars];
-    const size_t dirLen = sessionDirectory(path);
+    wchar_t path[kUserPathChars];
+    const size_t dirLen = userDirectory(path);
     if (!dirLen) return -1;
-    wmemcpy(path + dirLen, kSessionFile, ARRAYSIZE(kSessionFile));
+    wmemcpy(path + dirLen, name, nameChars);
     HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
@@ -246,7 +247,7 @@ extern "C" int sweep_read_session(uint8_t** out_bytes, size_t* out_len) {
     }
 
     LARGE_INTEGER size = {};
-    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || size.QuadPart > SWEEP_SESSION_MAX_BYTES) {
+    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || static_cast<uint64_t>(size.QuadPart) > maxBytes) {
         CloseHandle(file);
         return -1;
     }
@@ -268,21 +269,21 @@ extern "C" int sweep_read_session(uint8_t** out_bytes, size_t* out_len) {
     return 1;
 }
 
-extern "C" bool sweep_write_session(const uint8_t* bytes, size_t len) {
-    if (!bytes || len == 0 || len > SWEEP_SESSION_MAX_BYTES) return false;
-    wchar_t path[kSessionPathChars];
-    const size_t dirLen = sessionDirectory(path);
+static bool writeUserFile(const wchar_t* name, size_t nameChars, size_t maxBytes, const uint8_t* bytes, size_t len) {
+    if (!bytes || len == 0 || len > maxBytes) return false;
+    wchar_t path[kUserPathChars];
+    const size_t dirLen = userDirectory(path);
     if (!dirLen) return false;
     if (!CreateDirectoryW(path, nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
 
     GUID guid;
     if (FAILED(CoCreateGuid(&guid))) return false;
-    wchar_t temp[kSessionPathChars];
+    wchar_t temp[kUserPathChars];
     wmemcpy(temp, path, dirLen);
     temp[dirLen] = L'\\';
     if (StringFromGUID2(guid, temp + dirLen + 1, kGuidChars) != kGuidChars) return false;
     wmemcpy(temp + dirLen + kGuidChars, kTempSuffix, ARRAYSIZE(kTempSuffix));
-    wmemcpy(path + dirLen, kSessionFile, ARRAYSIZE(kSessionFile));
+    wmemcpy(path + dirLen, name, nameChars);
 
     HANDLE file = CreateFileW(temp, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
@@ -295,6 +296,22 @@ extern "C" bool sweep_write_session(const uint8_t* bytes, size_t len) {
     }
     DeleteFileW(temp);
     return false;
+}
+
+extern "C" int sweep_read_session(uint8_t** out_bytes, size_t* out_len) {
+    return readUserFile(kSessionFile, ARRAYSIZE(kSessionFile), SWEEP_SESSION_MAX_BYTES, out_bytes, out_len);
+}
+
+extern "C" bool sweep_write_session(const uint8_t* bytes, size_t len) {
+    return writeUserFile(kSessionFile, ARRAYSIZE(kSessionFile), SWEEP_SESSION_MAX_BYTES, bytes, len);
+}
+
+extern "C" int sweep_read_shell_profiles(uint8_t** out_bytes, size_t* out_len) {
+    return readUserFile(kShellProfilesFile, ARRAYSIZE(kShellProfilesFile), SWEEP_SHELL_PROFILES_MAX_BYTES, out_bytes, out_len);
+}
+
+extern "C" bool sweep_write_shell_profiles(const uint8_t* bytes, size_t len) {
+    return writeUserFile(kShellProfilesFile, ARRAYSIZE(kShellProfilesFile), SWEEP_SHELL_PROFILES_MAX_BYTES, bytes, len);
 }
 
 extern "C" bool sweep_path_is_dir(const uint8_t* path_utf8, size_t path_len) {

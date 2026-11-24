@@ -1,4 +1,6 @@
 #include "dialog_internal.h"
+#include "windows_com.h"
+#include <shobjidl.h>
 #include <dwmapi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -108,6 +110,70 @@ void notifyEvent(uint32_t ev, uint32_t value, const wchar_t* t1, const wchar_t* 
     if (t1) encodeUtf8(t1, b1, sizeof(b1), &l1);
     if (t2) encodeUtf8(t2, b2, sizeof(b2), &l2);
     state.callbacks.dialog_event(state.callbacks.context, ev, value, b1, l1, b2, l2, state.settings);
+}
+
+static bool readShellField(int id, uint8_t* bytes, int capacity, SweepText& field) {
+    wchar_t text[SWEEP_SHELL_COMMAND_PART_BYTES + 1];
+    const HWND edit = GetDlgItem(state.window, id);
+    if (GetWindowTextLengthW(edit) >= static_cast<int>(ARRAYSIZE(text))) return false;
+    GetWindowTextW(edit, text, ARRAYSIZE(text));
+    const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, -1,
+        reinterpret_cast<char*>(bytes), capacity, nullptr, nullptr);
+    if (!size) return false;
+    field = { bytes, static_cast<size_t>(size - 1) };
+    return true;
+}
+
+static void addShellProfile() {
+    uint8_t name[SWEEP_SHELL_NAME_BYTES + 1];
+    uint8_t path[SWEEP_SHELL_COMMAND_PART_BYTES + 1];
+    uint8_t args[SWEEP_SHELL_COMMAND_PART_BYTES + 1];
+    SweepText n, p, a;
+    const char* error = nullptr;
+    if (!readShellField(idShellName, name, ARRAYSIZE(name), n)) {
+        error = "Enter a name (up to 128 UTF-8 bytes).";
+    } else if (!readShellField(idShellPath, path, ARRAYSIZE(path), p)) {
+        error = "The executable path is too long or contains invalid text.";
+    } else if (!readShellField(idShellArgs, args, ARRAYSIZE(args), a)) {
+        error = "Arguments are too long or contain invalid text.";
+    } else if (state.callbacks.settings_add_shell) {
+        error = state.callbacks.settings_add_shell(state.callbacks.context, n, p, a);
+    } else {
+        error = "Shell profile settings are unavailable.";
+    }
+    if (error) {
+        wchar_t message[128];
+        MultiByteToWideChar(CP_UTF8, 0, error, -1, message, ARRAYSIZE(message));
+        SetDlgItemTextW(state.window, idShellStatus, message);
+        return;
+    }
+    SetDlgItemTextW(state.window, idShellName, L"");
+    SetDlgItemTextW(state.window, idShellPath, L"");
+    SetDlgItemTextW(state.window, idShellArgs, L"");
+    SetDlgItemTextW(state.window, idShellStatus, L"Profile added. It is now in the terminal menu.");
+    SetFocus(GetDlgItem(state.window, idShellName));
+}
+
+static void browseShellExecutable() {
+    SweepComPtr<IFileOpenDialog> picker;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&picker)))) {
+        SetDlgItemTextW(state.window, idShellStatus, L"Could not open the file picker. Enter the path manually.");
+        return;
+    }
+    constexpr COMDLG_FILTERSPEC types[] = {{L"Executables (*.exe)", L"*.exe"}};
+    picker->SetTitle(L"Choose Shell Executable");
+    picker->SetFileTypes(ARRAYSIZE(types), types);
+    DWORD options = 0;
+    picker->GetOptions(&options);
+    picker->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
+    const HWND owner = state.window;
+    if (FAILED(picker->Show(owner)) || !state.active || state.window != owner) return;
+    SweepComPtr<IShellItem> selection;
+    PWSTR path = nullptr;
+    if (FAILED(picker->GetResult(&selection)) || FAILED(selection->GetDisplayName(SIGDN_FILESYSPATH, &path))) return;
+    SetDlgItemTextW(owner, idShellPath, path);
+    CoTaskMemFree(path);
+    SetFocus(GetDlgItem(owner, idShellPath));
 }
 
 void closeDialogWindow(bool restoreFocus) {
@@ -350,7 +416,8 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_CTLCOLORSTATIC: {
         HDC hdc = reinterpret_cast<HDC>(wp);
-        const bool title = GetDlgCtrlID(reinterpret_cast<HWND>(lp)) == idTitle;
+        const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lp));
+        const bool title = id == idTitle || id == idShellHeading;
         SetTextColor(hdc, toColorRef(title ? state.palette.text_primary : state.palette.text_muted));
         SetBkColor(hdc, surfaceBg());
         return reinterpret_cast<LRESULT>(state.bgBrush);
@@ -411,6 +478,20 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 InvalidateRect(GetDlgItem(hwnd, idPageEditor), nullptr, FALSE);
                 InvalidateRect(GetDlgItem(hwnd, idPageTerminal), nullptr, FALSE);
                 return 0;
+            }
+            if (state.settingsPage == 1) {
+                if (code == BN_CLICKED && id == idShellAdd) {
+                    addShellProfile();
+                    return 0;
+                }
+                if (code == BN_CLICKED && id == idShellBrowse) {
+                    browseShellExecutable();
+                    return 0;
+                }
+                if (id >= idShellName && id <= idShellArgs) {
+                    if (code == EN_CHANGE) SetDlgItemTextW(hwnd, idShellStatus, L"");
+                    return 0;
+                }
             }
             bool changed = false;
             if (code == BN_CLICKED) {
@@ -544,6 +625,12 @@ bool routeDialogMessage(MSG& message) {
     }
     if (key == VK_RETURN) {
         const HWND focused = GetFocus();
+        const int id = GetDlgCtrlID(focused);
+        if (state.kind == SWEEP_DIALOG_SETTINGS && state.settingsPage == 1 &&
+            (id == idShellName || id == idShellPath || id == idShellArgs)) {
+            if (!repeated) addShellProfile();
+            return true;
+        }
         if (IsChild(state.window, focused) &&
             (SendMessageW(focused, WM_GETDLGCODE, 0, 0) & DLGC_BUTTON)) {
             if (!repeated) SendMessageW(focused, BM_CLICK, 0, 0);

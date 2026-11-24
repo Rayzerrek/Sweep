@@ -41,14 +41,14 @@ pub const Catalog = struct {
     installed: u32,
     preferred: Profile,
 
-    pub fn load(custom_profiles: []const custom.Profile) Catalog {
+    pub fn load(custom_profiles: []const *const custom.Profile) Catalog {
         comptime std.debug.assert(custom.max_name_bytes == c.SWEEP_SHELL_NAME_BYTES);
         var name: [custom.max_name_bytes]u8 = undefined;
         var len: usize = 0;
         const builtin = std.enums.fromInt(Builtin, c.sweep_shell_default(&name, &len)) orelse .auto;
         var catalog: Catalog = .{ .installed = c.sweep_shell_profiles(), .preferred = .{ .builtin = .auto } };
         if (len != 0) {
-            for (custom_profiles) |*profile| {
+            for (custom_profiles) |profile| {
                 if (std.mem.eql(u8, profile.name, name[0..len])) {
                     catalog.preferred = .{ .custom = profile };
                     break;
