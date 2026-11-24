@@ -35,7 +35,7 @@ pub const Grid = struct {
 
 pub const TerminalSession = struct {
     id: u32,
-    pane_id: u32,
+    pane_id: ?u32,
     token: u32,
     api: *const ghostty.Api,
     handle: std.meta.Child(c.GhosttyTerminal),
@@ -62,7 +62,7 @@ pub const TerminalSession = struct {
 
     pub fn init(
         id: u32,
-        pane_id: u32,
+        pane_id: ?u32,
         token: u32,
         api: *const ghostty.Api,
         grid: Grid,
@@ -172,8 +172,9 @@ pub const TerminalSession = struct {
         const fg = toRgb(t.foreground);
         const bg = toRgb(t.background);
         const cur = toRgb(t.cursor);
-        var palette: [16]c.GhosttyColorRgb = undefined;
+        var palette: [256]c.GhosttyColorRgb = @splat(.{ .r = 0, .g = 0, .b = 0 });
         for (t.ansi, 0..) |col, i| palette[i] = toRgb(col);
+        self.api.color_palette_generate(&palette, null, &bg, &fg, false, &palette);
         _ = self.api.terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, &fg);
         _ = self.api.terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, &bg);
         _ = self.api.terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_COLOR_CURSOR, &cur);
@@ -361,6 +362,7 @@ pub const TerminalSession = struct {
             var cached_bold = false;
             var cached_italic = false;
             var cached_underline = false;
+            var cached_invisible = false;
             const dst_row = self.cells.items[row_idx * cols .. (row_idx + 1) * cols];
 
             for (0..cols) |col_idx| {
@@ -383,6 +385,7 @@ pub const TerminalSession = struct {
                 var bold = false;
                 var italic = false;
                 var underline = false;
+                var invisible = false;
 
                 const is_bg_tag = tag == c.GHOSTTY_CELL_CONTENT_BG_COLOR_RGB or tag == c.GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE;
                 if (row_styled and !is_bg_tag and style_id != 0) {
@@ -392,53 +395,39 @@ pub const TerminalSession = struct {
                         bold = cached_bold;
                         italic = cached_italic;
                         underline = cached_underline;
-                    } else if (self.api.render_state_row_cells_select(self.row_cells, @intCast(col_idx)) == c.GHOSTTY_SUCCESS) {
-                        var cell_fg = fg;
-                        var cell_bg = bg;
-                        var st = std.mem.zeroes(c.GhosttyStyle);
-                        _ = self.api.render_state_row_cells_get(self.row_cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR, &cell_fg);
-                        _ = self.api.render_state_row_cells_get(self.row_cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &cell_bg);
-                        if (self.api.render_state_row_cells_get(self.row_cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &st) == c.GHOSTTY_SUCCESS) {
-                            bold = (st.flags & c.GHOSTTY_STYLE_FLAG_BOLD) != 0;
-                            italic = (st.flags & c.GHOSTTY_STYLE_FLAG_ITALIC) != 0;
-                            underline = (st.flags & c.GHOSTTY_STYLE_UNDERLINE_MASK) != 0;
-                            if ((st.flags & c.GHOSTTY_STYLE_FLAG_INVERSE) != 0) {
-                                std.mem.swap(c.GhosttyColorRgb, &cell_fg, &cell_bg);
-                            }
-                        }
-                        out_fg = packRgb(cell_fg);
-                        out_bg = packRgb(cell_bg);
+                        invisible = cached_invisible;
+                    } else if (self.resolveCellStyle(col_idx, fg, bg)) |resolved| {
+                        out_fg = resolved.fg;
+                        out_bg = resolved.bg;
+                        bold = resolved.bold;
+                        italic = resolved.italic;
+                        underline = resolved.underline;
+                        invisible = resolved.invisible;
                         cached_style_id = style_id;
                         cached_fg = out_fg;
                         cached_bg = out_bg;
                         cached_bold = bold;
                         cached_italic = italic;
                         cached_underline = underline;
+                        cached_invisible = invisible;
                     }
                 } else if (is_bg_tag) {
-                    if (self.api.render_state_row_cells_select(self.row_cells, @intCast(col_idx)) == c.GHOSTTY_SUCCESS) {
-                        var cell_fg = fg;
-                        var cell_bg = bg;
-                        var st = std.mem.zeroes(c.GhosttyStyle);
-                        _ = self.api.render_state_row_cells_get(self.row_cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR, &cell_fg);
-                        _ = self.api.render_state_row_cells_get(self.row_cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &cell_bg);
-                        if (self.api.render_state_row_cells_get(self.row_cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &st) == c.GHOSTTY_SUCCESS) {
-                            bold = (st.flags & c.GHOSTTY_STYLE_FLAG_BOLD) != 0;
-                            italic = (st.flags & c.GHOSTTY_STYLE_FLAG_ITALIC) != 0;
-                            underline = (st.flags & c.GHOSTTY_STYLE_UNDERLINE_MASK) != 0;
-                            if ((st.flags & c.GHOSTTY_STYLE_FLAG_INVERSE) != 0) {
-                                std.mem.swap(c.GhosttyColorRgb, &cell_fg, &cell_bg);
-                            }
-                        }
-                        out_fg = packRgb(cell_fg);
-                        out_bg = packRgb(cell_bg);
+                    if (self.resolveCellStyle(col_idx, fg, bg)) |resolved| {
+                        out_fg = resolved.fg;
+                        out_bg = resolved.bg;
+                        bold = resolved.bold;
+                        italic = resolved.italic;
+                        underline = resolved.underline;
+                        invisible = resolved.invisible;
                     }
                 }
 
                 var inline_buf: [4]u8 = .{ 0, 0, 0, 0 };
                 var g_off: u32 = 0;
                 var t_len: u8 = 0;
-                if (tag == c.GHOSTTY_CELL_CONTENT_CODEPOINT and cp != 0) {
+                if (invisible) {
+                    // Preserve background while hiding SGR 8 invisible text.
+                } else if (tag == c.GHOSTTY_CELL_CONTENT_CODEPOINT and cp != 0) {
                     if (std.math.cast(u21, cp)) |scalar| {
                         if (std.unicode.utf8Encode(scalar, &inline_buf)) |ulen| {
                             t_len = @intCast(ulen);
@@ -478,6 +467,48 @@ pub const TerminalSession = struct {
 
         _ = self.api.render_state_clean(self.render_state);
         self.dirty = false;
+    }
+
+    const ResolvedCellStyle = struct {
+        fg: u32,
+        bg: u32,
+        bold: bool,
+        italic: bool,
+        underline: bool,
+        invisible: bool,
+    };
+
+    fn resolveCellStyle(self: *TerminalSession, col_idx: usize, fg: c.GhosttyColorRgb, bg: c.GhosttyColorRgb) ?ResolvedCellStyle {
+        if (self.api.render_state_row_cells_select(self.row_cells, @intCast(col_idx)) != c.GHOSTTY_SUCCESS) return null;
+        var cell_fg = fg;
+        var cell_bg = bg;
+        var st = std.mem.zeroes(c.GhosttyStyle);
+        _ = self.api.render_state_row_cells_get(self.row_cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR, &cell_fg);
+        _ = self.api.render_state_row_cells_get(self.row_cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &cell_bg);
+        var bold = false;
+        var italic = false;
+        var underline = false;
+        var invisible = false;
+        if (self.api.render_state_row_cells_get(self.row_cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &st) == c.GHOSTTY_SUCCESS) {
+            bold = (st.flags & c.GHOSTTY_STYLE_FLAG_BOLD) != 0;
+            italic = (st.flags & c.GHOSTTY_STYLE_FLAG_ITALIC) != 0;
+            underline = (st.flags & c.GHOSTTY_STYLE_UNDERLINE_MASK) != 0;
+            invisible = (st.flags & c.GHOSTTY_STYLE_FLAG_INVISIBLE) != 0;
+            if ((st.flags & c.GHOSTTY_STYLE_FLAG_INVERSE) != 0) {
+                std.mem.swap(c.GhosttyColorRgb, &cell_fg, &cell_bg);
+            }
+        }
+        const out_bg = packRgb(cell_bg);
+        const raw_fg = packRgb(cell_fg);
+        const out_fg = if (invisible) out_bg else theme.ensureTerminalContrast(raw_fg, out_bg);
+        return .{
+            .fg = out_fg,
+            .bg = out_bg,
+            .bold = bold,
+            .italic = italic,
+            .underline = underline,
+            .invisible = invisible,
+        };
     }
 
     pub fn cellText(self: *const TerminalSession, cell: *const Cell) []const u8 {

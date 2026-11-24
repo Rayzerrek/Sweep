@@ -268,7 +268,7 @@ static void computeDialogBounds(RECT& outRect) {
         break;
     case SWEEP_DIALOG_SETTINGS:
         state.width = 620.0f;
-        state.height = 498.0f;
+        state.height = 520.0f;
         break;
     case SWEEP_DIALOG_CONFIRM_CLOSE:
         state.width = 440.0f;
@@ -500,6 +500,26 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 else if (id == idSetActiveLine) { state.settings.highlight_active_line = !state.settings.highlight_active_line; changed = true; }
                 else if (id == idSetCursorBlink) { state.settings.cursor_blink = !state.settings.cursor_blink; changed = true; }
                 if (changed) InvalidateRect(GetDlgItem(hwnd, id), nullptr, FALSE);
+            } else if (id == idSetTheme) {
+                const HWND combo = reinterpret_cast<HWND>(lp);
+                const int selection = static_cast<int>(SendMessageW(combo, CB_GETCURSEL, 0, 0));
+                if (code == CBN_DROPDOWN) {
+                    state.themeSelectionOnOpen = selection;
+                    InvalidateRect(combo, nullptr, FALSE);
+                } else if (code == CBN_SELENDCANCEL && state.themeSelectionOnOpen >= 0) {
+                    SendMessageW(combo, CB_SETCURSEL, state.themeSelectionOnOpen, 0);
+                } else if (code == CBN_CLOSEUP) {
+                    state.themeSelectionOnOpen = -1;
+                    InvalidateRect(combo, nullptr, FALSE);
+                } else if (selection >= 0 && (code == CBN_SELENDOK ||
+                           (code == CBN_SELCHANGE && !SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0)))) {
+                    const bool wantDark = (selection == 0);
+                    if (state.settings.dark_theme != wantDark) {
+                        state.settings.dark_theme = wantDark;
+                        changed = true;
+                    }
+                    InvalidateRect(combo, nullptr, FALSE);
+                }
             } else if (id == idSetFontFamily) {
                 const HWND combo = reinterpret_cast<HWND>(lp);
                 const int selection = static_cast<int>(SendMessageW(combo, CB_GETCURSEL, 0, 0));
@@ -574,14 +594,17 @@ bool routeDialogMessage(MSG& message) {
     const WPARAM key = message.wParam;
 
     if (state.kind == SWEEP_DIALOG_SETTINGS && keydown && (key == VK_ESCAPE || key == VK_RETURN)) {
-        if (HWND combo = GetDlgItem(state.window, idSetFontFamily)) {
-            if (SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0)) {
-                COMBOBOXINFO info = {};
-                info.cbSize = sizeof(info);
-                if (forDialog || (GetComboBoxInfo(combo, &info) && message.hwnd == info.hwndList)) {
-                    // Let the native combo commit or roll back and close its own list first.
-                    SendMessageW(combo, WM_KEYDOWN, key, message.lParam);
-                    return true;
+        const int comboIds[] = { idSetTheme, idSetFontFamily };
+        for (const int comboId : comboIds) {
+            if (HWND combo = GetDlgItem(state.window, comboId)) {
+                if (SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0)) {
+                    COMBOBOXINFO info = {};
+                    info.cbSize = sizeof(info);
+                    if (forDialog || (GetComboBoxInfo(combo, &info) && message.hwnd == info.hwndList)) {
+                        // Let the native combo commit or roll back and close its own list first.
+                        SendMessageW(combo, WM_KEYDOWN, key, message.lParam);
+                        return true;
+                    }
                 }
             }
         }
@@ -732,6 +755,7 @@ extern "C" int sweep_dialog_open(SweepDialogRequest req) {
     state.kind = req.kind;
     state.selected = req.selected;
     state.hoveredListIndex = -1;
+    state.themeSelectionOnOpen = -1;
     state.fontSelectionOnOpen = -1;
     state.palette = req.palette;
     state.settings = req.settings;
@@ -840,6 +864,17 @@ extern "C" void sweep_dialog_update_match_status(uint32_t current, uint32_t tota
     if (total == 0) wcscpy(buf, L"No results");
     else swprintf(buf, ARRAYSIZE(buf), L"%u of %u", current, total);
     SetWindowTextW(badge, buf);
+}
+
+extern "C" void sweep_dialog_set_palette(SweepChromePalette palette) {
+    using namespace sweep::dialog;
+    if (memcmp(&state.palette, &palette, sizeof(palette)) == 0) return;
+    state.palette = palette;
+    if (!state.active || !IsWindow(state.window)) return;
+    (void)rebuildGdiResources();
+    applyWindowDecor(state.window);
+    refreshDialogThemes();
+    RedrawWindow(state.window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME);
 }
 
 extern "C" void sweep_dialog_close(void) {

@@ -172,6 +172,7 @@ pub const Diagnostic = struct {
     end: usize,
     line: u32,
     severity: u8,
+    source: []const u8 = "",
     message: []const u8,
 };
 
@@ -1137,6 +1138,15 @@ pub const Manager = struct {
         }
     }
 
+    fn diagnosticFallbackSource(self: *const Manager, token: u32, buf: *[32]u8) []const u8 {
+        const session = self.findSessionConst(token) orelse return "";
+        if (!builtin.is_test) {
+            const n = lspServerName(session.handle, buf);
+            if (n > 0) return buf[0..@min(n, buf.len)];
+        }
+        return session.kind.shortLabel();
+    }
+
     fn handleDiagnostics(self: *Manager, gpa: Allocator, tmp: Allocator, token: u32, params: []const u8, active_doc: ?*Document) bool {
         const fields = objectFields(tmp, params, struct { uri: ?[]const u8 = null, diagnostics: ?[]const u8 = null }) catch return false;
         const uri = optionalString(tmp, fields.uri, 4096) orelse return false;
@@ -1148,6 +1158,9 @@ pub const Manager = struct {
         opened.diagnostics.clearRetainingCapacity();
         opened.error_count = 0;
         opened.warning_count = 0;
+
+        var fallback_buf: [32]u8 = undefined;
+        const fallback_source = self.diagnosticFallbackSource(token, &fallback_buf);
 
         const arena = opened.diag_arena.?.allocator();
         var json = Json.init(tmp, diags_raw);
@@ -1164,6 +1177,7 @@ pub const Manager = struct {
             const df = objectFields(tmp, raw, struct {
                 range: ?[]const u8 = null,
                 severity: ?[]const u8 = null,
+                source: ?[]const u8 = null,
                 message: ?[]const u8 = null,
             }) catch continue;
             const range_wire = parseRange(tmp, df.range orelse continue) catch continue orelse continue;
@@ -1171,13 +1185,18 @@ pub const Manager = struct {
             const msg_raw = optionalString(tmp, df.message, 512) orelse continue;
             const msg_clean = cleanDetail(msg_raw);
             if (msg_clean.len == 0) continue;
+            const src_raw = optionalString(tmp, df.source, 64) orelse "";
+            const src_clean = cleanDetail(src_raw);
+            const src_effective = if (src_clean.len > 0) src_clean else fallback_source;
             const sev: u8 = @intCast(@min(optionalUInt(df.severity) orelse 1, 4));
             const owned_msg = arena.dupe(u8, msg_clean) catch break;
+            const owned_src = if (src_effective.len > 0) (arena.dupe(u8, src_effective) catch break) else "";
             opened.diagnostics.append(gpa, .{
                 .start = br.start,
                 .end = br.end,
                 .line = @intCast(range_wire.start.line),
                 .severity = sev,
+                .source = owned_src,
                 .message = owned_msg,
             }) catch break;
             if (sev == 1) opened.error_count +|= 1 else if (sev == 2) opened.warning_count +|= 1;
@@ -3008,4 +3027,46 @@ test "LSP URI decoding, diagnostics shifting, signature help, and definition par
     try std.testing.expectEqualStrings("C:\\proj\\other.zig", def.path);
     try std.testing.expectEqual(@as(usize, 9), def.line);
     try std.testing.expectEqual(@as(usize, 4), def.character);
+}
+
+test "LSP diagnostics preserve explicit source and fall back to server label" {
+    const allocator = std.testing.allocator;
+    var doc = try Document.initFromFileBytes(allocator, 1, "C:\\proj\\main.zig", "const x = foo + bar;\n");
+    defer doc.deinit(allocator);
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+
+    var mgr: Manager = .{};
+    defer mgr.deinit(allocator);
+    try mgr.sessions.append(allocator, .{
+        .kind = .zig,
+        .token = 7,
+        .handle = undefined,
+        .root = try allocator.dupe(u8, "C:\\proj"),
+        .root_uri = try allocator.dupe(u8, "file:///C:/proj"),
+    });
+    const opened = try allocator.create(OpenDoc);
+    opened.* = .{
+        .doc = &doc,
+        .token = 7,
+        .uri = try allocator.dupe(u8, "file:///C:/proj/main.zig"),
+        .path_lower = try allocator.dupe(u8, "c:\\proj\\main.zig"),
+        .workspace = null,
+        .language_id = "zig",
+        .gpa = allocator,
+    };
+    try mgr.docs.append(allocator, opened);
+
+    const params =
+        \\{"uri":"file:///C:/proj/main.zig","diagnostics":[{"range":{"start":{"line":0,"character":10},"end":{"line":0,"character":13}},"severity":1,"source":"zig-lint","message":"undeclared identifier"},{"range":{"start":{"line":0,"character":16},"end":{"line":0,"character":19}},"severity":2,"message":"unused variable"}]}
+    ;
+    try std.testing.expect(mgr.handleDiagnostics(allocator, scratch.allocator(), 7, params, &doc));
+    const diags = mgr.diagnosticsFor(&doc);
+    try std.testing.expectEqual(@as(usize, 2), diags.len);
+    try std.testing.expectEqualStrings("zig-lint", diags[0].source);
+    try std.testing.expectEqualStrings("zls", diags[1].source);
+    mgr.sessions.items[0].caps.deinit(allocator);
+    allocator.free(mgr.sessions.items[0].root);
+    allocator.free(mgr.sessions.items[0].root_uri);
+    mgr.sessions.clearRetainingCapacity();
 }

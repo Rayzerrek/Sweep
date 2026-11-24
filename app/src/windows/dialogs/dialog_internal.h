@@ -22,6 +22,7 @@ constexpr int idMatchBadge = 113;
 constexpr int idPageEditor = 130;
 constexpr int idPageTerminal = 132;
 
+constexpr int idSetTheme = 139;
 constexpr int idSetFontFamily = 140;
 constexpr int idSetEdFontSize = 141;
 constexpr int idSetTabSize = 142;
@@ -79,6 +80,7 @@ struct DialogState {
     size_t visibleCount = 0;
 
     int settingsPage = 0; // 0=Editor, 1=Terminal
+    int themeSelectionOnOpen = -1;
     int fontSelectionOnOpen = -1;
     int hoveredListIndex = -1;
     bool active = false;
@@ -118,6 +120,7 @@ bool createDialogControls();
 void layoutDialogControls();
 void refreshDialogControlMetrics();
 void refreshSettingsVisibility();
+void refreshDialogThemes();
 void populateDialogList(uint32_t selectedVal);
 bool navigateListFromEdit(HWND list, WPARAM key);
 

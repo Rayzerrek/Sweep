@@ -7,6 +7,7 @@ pub const lsp_search_paths_capacity = 4096;
 
 pub const Config = struct {
     editor: Settings = .{},
+    theme_set: bool = false,
     tab_size_set: bool = false,
     restore_session: bool = true,
     lsp_enabled: bool = true,
@@ -55,7 +56,7 @@ fn evaluateWithAllocator(gpa: std.mem.Allocator, source: []const u8) !Config {
         switch (std.meta.stringToEnum(enum { restore_session, lsp, editor, terminal }, key) orelse continue) {
             .restore_session => config.restore_session = try readBool(state),
             .lsp => try readLsp(state, &config),
-            .editor => try readEditor(state, &config.editor, &config.tab_size_set),
+            .editor => try readEditor(state, &config.editor, &config.theme_set, &config.tab_size_set),
             .terminal => try readTerminal(state, gpa, &config.custom_shells),
         }
     }
@@ -178,7 +179,7 @@ fn readShellProfile(state: *State) !custom_shell.Profile {
     return profile;
 }
 
-fn readEditor(state: *State, editor: *Settings, tab_size_set: *bool) !void {
+fn readEditor(state: *State, editor: *Settings, theme_set: *bool, tab_size_set: *bool) !void {
     if (lua.lua_type(state, -1) != lua.LUA_TTABLE) return error.InvalidConfigValue;
     var fields = FieldIterator.init(state);
     while (fields.next()) |key| {
@@ -187,6 +188,7 @@ fn readEditor(state: *State, editor: *Settings, tab_size_set: *bool) !void {
                 if (lua.lua_type(state, -1) != lua.LUA_TSTRING) return error.InvalidConfigValue;
                 editor.theme = std.meta.stringToEnum(@TypeOf(editor.theme), readString(state, -1)) orelse
                     return error.InvalidConfigValue;
+                theme_set.* = true;
             },
             .font_family => {
                 if (lua.lua_type(state, -1) != lua.LUA_TSTRING) return error.InvalidConfigValue;

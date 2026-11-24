@@ -50,6 +50,10 @@ pub const CommandId = enum(u32) {
     toggle_line_ending = 52,
     open_terminal_profile = 53,
     select_default_terminal_profile = 54,
+    kill_terminal = 55,
+    toggle_theme = 56,
+    theme_dark = 57,
+    theme_light = 58,
 };
 
 pub const CommandDef = struct {
@@ -72,6 +76,7 @@ pub const catalog = [_]CommandDef{
     .{ .id = .toggle_sidebar, .label = "View: Toggle Sidebar", .shortcut = "Ctrl+B" },
     .{ .id = .toggle_terminal, .label = "Terminal: Toggle Integrated Terminal", .shortcut = "Ctrl+`" },
     .{ .id = .split_terminal, .label = "Terminal: New Terminal Split", .shortcut = "Ctrl+Shift+`" },
+    .{ .id = .kill_terminal, .label = "Terminal: Kill Terminal Session", .shortcut = "Ctrl+Shift+Q" },
     .{ .id = .open_terminal_profile, .label = "Terminal: New Terminal with Profile...", .shortcut = "" },
     .{ .id = .select_default_terminal_profile, .label = "Terminal: Select Default Profile...", .shortcut = "" },
     .{ .id = .split_editor_right, .label = "View: Split Editor Right", .shortcut = "Ctrl+\\" },
@@ -81,6 +86,9 @@ pub const catalog = [_]CommandDef{
     .{ .id = .next_tab, .label = "View: Next Tab", .shortcut = "Ctrl+Tab" },
     .{ .id = .prev_tab, .label = "View: Previous Tab", .shortcut = "Ctrl+Shift+Tab" },
     .{ .id = .open_settings, .label = "Preferences: Settings...", .shortcut = "Ctrl+," },
+    .{ .id = .toggle_theme, .label = "Preferences: Toggle Color Theme", .shortcut = "" },
+    .{ .id = .theme_dark, .label = "Preferences: Color Theme — Dark (Sweep Graphite)", .shortcut = "" },
+    .{ .id = .theme_light, .label = "Preferences: Color Theme — Light (Sweep Paper)", .shortcut = "" },
     .{ .id = .toggle_line_numbers, .label = "View: Toggle Line Numbers", .shortcut = "" },
     .{ .id = .toggle_cursor_blink, .label = "View: Toggle Cursor Blink", .shortcut = "" },
     .{ .id = .select_next_occurrence, .label = "Selection: Add Next Occurrence", .shortcut = "Ctrl+D" },

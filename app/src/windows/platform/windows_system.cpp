@@ -601,3 +601,20 @@ extern "C" bool sweep_save_file_dialog(const uint8_t* default_name, size_t defau
     CoTaskMemFree(path);
     return ok;
 }
+
+extern "C" int sweep_theme_preference(void) {
+    wchar_t value[16] = {};
+    DWORD bytes = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Sweep", L"Theme", RRF_RT_REG_SZ, nullptr, value, &bytes) != ERROR_SUCCESS) {
+        return -1;
+    }
+    if (_wcsicmp(value, L"dark") == 0) return 0;
+    if (_wcsicmp(value, L"light") == 0) return 1;
+    return -1;
+}
+
+extern "C" bool sweep_set_theme_preference(bool is_dark) {
+    const wchar_t* value = is_dark ? L"dark" : L"light";
+    const DWORD bytes = static_cast<DWORD>((wcslen(value) + 1) * sizeof(wchar_t));
+    return RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Sweep", L"Theme", REG_SZ, value, bytes) == ERROR_SUCCESS;
+}

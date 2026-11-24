@@ -424,11 +424,40 @@ fn drawDocCard(db: Rect, item: lsp_mod.Item, bg: u32, border: u32, cp: theme.Chr
         }
     }
     if (item.documentation.len > 0) {
-        drawWrappedSmallLines(db.x + 10.0, cy, inner_w, db.y + db.height - 8.0, item.documentation, cp.text_muted, alpha);
+        _ = drawWrappedSmallLines(db.x + 10.0, cy, inner_w, db.y + db.height - 8.0, item.documentation, cp.text_muted, alpha);
     }
 }
 
-fn drawWrappedSmallLines(x: f32, start_y: f32, max_w: f32, max_y: f32, text: []const u8, rgb: u32, alpha: u8) void {
+fn countWrappedSmallLines(text: []const u8, max_w: f32) usize {
+    const approx_chars: usize = @max(@as(usize, @intFromFloat(@floor(max_w / 6.3))), 16);
+    var count: usize = 0;
+    var lines_it = std.mem.splitScalar(u8, text, '\n');
+    while (lines_it.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, " \t\r");
+        if (line.len == 0) {
+            count += 1;
+            continue;
+        }
+        var off: usize = 0;
+        while (off < line.len) {
+            var end = @min(off + approx_chars, line.len);
+            if (end < line.len) {
+                while (end > off and (line[end] & 0xC0) == 0x80) end -= 1;
+                if (std.mem.lastIndexOfScalar(u8, line[off..end], ' ')) |sp_idx| {
+                    if (sp_idx > approx_chars / 3) end = off + sp_idx;
+                }
+                if (end == off) end = @min(off + approx_chars, line.len);
+            }
+            const part = std.mem.trimStart(u8, line[off..end], " ");
+            if (part.len > 0) count += 1;
+            off = end;
+            while (off < line.len and line[off] == ' ') off += 1;
+        }
+    }
+    return @max(count, 1);
+}
+
+fn drawWrappedSmallLines(x: f32, start_y: f32, max_w: f32, max_y: f32, text: []const u8, rgb: u32, alpha: u8) f32 {
     var y = start_y;
     const approx_chars: usize = @max(@as(usize, @intFromFloat(@floor(max_w / 6.3))), 16);
     var lines_it = std.mem.splitScalar(u8, text, '\n');
@@ -441,7 +470,7 @@ fn drawWrappedSmallLines(x: f32, start_y: f32, max_w: f32, max_y: f32, text: []c
         }
         var off: usize = 0;
         while (off < line.len) {
-            if (y + 14.0 > max_y) return;
+            if (y + 14.0 > max_y) return y;
             var end = @min(off + approx_chars, line.len);
             if (end < line.len) {
                 while (end > off and (line[end] & 0xC0) == 0x80) end -= 1;
@@ -459,6 +488,7 @@ fn drawWrappedSmallLines(x: f32, start_y: f32, max_w: f32, max_y: f32, text: []c
             while (off < line.len and line[off] == ' ') off += 1;
         }
     }
+    return y;
 }
 
 pub fn drawSignatureHelp(
@@ -645,6 +675,15 @@ fn drawSquiggle(x: f32, y: f32, width: f32, col: u32) void {
     }
 }
 
+fn diagSeverityLabel(severity: u8) []const u8 {
+    return switch (severity) {
+        1 => "Error",
+        2 => "Warning",
+        3 => "Info",
+        else => "Hint",
+    };
+}
+
 pub fn drawHoverPopover(
     hover_opt: ?lsp_mod.HoverInfo,
     diags: []const lsp_mod.Diagnostic,
@@ -659,14 +698,16 @@ pub fn drawHoverPopover(
     cp: theme.ChromePalette,
 ) ?Rect {
     const off = hover_offset orelse (if (hover_opt) |hi| hi.offset else return null);
-    var matching_diag: ?lsp_mod.Diagnostic = null;
+    var matching_diags: [3]lsp_mod.Diagnostic = undefined;
+    var matching_count: usize = 0;
     for (diags) |d| {
         if (off >= d.start and off <= @max(d.end, d.start + 1)) {
-            matching_diag = d;
-            break;
+            matching_diags[matching_count] = d;
+            matching_count += 1;
+            if (matching_count == matching_diags.len) break;
         }
     }
-    if (matching_diag == null and hover_opt == null) return null;
+    if (matching_count == 0 and hover_opt == null) return null;
 
     const lc = doc.table.offsetToLineCol(off);
     const line_r = doc.table.lineRange(lc.line);
@@ -681,24 +722,35 @@ pub fn drawHoverPopover(
     if (line_bottom <= vp.y or line_top >= vp.y + vp.height) return null;
 
     var w: f32 = 240.0;
-    var h: f32 = 16.0;
-    if (matching_diag) |d| {
-        w = @max(w, @min(platform.measureTextUi(d.message, 4) + 34.0, 440.0));
-        h += 24.0;
+    for (matching_diags[0..matching_count]) |d| {
+        const sev_w = platform.measureTextUi(diagSeverityLabel(d.severity), 5);
+        const src_w: f32 = if (d.source.len > 0) platform.measureTextUi(d.source, 4) + 18.0 else 0.0;
+        w = @max(w, 34.0 + sev_w + src_w);
+        w = @max(w, @min(platform.measureTextUi(d.message, 4) + 28.0, 460.0));
     }
     if (hover_opt) |hv| {
-        var lines: usize = 1;
         var max_line_len: usize = 0;
         var it = std.mem.splitScalar(u8, hv.text, '\n');
         while (it.next()) |ln| {
-            lines += 1 + ln.len / 56;
             max_line_len = @max(max_line_len, ln.len);
         }
         w = @max(w, @min(@as(f32, @floatFromInt(@min(max_line_len, 60))) * 7.2 + 24.0, 460.0));
-        h += @as(f32, @floatFromInt(@min(lines, 10))) * 16.0;
     }
     w = @min(w, @max(vp.width - 16.0, 140.0));
-    h = std.math.clamp(h, 34.0, @min(220.0, @max(vp.height - 16.0, 40.0)));
+
+    const inner_w = @max(w - 20.0, 20.0);
+    var h: f32 = 14.0;
+    for (matching_diags[0..matching_count], 0..) |d, idx| {
+        if (idx > 0) h += 6.0;
+        const msg_lines = @min(countWrappedSmallLines(d.message, inner_w), 5);
+        h += 18.0 + @as(f32, @floatFromInt(msg_lines)) * 15.5;
+    }
+    if (hover_opt) |hv| {
+        if (matching_count > 0) h += 6.0;
+        const hv_lines = @min(countWrappedSmallLines(hv.text, inner_w), 10);
+        h += @as(f32, @floatFromInt(hv_lines)) * 15.5;
+    }
+    h = std.math.clamp(h, 36.0, @min(260.0, @max(vp.height - 16.0, 40.0)));
 
     const open_below = (line_top - vp.y) < h + 8.0;
     const x = std.math.clamp(anchor_x - 16.0, code_x, @max(code_x, vp.x + vp.width - w - 8.0));
@@ -717,17 +769,36 @@ pub fn drawHoverPopover(
     defer platform.popClip();
 
     var cy = y + 8.0;
-    if (matching_diag) |d| {
+    const max_y = y + h - 6.0;
+    for (matching_diags[0..matching_count], 0..) |d, idx| {
+        if (cy + 16.0 > max_y) break;
+        if (idx > 0) {
+            platform.drawLine(x + 10.0, cy, x + w - 10.0, cy, 1.0, false, cp.border, 110);
+            cy += 5.0;
+        }
+        const sev_label = diagSeverityLabel(d.severity);
+        const sev_w = platform.measureTextUi(sev_label, 5);
         platform.drawEllipse(x + 14.0, cy + 7.5, 3.0, 3.0, 0, diagColor(d.severity, cp), 255);
-        platform.drawTextUi(x + 23.0, cy, w - 33.0, 16.0, d.message, 4, cp.text_primary, 255);
-        cy += 20.0;
-        if (hover_opt != null) {
+        platform.drawTextUi(x + 22.0, cy, @min(sev_w + 4.0, inner_w - 12.0), 16.0, sev_label, 5, cp.text_muted, 240);
+        if (d.source.len > 0) {
+            const pill_x = x + 22.0 + sev_w + 8.0;
+            const avail_pill = x + w - 10.0 - pill_x;
+            if (avail_pill > 20.0) {
+                const pill_w = @min(platform.measureTextUi(d.source, 4) + 10.0, avail_pill);
+                platform.drawRoundedRect(pill_x, cy, pill_w, 15.0, 3.5, 0, theme.mix(bg, cp.text_primary, 0.10), 255);
+                platform.drawTextUi(pill_x + 5.0, cy - 0.5, @max(pill_w - 10.0, 4.0), 16.0, d.source, 4, cp.text_muted, 235);
+            }
+        }
+        cy += 18.0;
+        cy = drawWrappedSmallLines(x + 10.0, cy, inner_w, max_y, d.message, cp.text_primary, 255);
+    }
+    if (hover_opt) |hv| {
+        if (matching_count > 0 and cy + 18.0 <= max_y) {
+            cy += 2.0;
             platform.drawLine(x + 10.0, cy, x + w - 10.0, cy, 1.0, false, cp.border, 140);
             cy += 5.0;
         }
-    }
-    if (hover_opt) |hv| {
-        drawWrappedSmallLines(x + 10.0, cy, w - 20.0, y + h - 8.0, hv.text, cp.text_muted, 245);
+        _ = drawWrappedSmallLines(x + 10.0, cy, inner_w, max_y, hv.text, cp.text_muted, 245);
     }
     return .{ .x = x, .y = y, .width = w, .height = h };
 }
