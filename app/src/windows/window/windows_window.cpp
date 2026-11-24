@@ -1,6 +1,7 @@
 #include "sweep_platform.h"
 #include "windows_renderer.h"
 #include "windows_dialog.h"
+#include "windows_pty.h"
 #include <windows.h>
 #include <windowsx.h>
 #include <dwmapi.h>
@@ -37,13 +38,6 @@
 #define DWMWCP_ROUND 2
 #endif
 
-#ifndef WM_APP_PTY_OUTPUT
-#define WM_APP_PTY_OUTPUT (WM_APP + 1)
-#define WM_APP_PTY_EXITED (WM_APP + 2)
-#endif
-
-bool sweep_pty_borrow_output_internal(uint32_t token, const uint8_t** bytes, size_t* len);
-void sweep_pty_ack_output_internal(uint32_t token);
 bool sweep_lsp_drain_output_internal(const SweepWindowCallbacks& callbacks);
 void sweep_lsp_detach_window_internal(HWND hwnd);
 
@@ -711,6 +705,13 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (sweep_pty_borrow_output_internal(token, &bytes, &len)) {
             if (gCallbacks.pty_output) gCallbacks.pty_output(gCallbacks.context, token, bytes, len);
             sweep_pty_ack_output_internal(token);
+        }
+        return 0;
+    }
+    case WM_APP_PTY_STARTED: {
+        const uint32_t token = static_cast<uint32_t>(wp);
+        if (sweep_pty_finish_start_internal(token) && gCallbacks.pty_started) {
+            gCallbacks.pty_started(gCallbacks.context, token, static_cast<uint32_t>(lp));
         }
         return 0;
     }

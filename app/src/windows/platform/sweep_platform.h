@@ -132,6 +132,7 @@ typedef struct {
     void (*cancel_input)(void* ctx);
     void (*drop_file)(void* ctx, const uint8_t* path_utf8, size_t len);
     void (*pty_output)(void* ctx, uint32_t token, const uint8_t* bytes, size_t len);
+    void (*pty_started)(void* ctx, uint32_t token, uint32_t error_code);
     void (*pty_exited)(void* ctx, uint32_t token, uint32_t exit_code);
     void (*tick)(void* ctx);
     void (*cursor_wake)(void* ctx);
@@ -242,6 +243,7 @@ uint32_t sweep_shell_default(uint8_t* custom_name, size_t* custom_len);
 bool sweep_shell_set_default(uint32_t profile, SweepText custom_name);
 
 // ConPTY integrated terminal backend
+// Queues a launch on a worker. The window receives pty_started with zero on success.
 int sweep_pty_open(uint32_t token, uint16_t cols, uint16_t rows, uint32_t profile,
                    SweepText custom_executable, SweepText custom_args,
                    const uint8_t* cwd_utf8, size_t cwd_len, SweepPty** out_pty);

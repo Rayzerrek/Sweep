@@ -25,8 +25,16 @@ pub const CursorInfo = struct {
     style: u32 = 0, // 0=bar, 1=block, 2=underline, 3=hollow
 };
 
+pub const Grid = struct {
+    cols: u16,
+    rows: u16,
+    cell_w_px: u32,
+    cell_h_px: u32,
+};
+
 pub const TerminalSession = struct {
     id: u32,
+    pane_id: u32,
     token: u32,
     api: *const ghostty.Api,
     handle: std.meta.Child(c.GhosttyTerminal),
@@ -36,8 +44,8 @@ pub const TerminalSession = struct {
     key_encoder: std.meta.Child(c.GhosttyKeyEncoder),
     key_event: std.meta.Child(c.GhosttyKeyEvent),
     pty: ?*platform.Pty,
-    cols: u16,
-    rows: u16,
+    grid: Grid,
+    starting: bool,
     exited: bool,
     exit_code: u32,
     cells: std.ArrayList(Cell),
@@ -50,21 +58,20 @@ pub const TerminalSession = struct {
 
     pub fn init(
         id: u32,
+        pane_id: u32,
         token: u32,
         api: *const ghostty.Api,
-        cols: u16,
-        rows: u16,
+        grid: Grid,
         profile: Profile,
         cwd: ?[]const u8,
         active_theme: theme.Theme,
     ) !TerminalSession {
-        const safe_cols = @max(cols, 2);
-        const safe_rows = @max(rows, 1);
-
         var term_handle: c.GhosttyTerminal = null;
-        try check(api.terminal_new(null, &term_handle, safe_cols, safe_rows));
+        try check(api.terminal_new(null, &term_handle, grid.cols, grid.rows));
         const handle = term_handle orelse return error.TerminalNullHandle;
         errdefer api.terminal_free(handle);
+        // Equal dimensions do not reflow cells; this initializes pixel size reports.
+        try check(api.terminal_resize(handle, grid.cols, grid.rows, grid.cell_w_px, grid.cell_h_px));
 
         var rs: c.GhosttyRenderState = null;
         try check(api.render_state_new(null, &rs));
@@ -95,14 +102,20 @@ pub const TerminalSession = struct {
         const cwd_bytes: [*c]const u8 = if (cwd) |d| (if (d.len > 0) d.ptr else null) else null;
         const cwd_len: usize = if (cwd) |d| d.len else 0;
         const open_err = switch (profile) {
-            .builtin => |builtin| platform.c.sweep_pty_open(token, safe_cols, safe_rows, @backingInt(builtin), platform.text(""), platform.text(""), cwd_bytes, cwd_len, &pty_ptr),
-            .custom => |shell| platform.c.sweep_pty_open(token, safe_cols, safe_rows, platform.c.SWEEP_SHELL_AUTO, platform.text(shell.executable), platform.text(shell.args), cwd_bytes, cwd_len, &pty_ptr),
+            .builtin => |builtin| platform.c.sweep_pty_open(token, grid.cols, grid.rows, @backingInt(builtin), platform.text(""), platform.text(""), cwd_bytes, cwd_len, &pty_ptr),
+            .custom => |shell| platform.c.sweep_pty_open(token, grid.cols, grid.rows, platform.c.SWEEP_SHELL_AUTO, platform.text(shell.executable), platform.text(shell.args), cwd_bytes, cwd_len, &pty_ptr),
         };
         if (open_err != 0) return error.PtyOpenFailed;
         errdefer if (pty_ptr) |p| platform.c.sweep_pty_close(p);
+        // ConPTY asks for device attributes during startup. Route all VT replies
+        // back to the input pipe, not just keystrokes.
+        try check(api.terminal_set(handle, c.GHOSTTY_TERMINAL_OPT_USERDATA, pty_ptr));
+        const write_pty: c.GhosttyTerminalWritePtyFn = &onWritePty;
+        try check(api.terminal_set(handle, c.GHOSTTY_TERMINAL_OPT_WRITE_PTY, @ptrCast(write_pty.?)));
 
         var sess = TerminalSession{
             .id = id,
+            .pane_id = pane_id,
             .token = token,
             .api = api,
             .handle = handle,
@@ -112,8 +125,8 @@ pub const TerminalSession = struct {
             .key_encoder = key_encoder,
             .key_event = key_event,
             .pty = pty_ptr,
-            .cols = safe_cols,
-            .rows = safe_rows,
+            .grid = grid,
+            .starting = true,
             .exited = false,
             .exit_code = 0,
             .cells = .empty,
@@ -126,6 +139,11 @@ pub const TerminalSession = struct {
         };
         sess.applyTheme(active_theme);
         return sess;
+    }
+
+    fn onWritePty(_: c.GhosttyTerminal, userdata: ?*anyopaque, bytes: [*c]const u8, len: usize) callconv(.c) void {
+        const pty: *platform.Pty = @ptrCast(userdata orelse return);
+        _ = platform.c.sweep_pty_write(pty, bytes, len);
     }
 
     pub fn deinit(self: *TerminalSession, gpa: std.mem.Allocator) void {
@@ -159,15 +177,13 @@ pub const TerminalSession = struct {
         self.dirty = true;
     }
 
-    pub fn resize(self: *TerminalSession, cols: u16, rows: u16, cell_w_px: u32, cell_h_px: u32) void {
-        const sc = @max(cols, 2);
-        const sr = @max(rows, 1);
-        if (sc == self.cols and sr == self.rows) return;
-        self.cols = sc;
-        self.rows = sr;
-        _ = self.api.terminal_resize(self.handle, sc, sr, @max(1, cell_w_px), @max(1, cell_h_px));
-        if (self.pty) |p| {
-            _ = platform.c.sweep_pty_resize(p, sc, sr);
+    pub fn resize(self: *TerminalSession, grid: Grid) void {
+        if (std.meta.eql(self.grid, grid)) return;
+        const size_changed = self.grid.cols != grid.cols or self.grid.rows != grid.rows;
+        if (self.api.terminal_resize(self.handle, grid.cols, grid.rows, grid.cell_w_px, grid.cell_h_px) != c.GHOSTTY_SUCCESS) return;
+        self.grid = grid;
+        if (size_changed) {
+            if (self.pty) |pty| _ = platform.c.sweep_pty_resize(pty, grid.cols, grid.rows);
         }
         self.dirty = true;
     }

@@ -1,16 +1,12 @@
 #include "sweep_platform.h"
 #include "windows_conpty.h"
-#include <windows.h>
+#include "windows_pty.h"
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 
 HWND sweep_native_window();
-
-#ifndef WM_APP_PTY_OUTPUT
-#define WM_APP_PTY_OUTPUT (WM_APP + 1)
-#define WM_APP_PTY_EXITED (WM_APP + 2)
-#endif
 
 namespace {
 
@@ -159,20 +155,21 @@ struct InputRing {
     bool push(const uint8_t* bytes, size_t len) {
         if (len == 0) return true;
         if (len > sizeof(data) - count) return false;
-        for (size_t i = 0; i < len; ++i) {
-            data[tail] = bytes[i];
-            tail = (tail + 1) % sizeof(data);
-        }
+        const size_t first = len < sizeof(data) - tail ? len : sizeof(data) - tail;
+        memcpy(data + tail, bytes, first);
+        if (first != len) memcpy(data, bytes + first, len - first);
+        tail = (tail + len) % sizeof(data);
         count += len;
         return true;
     }
 
     size_t pop(uint8_t* out, size_t max_len) {
         size_t take = count < max_len ? count : max_len;
-        for (size_t i = 0; i < take; ++i) {
-            out[i] = data[head];
-            head = (head + 1) % sizeof(data);
-        }
+        if (take == 0) return 0;
+        const size_t first = take < sizeof(data) - head ? take : sizeof(data) - head;
+        memcpy(out, data + head, first);
+        if (first != take) memcpy(out + first, data, take - first);
+        head = (head + take) % sizeof(data);
         count -= take;
         return take;
     }
@@ -186,13 +183,15 @@ struct SweepPty {
     HANDLE output;
     HANDLE process;
     HANDLE job;
+    HANDLE launcher;
     HANDLE reader;
     HANDLE writer;
     HANDLE exitWatcher;
     HANDLE outputConsumed;
     HANDLE inputReady;
     HPCON console;
-    SweepConptyApi conpty;
+    COORD initialSize;
+    COORD desiredSize; // Protected by inputLock; only the writer resizes the console.
     CRITICAL_SECTION inputLock;
     InputRing inputQueue;
     uint8_t outputBuffer[65536];
@@ -201,12 +200,30 @@ struct SweepPty {
     volatile LONG outputPending;
 };
 
+struct PtyLaunch {
+    SweepPty* pty;
+    const wchar_t* executable;
+    wchar_t customPath[shellPathCapacity];
+    wchar_t command[shellPathCapacity * 2 + 3];
+    wchar_t cwd[4096];
+};
+
+// All PTYs share the same process-lifetime ConPTY module and entry points.
+static SweepConptyApi conpty;
+static INIT_ONCE conptyOnce = INIT_ONCE_STATIC_INIT;
+static DWORD conptyError;
+
+static BOOL CALLBACK loadConpty(PINIT_ONCE, void*, void**) {
+    conptyError = conpty.load();
+    return TRUE;
+}
+
 static SweepPty* sessions = nullptr;
 static SRWLOCK closingLock = SRWLOCK_INIT;
 static CONDITION_VARIABLE closingChanged = CONDITION_VARIABLE_INIT;
 static SweepPty* closingHead = nullptr;
 static SweepPty* closingTail = nullptr;
-static HANDLE reapers[2] = {};
+static constexpr size_t maxReapers = 2;
 static size_t closingRunning = 0;
 static size_t closingCount = 0;
 
@@ -236,17 +253,26 @@ static DWORD WINAPI readPtyOutput(void* ctx) {
 static DWORD WINAPI writePtyInput(void* ctx) {
     auto* s = static_cast<SweepPty*>(ctx);
     uint8_t block[32768];
+    COORD applied = s->initialSize;
     for (;;) {
         if (InterlockedCompareExchange(&s->stopping, 0, 0)) return 0;
         EnterCriticalSection(&s->inputLock);
-        size_t len = s->inputQueue.pop(block, sizeof(block));
+        const size_t len = s->inputQueue.pop(block, sizeof(block));
+        const COORD desired = s->desiredSize;
         LeaveCriticalSection(&s->inputLock);
-        if (len == 0) {
-            WaitForSingleObject(s->inputReady, INFINITE);
+        for (size_t offset = 0; offset < len;) {
+            DWORD written = 0;
+            if (!WriteFile(s->input, block + offset, static_cast<DWORD>(len - offset), &written, nullptr) || written == 0) return 0;
+            offset += written;
+        }
+        if (applied.X != desired.X || applied.Y != desired.Y) {
+            conpty.resize(s->console, desired);
+            applied = desired;
             continue;
         }
-        DWORD written = 0;
-        if (!WriteFile(s->input, block, static_cast<DWORD>(len), &written, nullptr)) return 0;
+        if (len != 0) continue;
+        // The auto-reset event also covers input or resize queued just before the wait.
+        WaitForSingleObject(s->inputReady, INFINITE);
     }
 }
 
@@ -272,23 +298,22 @@ static void joinPipeWorker(HANDLE thread) {
 
 static void destroyDetachedPty(SweepPty* s) {
     if (!s) return;
+    if (s->launcher) {
+        WaitForSingleObject(s->launcher, INFINITE);
+        CloseHandle(s->launcher);
+    }
     if (s->outputConsumed) SetEvent(s->outputConsumed);
     if (s->inputReady) SetEvent(s->inputReady);
 
-    if (s->console) {
-        if (s->job) TerminateJobObject(s->job, 0);
-        if (s->process) TerminateProcess(s->process, 0);
-        s->conpty.close(s->console);
-        s->console = nullptr;
-    }
-
-    if (s->input) { CloseHandle(s->input); s->input = nullptr; }
-    if (s->output) { CloseHandle(s->output); s->output = nullptr; }
-
-    joinPipeWorker(s->reader);
+    if (s->job) TerminateJobObject(s->job, 0);
+    if (s->process) TerminateProcess(s->process, 0);
     joinPipeWorker(s->writer);
+    if (s->console) conpty.close(s->console);
+    joinPipeWorker(s->reader);
+    if (s->input) CloseHandle(s->input);
+    if (s->output) CloseHandle(s->output);
     if (s->exitWatcher) {
-        WaitForSingleObject(s->exitWatcher, 2000);
+        WaitForSingleObject(s->exitWatcher, INFINITE);
         CloseHandle(s->exitWatcher);
     }
     if (s->process) CloseHandle(s->process);
@@ -296,7 +321,6 @@ static void destroyDetachedPty(SweepPty* s) {
     if (s->outputConsumed) CloseHandle(s->outputConsumed);
     if (s->inputReady) CloseHandle(s->inputReady);
     DeleteCriticalSection(&s->inputLock);
-    s->conpty.unload();
     free(s);
 }
 
@@ -323,21 +347,9 @@ static DWORD WINAPI reaperWorker(void*) {
     }
 }
 
-extern "C" int sweep_pty_open(
-    uint32_t token,
-    uint16_t cols,
-    uint16_t rows,
-    uint32_t profile,
-    SweepText custom_executable,
-    SweepText custom_args,
-    const uint8_t* cwd_utf8,
-    size_t cwd_len,
-    SweepPty** out_pty
-) {
-    if (!out_pty || token == 0 || cols < 2 || rows < 1 || findSession(token)) return ERROR_INVALID_PARAMETER;
-    *out_pty = nullptr;
-
-    wchar_t customPath[shellPathCapacity];
+static DWORD prepareLaunch(PtyLaunch& request, uint32_t profile, SweepText custom_executable,
+                           SweepText custom_args, const uint8_t* cwd_utf8, size_t cwd_len) {
+    wchar_t (&customPath)[shellPathCapacity] = request.customPath;
     const wchar_t* executable;
     if (profile == SWEEP_SHELL_AUTO) {
         const int len = shellTextToWide(custom_executable, customPath, ARRAYSIZE(customPath));
@@ -349,7 +361,7 @@ extern "C" int sweep_pty_open(
         executable = shellPaths[profile];
     }
     const wchar_t* args = profile == SWEEP_SHELL_GIT_BASH ? L" --login -i" : L"";
-    wchar_t command[shellPathCapacity * 2 + 3];
+    auto& command = request.command;
     // The executable never participates in command-line parsing for image lookup.
     const int prefix = swprintf(command, ARRAYSIZE(command), L"\"%ls\"%ls", executable, args);
     if (prefix < 0) return ERROR_INVALID_PARAMETER;
@@ -360,48 +372,41 @@ extern "C" int sweep_pty_open(
         }
     }
 
-    wchar_t wcwd[4096] = {};
-    const wchar_t* cwd_ptr = nullptr;
-    if (cwd_utf8 && cwd_len > 0) {
-        int n = MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(cwd_utf8), static_cast<int>(cwd_len), wcwd, ARRAYSIZE(wcwd) - 1);
-        if (n > 0) {
-            wcwd[n] = 0;
-            cwd_ptr = wcwd;
-        }
+    request.executable = executable;
+    request.cwd[0] = L'\0';
+    if (cwd_utf8 && cwd_len > 0 && !shellTextToWide({cwd_utf8, cwd_len}, request.cwd, ARRAYSIZE(request.cwd))) {
+        return ERROR_INVALID_PARAMETER;
     }
+    return ERROR_SUCCESS;
+}
 
-    auto* s = static_cast<SweepPty*>(calloc(1, sizeof(SweepPty)));
-    if (!s) return ERROR_OUTOFMEMORY;
-    s->token = token;
-    s->window = sweep_native_window();
-    InitializeCriticalSection(&s->inputLock);
-    s->next = sessions;
-    sessions = s;
-
-    DWORD err = s->conpty.load();
+static DWORD startPty(SweepPty* s, PtyLaunch& request) {
+    if (InterlockedCompareExchange(&s->stopping, 0, 0)) return ERROR_CANCELLED;
+    if (!InitOnceExecuteOnce(&conptyOnce, loadConpty, nullptr, nullptr)) return GetLastError();
+    DWORD err = conptyError;
     HANDLE inputRead = nullptr;
     HANDLE outputWrite = nullptr;
     LPPROC_THREAD_ATTRIBUTE_LIST attrList = nullptr;
 
-    if (!err) {
-        s->outputConsumed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        s->inputReady = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (!s->outputConsumed || !s->inputReady) err = GetLastError();
-    }
+    if (InterlockedCompareExchange(&s->stopping, 0, 0)) return ERROR_CANCELLED;
     if (!err && (!CreatePipe(&inputRead, &s->input, nullptr, 0) || !CreatePipe(&s->output, &outputWrite, nullptr, sizeof(s->outputBuffer)))) {
         err = GetLastError();
     }
     if (!err) {
-        HRESULT hr = s->conpty.create(COORD{ static_cast<SHORT>(cols), static_cast<SHORT>(rows) }, inputRead, outputWrite, 0, &s->console);
+        const HRESULT hr = conpty.create(s->initialSize, inputRead, outputWrite, 0, &s->console);
         if (FAILED(hr)) err = static_cast<DWORD>(hr);
     }
     if (inputRead) CloseHandle(inputRead);
     if (outputWrite) CloseHandle(outputWrite);
 
+    if (!err && InterlockedCompareExchange(&s->stopping, 0, 0)) err = ERROR_CANCELLED;
     if (!err) {
         s->reader = CreateThread(nullptr, 0, readPtyOutput, s, 0, nullptr);
+        if (!s->reader) err = GetLastError();
+    }
+    if (!err) {
         s->writer = CreateThread(nullptr, 0, writePtyInput, s, 0, nullptr);
-        if (!s->reader || !s->writer) err = GetLastError();
+        if (!s->writer) err = GetLastError();
     }
     if (!err) {
         s->job = CreateJobObjectW(nullptr, nullptr);
@@ -418,20 +423,26 @@ extern "C" int sweep_pty_open(
         SIZE_T attrSize = 0;
         InitializeProcThreadAttributeList(nullptr, 2, 0, &attrSize);
         attrList = static_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(HeapAlloc(GetProcessHeap(), 0, attrSize));
-        if (!attrList || !InitializeProcThreadAttributeList(attrList, 2, 0, &attrSize)) {
+        if (!attrList) {
+            err = ERROR_OUTOFMEMORY;
+        } else if (!InitializeProcThreadAttributeList(attrList, 2, 0, &attrSize)) {
             err = GetLastError();
+            HeapFree(GetProcessHeap(), 0, attrList);
+            attrList = nullptr;
         } else if (!UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, s->console, sizeof(s->console), nullptr, nullptr) ||
                    !UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &s->job, sizeof(s->job), nullptr, nullptr)) {
             err = GetLastError();
         }
     }
+    if (!err && InterlockedCompareExchange(&s->stopping, 0, 0)) err = ERROR_CANCELLED;
     if (!err) {
         STARTUPINFOEXW si = {};
         si.StartupInfo.cb = sizeof(si);
         si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         si.lpAttributeList = attrList;
         PROCESS_INFORMATION pi = {};
-        if (!CreateProcessW(executable, command, nullptr, nullptr, FALSE, EXTENDED_STARTUPINFO_PRESENT, nullptr, cwd_ptr, &si.StartupInfo, &pi)) {
+        const wchar_t* cwd = request.cwd[0] ? request.cwd : nullptr;
+        if (!CreateProcessW(request.executable, request.command, nullptr, nullptr, FALSE, EXTENDED_STARTUPINFO_PRESENT, nullptr, cwd, &si.StartupInfo, &pi)) {
             err = GetLastError();
         } else {
             s->process = pi.hProcess;
@@ -446,10 +457,63 @@ extern "C" int sweep_pty_open(
         HeapFree(GetProcessHeap(), 0, attrList);
     }
 
+    return err;
+}
+
+static DWORD WINAPI launchPty(void* ctx) {
+    auto* request = static_cast<PtyLaunch*>(ctx);
+    SweepPty* s = request->pty;
+    const DWORD err = startPty(s, *request);
+    free(request);
+    if (!InterlockedCompareExchange(&s->stopping, 0, 0)) {
+        // No session accesses after posting: the window can release launcher immediately.
+        PostMessageW(s->window, WM_APP_PTY_STARTED, s->token, err);
+    }
+    return 0;
+}
+
+extern "C" int sweep_pty_open(
+    uint32_t token, uint16_t cols, uint16_t rows, uint32_t profile,
+    SweepText custom_executable, SweepText custom_args,
+    const uint8_t* cwd_utf8, size_t cwd_len, SweepPty** out_pty
+) {
+    if (!out_pty || token == 0 || cols < 2 || rows < 1 || cols > SHRT_MAX || rows > SHRT_MAX ||
+        findSession(token)) return ERROR_INVALID_PARAMETER;
+    *out_pty = nullptr;
+    auto* request = static_cast<PtyLaunch*>(malloc(sizeof(PtyLaunch)));
+    if (!request) return ERROR_OUTOFMEMORY;
+    DWORD err = prepareLaunch(*request, profile, custom_executable, custom_args, cwd_utf8, cwd_len);
     if (err) {
-        sweep_pty_close(s);
+        free(request);
         return static_cast<int>(err);
     }
+    auto* s = static_cast<SweepPty*>(calloc(1, sizeof(SweepPty)));
+    if (!s) {
+        free(request);
+        return ERROR_OUTOFMEMORY;
+    }
+    s->token = token;
+    s->window = sweep_native_window();
+    s->initialSize = s->desiredSize = COORD{static_cast<SHORT>(cols), static_cast<SHORT>(rows)};
+    InitializeCriticalSection(&s->inputLock);
+    s->outputConsumed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!s->outputConsumed) err = GetLastError();
+    if (!err) {
+        s->inputReady = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!s->inputReady) err = GetLastError();
+    }
+    if (!err) {
+        request->pty = s;
+        s->launcher = CreateThread(nullptr, 0, launchPty, request, 0, nullptr);
+        if (!s->launcher) err = GetLastError();
+    }
+    if (err) {
+        free(request);
+        destroyDetachedPty(s);
+        return static_cast<int>(err);
+    }
+    s->next = sessions;
+    sessions = s;
     *out_pty = s;
     return 0;
 }
@@ -466,8 +530,11 @@ extern "C" int sweep_pty_write(SweepPty* pty, const uint8_t* bytes, size_t len) 
 }
 
 extern "C" bool sweep_pty_resize(SweepPty* pty, uint16_t cols, uint16_t rows) {
-    if (!pty || !pty->console || cols < 2 || rows < 1) return false;
-    return SUCCEEDED(pty->conpty.resize(pty->console, COORD{ static_cast<SHORT>(cols), static_cast<SHORT>(rows) }));
+    if (!pty || cols < 2 || rows < 1 || cols > SHRT_MAX || rows > SHRT_MAX) return false;
+    EnterCriticalSection(&pty->inputLock);
+    pty->desiredSize = COORD{static_cast<SHORT>(cols), static_cast<SHORT>(rows)};
+    LeaveCriticalSection(&pty->inputLock);
+    return SetEvent(pty->inputReady) != FALSE;
 }
 
 extern "C" void sweep_pty_close(SweepPty* pty) {
@@ -490,35 +557,37 @@ extern "C" void sweep_pty_close(SweepPty* pty) {
     closingTail = pty;
     closingCount++;
 
-    if (closingRunning < ARRAYSIZE(reapers)) {
-        HANDLE t = CreateThread(nullptr, 0, reaperWorker, nullptr, 0, nullptr);
-        if (t) {
-            for (HANDLE& slot : reapers) {
-                if (!slot) {
-                    slot = t;
-                    break;
-                }
-            }
-            closingRunning++;
+    bool reapHere = false;
+    if (closingRunning < maxReapers) {
+        const HANDLE thread = CreateThread(nullptr, 0, reaperWorker, nullptr, 0, nullptr);
+        if (thread) {
+            ++closingRunning;
+            CloseHandle(thread);
+        } else if (closingRunning == 0) {
+            ++closingRunning;
+            reapHere = true;
         }
     }
-    WakeConditionVariable(&closingChanged);
     ReleaseSRWLockExclusive(&closingLock);
+    if (reapHere) reaperWorker(nullptr);
 }
 
 extern "C" void sweep_pty_drain_closed(void) {
     AcquireSRWLockExclusive(&closingLock);
-    while (closingCount > 0) {
+    while (closingCount > 0 || closingRunning > 0) {
         SleepConditionVariableSRW(&closingChanged, &closingLock, INFINITE, 0);
     }
     ReleaseSRWLockExclusive(&closingLock);
-    for (HANDLE& slot : reapers) {
-        if (slot) {
-            WaitForSingleObject(slot, INFINITE);
-            CloseHandle(slot);
-            slot = nullptr;
-        }
+}
+
+bool sweep_pty_finish_start_internal(uint32_t token) {
+    SweepPty* s = findSession(token);
+    if (!s || !s->launcher) return false;
+    if (WaitForSingleObject(s->launcher, 0) == WAIT_OBJECT_0) {
+        CloseHandle(s->launcher);
+        s->launcher = nullptr;
     }
+    return true;
 }
 
 bool sweep_pty_borrow_output_internal(uint32_t token, const uint8_t** bytes, size_t* len) {
