@@ -2,6 +2,7 @@
 #include "windows_com.h"
 #include "font_manager.h"
 #include "glyph_renderer.h"
+#include "startup_canvas.h"
 #include <d3d12.h>
 #include <dcomp.h>
 #include <dxgi1_4.h>
@@ -14,6 +15,8 @@ public:
     ~WindowsRenderer();
 
     HRESULT initialize(HWND window, bool allowComposition);
+    bool startupPending() const { return startup != nullptr; }
+    bool finishStartup(HWND window);
     HRESULT resize(UINT width, UINT height, float dpi);
     HRESULT beginFrame(uint32_t backgroundRgb, uint8_t opacity);
     HRESULT endFrame();
@@ -25,9 +28,13 @@ public:
     FontManager fonts;
     GlyphRenderer ui;
 
-    bool ready() const { return swapChain.Get() != nullptr; }
-    bool composition() const { return ready() && dcompTarget.Get() != nullptr; }
-    bool isWarp() const { return usesWarp; }
+    StartupCanvas* canvas() { return softwareFrame ? &startupCanvas : nullptr; }
+
+    bool ready() const { return softwareReady || swapChain.Get() != nullptr; }
+    bool composition() const { return dcompTarget.Get() != nullptr; }
+    bool compositionVisible() const { return composition() && !softwareReady; }
+    bool usingSoftware() const { return softwareReady && !swapChain; }
+    bool needsFrameTimer() const { return usingSoftware() || usesWarp; }
     UINT width() const { return pixelWidth; }
     UINT height() const { return pixelHeight; }
     float dpiScale() const { return targetDpi > 0 ? targetDpi / 96.0f : 1.0f; }
@@ -39,6 +46,13 @@ private:
         D3D12_CPU_DESCRIPTOR_HANDLE rtv = {};
         UINT64 fenceValue = 0;
     };
+
+    struct Graphics;
+    struct StartupJob;
+    StartupJob* startup = nullptr;
+    StartupCanvas startupCanvas;
+    bool softwareReady = false;
+    bool softwareFrame = false;
 
     SweepComPtr<IDXGIFactory4> dxgiFactory;
     SweepComPtr<ID3D12Device> device;
@@ -62,6 +76,8 @@ private:
     D3D12_RECT clips[16] = {};
     UINT clipDepth = 0;
 
+    static HRESULT prepareGraphics(Graphics& graphics);
+    HRESULT attachGraphics(HWND window, bool allowComposition, const Graphics& graphics);
     HRESULT createBuffers(float dpi);
     HRESULT waitForFence(UINT64 value);
     HRESULT waitIdle();
