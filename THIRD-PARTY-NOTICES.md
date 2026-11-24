@@ -9,7 +9,7 @@ Included third-party components retain their own licenses.
 | libghostty-vt 1.0.1 | `vendor/libghostty/ghostty-vt.dll`, `vendor/include/ghostty/` | MIT — [Ghostty](https://github.com/ghostty-org/ghostty) |
 | Microsoft Windows Console ConPTY 1.24.261001001 | `vendor/conpty/conpty.dll`, `OpenConsole.exe` | MIT — [Microsoft Terminal](https://github.com/microsoft/terminal) |
 | Microsoft Terminal DirectWrite blending | `src/windows/renderer/sweep_shaders.hlsl`, `src/windows/renderer/sweep_shaders.generated.h` | MIT — [Atlas renderer helpers](https://github.com/microsoft/terminal/tree/main/src/renderer/atlas) |
-| Lua 5.4.8 | Statically linked Lua core and auxiliary library | MIT — [Lua](https://www.lua.org/ftp/lua-5.4.8.tar.gz) |
+| Lua 5.4.8 | `app/vendor/lua-5.4.8/src/` (core and auxiliary library linked statically) | MIT — [Lua 5.4.8 source archive](https://www.lua.org/ftp/lua-5.4.8.tar.gz) |
 
 Copyright notices:
 
@@ -20,6 +20,8 @@ Copyright notices:
 
 The Ghostty DLL and matched ConPTY DLL/host pair are redistributed unmodified.
 See [vendor/conpty/README.md](vendor/conpty/README.md) and [vendor/conpty/LICENSE](vendor/conpty/LICENSE).
+
+Lua's `src/` is copied unmodified from the upstream archive (SHA-256: `4f18ddae154e793e46eeab727c59ef1c0c0c2b744e7b94219710d76f530629ae`). The vendored source avoids inconsistent Zig 0.17.1 package hashes between Windows machines.
 
 ## MIT License
 

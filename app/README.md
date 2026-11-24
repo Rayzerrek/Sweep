@@ -7,7 +7,7 @@ Native Windows x64 application package for Sweep (Zig 0.17.1 + C++23 / Win32 / D
 - `build.zig` — Zig build configuration (`sweep.exe`, unit tests, C/C++ platform modules, and runtime DLL installation)
 - `src/zig/` — Core editor, workspace, terminal FFI, and application state
 - `src/windows/` — Win32 borderless frame, D3D12 + DirectWrite renderer, ConPTY backend, system helpers, and native modals
-- `vendor/` — Bundled `ghostty-vt.dll` + headers and Windows `conpty.dll` + `OpenConsole.exe`
+- `vendor/` — Lua 5.4.8 source, `ghostty-vt.dll` + headers, and Windows `conpty.dll` + `OpenConsole.exe`
 
 ## Commands (via Pixi from repository root)
 

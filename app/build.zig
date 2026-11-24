@@ -13,7 +13,7 @@ fn addWindowsIncludePaths(b: *std.Build, module: *std.Build.Module) void {
 }
 
 fn addLua(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
-    const source = b.dependency("lua", .{}).path("lua-5.4.8/src");
+    const source = b.path("vendor/lua-5.4.8/src");
     const translate = b.addTranslateC(.{
         .root_source_file = source.path(b, "lua.h"),
         .target = target,

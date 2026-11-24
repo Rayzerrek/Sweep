@@ -2,11 +2,5 @@
     .name = .sweep,
     .version = "0.0.0",
     .fingerprint = 0x882b1232ea63ad67,
-    .dependencies = .{
-        .lua = .{
-            .url = "https://www.lua.org/ftp/lua-5.4.8.tar.gz",
-            .hash = "N-V-__8AAKEzFADIYoiDb5IH1KQt0BC_2V2VbHo3SkB5QdrT",
-        },
-    },
     .paths = .{ "build.zig", "build.zig.zon", "src", "vendor" },
 }

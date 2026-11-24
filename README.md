@@ -39,6 +39,8 @@ pixi run build-release  # Build ReleaseSafe binary
 .\app\zig-out\bin\sweep.exe --smoke-test
 ```
 
+GitHub Actions runs on branch pushes and pull requests. The Windows x64 job uses the committed `pixi.lock`, checks formatting, runs the core and Lua config tests, builds Debug and ReleaseSafe, and runs the headless smoke test against the ReleaseSafe executable. Successful runs publish the executable and bundled runtime dependencies as `sweep-win-x64`.
+
 Launch with a file or workspace directory:
 
 ```powershell
