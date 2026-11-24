@@ -32,10 +32,11 @@ pixi run run
 Useful tasks:
 
 ```powershell
-pixi run fmt-check      # Check Zig formatting
-pixi run test-core      # Run pure Zig core unit tests
-pixi run test           # Run full test suite
-pixi run build-release  # Build ReleaseSafe binary
+pixi run fmt-check        # Check Zig formatting
+pixi run test-core        # Run pure Zig core unit tests
+pixi run test             # Run full test suite
+pixi run build-release    # Build ReleaseSafe binary
+pixi run build-installer  # Build standalone onboarding installer (sweep-setup.exe)
 .\app\zig-out\bin\sweep.exe --smoke-test
 ```
 

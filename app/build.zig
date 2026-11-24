@@ -46,6 +46,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{
         .preferred_optimize_mode = .safe,
     });
+    const version = b.option([]const u8, "version", "Application version embedded in the installer") orelse "0.1.0";
 
     // Pure Zig core tests (runs on host without Win32/D3D12 dependencies).
     const core_test_module = b.createModule(.{
@@ -58,7 +59,19 @@ pub fn build(b: *std.Build) void {
         .root_module = core_test_module,
     });
     const run_core_tests = b.addRunArtifact(core_tests);
-    b.step("test-core", "Run pure Zig editor and workspace unit tests").dependOn(&run_core_tests.step);
+    const installer_test_module = b.createModule(.{
+        .root_source_file = b.path("src/installer/setup_logic.zig"),
+        .target = b.graph.host,
+        .optimize = .safe,
+    });
+    const installer_tests = b.addTest(.{
+        .name = "sweep-installer-tests",
+        .root_module = installer_test_module,
+    });
+    const run_installer_tests = b.addRunArtifact(installer_tests);
+    const test_core_step = b.step("test-core", "Run pure Zig editor and workspace unit tests");
+    test_core_step.dependOn(&run_core_tests.step);
+    test_core_step.dependOn(&run_installer_tests.step);
 
     const config_test_module = b.createModule(.{
         .root_source_file = b.path("src/zig/config_tests.zig"),
@@ -158,6 +171,7 @@ pub fn build(b: *std.Build) void {
         .root_module = app_module,
     });
     exe.subsystem = .windows;
+    exe.root_module.addWin32ResourceFile(.{ .file = b.path("assets/sweep.rc") });
     b.installArtifact(exe);
 
     const install_ghostty = b.addInstallBinFile(b.path("vendor/libghostty/ghostty-vt.dll"), "ghostty-vt.dll");
@@ -171,8 +185,68 @@ pub fn build(b: *std.Build) void {
     run_cmd.step.dependOn(b.getInstallStep());
     b.step("run", "Run the Sweep code editor").dependOn(&run_cmd.step);
 
+    // Standalone onboarding & setup installer (sweep-setup.exe).
+    const pack_module = b.createModule(.{
+        .root_source_file = b.path("tools/pack_payload.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseFast,
+    });
+    const pack_tool = b.addExecutable(.{
+        .name = "pack-payload",
+        .root_module = pack_module,
+    });
+    const run_pack = b.addRunArtifact(pack_tool);
+    const payload_bin = run_pack.addOutputFileArg("sweep_payload.bin");
+    run_pack.addArg(version);
+    run_pack.addPrefixedFileArg("sweep.exe=", exe.getEmittedBin());
+    run_pack.addPrefixedFileArg("ghostty-vt.dll=", b.path("vendor/libghostty/ghostty-vt.dll"));
+    run_pack.addPrefixedFileArg("conpty.dll=", b.path("vendor/conpty/conpty.dll"));
+    run_pack.addPrefixedFileArg("OpenConsole.exe=", b.path("vendor/conpty/OpenConsole.exe"));
+    run_pack.addPrefixedFileArg("THIRD-PARTY-NOTICES.md=", b.path("../THIRD-PARTY-NOTICES.md"));
+
+    const setup_module = b.createModule(.{
+        .root_source_file = b.path("src/installer/setup_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    setup_module.addAnonymousImport("payload", .{ .root_source_file = payload_bin });
+    setup_module.addIncludePath(b.path("src/installer"));
+    setup_module.addIncludePath(b.path("src/windows/platform"));
+    setup_module.addCSourceFile(.{ .file = b.path("src/installer/setup_win32.cpp"), .flags = cpp_flags });
+    setup_module.addCSourceFile(.{ .file = b.path("src/installer/setup_ui.cpp"), .flags = cpp_flags });
+    setup_module.addWin32ResourceFile(.{ .file = b.path("assets/setup.rc") });
+    for ([_][]const u8{
+        "user32",
+        "kernel32",
+        "gdi32",
+        "d2d1",
+        "dwrite",
+        "dwmapi",
+        "ole32",
+        "shell32",
+        "advapi32",
+        "comctl32",
+        "uuid",
+    }) |lib| {
+        setup_module.linkSystemLibrary(lib, .{ .use_pkg_config = .no });
+    }
+
+    const setup_exe = b.addExecutable(.{
+        .name = "sweep-setup",
+        .root_module = setup_module,
+    });
+    setup_exe.subsystem = .windows;
+    const install_setup = b.addInstallArtifact(setup_exe, .{});
+    b.step("installer", "Build standalone Sweep onboarding installer").dependOn(&install_setup.step);
+
+    const run_installer = b.addSystemCommand(&.{"zig-out/bin/sweep-setup.exe"});
+    run_installer.step.dependOn(&install_setup.step);
+    b.step("run-installer", "Run the Sweep onboarding installer").dependOn(&run_installer.step);
+
     // Full test suite (includes core tests).
     const test_step = b.step("test", "Run all unit tests");
     test_step.dependOn(&run_core_tests.step);
+    test_step.dependOn(&run_installer_tests.step);
     test_step.dependOn(&run_config_tests.step);
 }

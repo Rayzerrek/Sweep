@@ -803,6 +803,8 @@ extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test)
     initCachedCursors();
 
     const HINSTANCE inst = GetModuleHandleW(nullptr);
+    HICON appIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+    if (!appIcon) appIcon = LoadIconW(nullptr, IDI_APPLICATION);
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
     wc.style = CS_DBLCLKS;
@@ -810,7 +812,8 @@ extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test)
     wc.hInstance = inst;
     wc.lpszClassName = L"SweepMainWindow";
     wc.hCursor = gCursors[SWEEP_CURSOR_ARROW];
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIcon = appIcon;
+    wc.hIconSm = appIcon;
     RegisterClassExW(&wc);
 
     mainHwnd = CreateWindowExW(
