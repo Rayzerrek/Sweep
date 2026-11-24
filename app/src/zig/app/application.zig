@@ -200,6 +200,7 @@ pub const App = struct {
     session_write_warned: bool = false,
     session_deadline: ?i64 = null,
     session_max_deadline: i64 = 0,
+    obsolete_recovery: std.ArrayList(Document.RecoveryKey) = .empty,
     startup_thread: ?std.Thread = null,
     startup_index: ?*file_index.StartupJob = null,
     pending_quick_query: std.ArrayList(u8) = .empty,
@@ -293,6 +294,7 @@ pub const App = struct {
         self.lsp.deinit(self.gpa);
         self.trust.deinit(self.gpa);
         self.quit_discarded.deinit(self.gpa);
+        self.obsolete_recovery.deinit(self.gpa);
         if (self.session_lock) |lock| platform.c.sweep_unlock_session(lock);
         self.clearDialogBuffers();
         self.dialog_items.deinit(self.gpa);
@@ -559,7 +561,8 @@ pub const App = struct {
                     else
                         .detached;
                     if (disposition == .already_saved) {
-                        session_mod.removeRecovery(recovery.key);
+                        // Keep the snapshot on disk until session.json drops its reference.
+                        self.obsolete_recovery.append(self.gpa, recovery.key) catch {};
                         if (!restore_workspace) return null;
                         dirty = false;
                         baseline = on_disk;
@@ -742,6 +745,10 @@ pub const App = struct {
             update.doc.recovery_key = update.key;
             update.doc.recovery_revision = update.doc.table.revision;
         }
+        if (self.session_lock != null and !self.session_restore_failed) {
+            for (self.obsolete_recovery.items) |stale| session_mod.removeRecovery(stale);
+        }
+        self.obsolete_recovery.clearRetainingCapacity();
         if (snapshot_error) |err| return err;
     }
 
@@ -752,16 +759,17 @@ pub const App = struct {
         doc.recovery_key = null;
     }
 
-    fn flushSession(self: *App) void {
-        if (self.session_lock == null or self.session_restore_failed or self.initial_layout_pending) return;
+    fn flushSession(self: *App) bool {
+        if (self.session_lock == null or self.session_restore_failed or self.initial_layout_pending) return false;
         self.session_deadline = null;
         platform.c.sweep_window_schedule_session_wake(0);
         self.rememberSession() catch |err| {
             if (!self.session_write_warned) self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Session recovery not updated", @errorName(err));
             self.session_write_warned = true;
-            return;
+            return false;
         };
         self.session_write_warned = false;
+        return true;
     }
 
     fn scheduleSession(self: *App) void {
@@ -863,7 +871,7 @@ pub const App = struct {
             self.docs.items[0].path == null and !self.docs.items[0].isDirty() and self.docs.items[0].table.totalBytes() == 0)
         {
             const old = self.docs.items[0];
-            self.removeDocRecovery(old);
+            if (old.recovery_key) |key| self.obsolete_recovery.append(self.gpa, key) catch {};
             old.deinit(self.gpa);
             self.gpa.destroy(old);
             self.docs.items[0] = doc;
@@ -1236,9 +1244,8 @@ pub const App = struct {
         doc.markSaved();
         if (self.restore_session) doc.disk_digest = session_mod.digest(bytes);
         if (doc.recovery_key != null) {
-            // Update session.json before deleting the snapshot so a crash never leaves a dangling reference.
-            self.flushSession();
-            if (doc.recovery_key != null) self.removeDocRecovery(doc);
+            // Only rememberSession deletes the snapshot, after session.json drops it.
+            if (!self.flushSession()) self.scheduleSession();
         } else {
             self.scheduleSession();
         }
@@ -1319,8 +1326,8 @@ pub const App = struct {
             leaf.active_doc_id = replacement;
         }
         if (old_recovery) |key| {
-            self.flushSession();
-            if (self.session_lock != null and !self.session_restore_failed) session_mod.removeRecovery(key);
+            self.obsolete_recovery.append(self.gpa, key) catch {};
+            if (!self.flushSession()) self.scheduleSession();
         } else {
             self.scheduleSession();
         }
