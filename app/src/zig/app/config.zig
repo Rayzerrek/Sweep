@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const lua = @import("lua");
 const Settings = @import("../workspace/settings.zig").Settings;
+const custom_shell = @import("../terminal/custom_shell.zig");
 
 pub const lsp_search_paths_capacity = 4096;
 
@@ -13,6 +14,7 @@ pub const Config = struct {
     workspace_tools: bool = true,
     lsp_search_paths: [lsp_search_paths_capacity]u8 = undefined,
     lsp_search_paths_len: usize = 0,
+    custom_shells: custom_shell.List = .{},
 
     pub fn lspSearchPaths(self: *const Config) []const u8 {
         return self.lsp_search_paths[0..self.lsp_search_paths_len];
@@ -43,10 +45,14 @@ pub fn load(gpa: std.mem.Allocator) !Config {
         else => return err,
     };
     defer gpa.free(bytes);
-    return evaluate(if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) bytes[3..] else bytes);
+    return evaluateWithAllocator(gpa, if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) bytes[3..] else bytes);
 }
 
 fn evaluate(source: []const u8) !Config {
+    return evaluateWithAllocator(std.testing.allocator, source);
+}
+
+fn evaluateWithAllocator(gpa: std.mem.Allocator, source: []const u8) !Config {
     var used: usize = undefined;
     const state = sweep_lua_new(&used) orelse return error.ConfigMemoryLimit;
     defer lua.lua_close(state);
@@ -60,12 +66,14 @@ fn evaluate(source: []const u8) !Config {
     if (lua.lua_type(state, -1) != lua.LUA_TTABLE) return error.ConfigMustReturnTable;
 
     var config: Config = .{};
+    errdefer config.custom_shells.deinit(gpa);
     var fields = FieldIterator.init(state);
     while (fields.next()) |key| {
-        switch (std.meta.stringToEnum(enum { restore_session, lsp, editor }, key) orelse continue) {
+        switch (std.meta.stringToEnum(enum { restore_session, lsp, editor, terminal }, key) orelse continue) {
             .restore_session => config.restore_session = try readBool(state),
             .lsp => try readLsp(state, &config),
             .editor => try readEditor(state, &config.editor, &config.tab_size_set),
+            .terminal => try readTerminal(state, gpa, &config.custom_shells),
         }
     }
     return config;
@@ -106,21 +114,8 @@ fn readLsp(state: *State, config: *Config) !void {
 }
 
 fn readSearchPaths(state: *State, config: *Config) !void {
-    if (lua.lua_type(state, -1) != lua.LUA_TTABLE) return error.InvalidConfigValue;
+    const count = try arrayLength(state, lsp_search_paths_capacity);
     const table = lua.lua_gettop(state);
-    const count = lua.lua_rawlen(state, table);
-    if (count > lsp_search_paths_capacity) return error.InvalidConfigValue;
-
-    // Reject non-array keys and holes, including keys outside Lua's raw length.
-    lua.lua_pushnil(state);
-    var seen: usize = 0;
-    while (lua.lua_next(state, table) != 0) : (seen += 1) {
-        if (lua.lua_isinteger(state, -2) == 0) return error.InvalidConfigValue;
-        const index = lua.lua_tointegerx(state, -2, null);
-        if (index < 1 or index > @as(lua.lua_Integer, @intCast(count))) return error.InvalidConfigValue;
-        lua.lua_settop(state, -2);
-    }
-    if (seen != count) return error.InvalidConfigValue;
 
     for (0..count) |i| {
         if (lua.lua_rawgeti(state, table, @intCast(i + 1)) != lua.LUA_TSTRING) return error.InvalidConfigValue;
@@ -138,6 +133,85 @@ fn readSearchPaths(state: *State, config: *Config) !void {
         config.lsp_search_paths_len = start + path.len;
         lua.lua_settop(state, -2);
     }
+}
+
+fn arrayLength(state: *State, max: usize) !usize {
+    if (lua.lua_type(state, -1) != lua.LUA_TTABLE) return error.InvalidConfigValue;
+    const table = lua.lua_gettop(state);
+    const count = lua.lua_rawlen(state, table);
+    if (count > max) return error.InvalidConfigValue;
+    lua.lua_pushnil(state);
+    var seen: usize = 0;
+    while (lua.lua_next(state, table) != 0) : (seen += 1) {
+        if (lua.lua_isinteger(state, -2) == 0) return error.InvalidConfigValue;
+        const index = lua.lua_tointegerx(state, -2, null);
+        if (index < 1 or index > @as(lua.lua_Integer, @intCast(count))) return error.InvalidConfigValue;
+        lua.lua_settop(state, -2);
+    }
+    if (seen != count) return error.InvalidConfigValue;
+    return count;
+}
+
+fn readTerminal(state: *State, gpa: std.mem.Allocator, result: *custom_shell.List) !void {
+    if (lua.lua_type(state, -1) != lua.LUA_TTABLE) return error.InvalidConfigValue;
+    var fields = FieldIterator.init(state);
+    while (fields.next()) |key| {
+        if (!std.mem.eql(u8, key, "profiles")) continue;
+        const count = try arrayLength(state, custom_shell.max_count);
+        if (count == 0) return;
+        const table = lua.lua_gettop(state);
+        var arena = result.arena.promote(gpa);
+        errdefer arena.deinit();
+        const alloc = arena.allocator();
+        const profiles = try alloc.alloc(custom_shell.Profile, count);
+        for (profiles, 0..) |*profile, i| {
+            if (lua.lua_rawgeti(state, table, @intCast(i + 1)) != lua.LUA_TTABLE) return error.InvalidConfigValue;
+            const parsed = try readShellProfile(state);
+            for (profiles[0..i]) |existing| {
+                if (std.ascii.eqlIgnoreCase(existing.name, parsed.name)) return error.InvalidConfigValue;
+            }
+            profile.* = .{
+                .name = try alloc.dupe(u8, parsed.name),
+                .executable = try alloc.dupe(u8, parsed.executable),
+                .args = if (parsed.args.len == 0) "" else try alloc.dupe(u8, parsed.args),
+            };
+            lua.lua_settop(state, -2);
+        }
+        result.* = .{ .arena = arena.state, .profiles = profiles };
+    }
+}
+
+fn readShellProfile(state: *State) !custom_shell.Profile {
+    var profile: custom_shell.Profile = .{ .name = "", .executable = "" };
+    var fields = FieldIterator.init(state);
+    while (fields.next()) |key| {
+        const field = std.meta.stringToEnum(std.meta.FieldEnum(custom_shell.Profile), key) orelse continue;
+        if (lua.lua_type(state, -1) != lua.LUA_TSTRING) return error.InvalidConfigValue;
+        const text = readString(state, -1);
+        if (!std.unicode.utf8ValidateSlice(text) or std.mem.findScalar(u8, text, 0) != null) return error.InvalidConfigValue;
+        switch (field) {
+            .name => {
+                if (text.len > custom_shell.max_name_bytes or std.mem.trim(u8, text, " ").len != text.len) return error.InvalidConfigValue;
+                for (text) |byte| if (byte < 32 or byte == 127) return error.InvalidConfigValue;
+                profile.name = text;
+            },
+            .executable => {
+                if (text.len > custom_shell.max_command_part_bytes or std.mem.findScalar(u8, text, '"') != null or
+                    !std.ascii.endsWithIgnoreCase(text, ".exe")) return error.InvalidConfigValue;
+                switch (std.fs.path.getWin32PathType(u8, text)) {
+                    .drive_absolute, .unc_absolute => {},
+                    else => return error.InvalidConfigValue,
+                }
+                profile.executable = text;
+            },
+            .args => {
+                if (text.len > custom_shell.max_command_part_bytes) return error.InvalidConfigValue;
+                profile.args = text;
+            },
+        }
+    }
+    if (profile.name.len == 0 or profile.executable.len == 0) return error.InvalidConfigValue;
+    return profile;
 }
 
 fn readEditor(state: *State, editor: *Settings, tab_size_set: *bool) !void {
@@ -248,4 +322,36 @@ test "Lua rejects malformed configuration and cannot access standard libraries" 
 test "Lua evaluation is bounded" {
     try std.testing.expectError(error.ConfigInstructionLimit, evaluate("while true do end"));
     try std.testing.expectError(error.ConfigMemoryLimit, evaluate("local x = 'x'; while true do x = x .. x end"));
+}
+
+test "Lua terminal profiles preserve name, executable and Windows arguments after Lua closes" {
+    const config = try evaluate(
+        \\return { terminal = { profiles = {
+        \\  [2] = { name = "Second shell", executable = [[C:\Windows\System32\cmd.exe]] },
+        \\  [1] = { name = "PowerShell — clean", executable = [[C:\Program Files\PowerShell\7\pwsh.EXE]], args = [[-NoProfile -WorkingDirectory "C:\with spaces"]] },
+        \\} } }
+    );
+    defer config.custom_shells.deinit(std.testing.allocator);
+    const profiles = config.custom_shells.profiles;
+    try std.testing.expectEqual(@as(usize, 2), profiles.len);
+    try std.testing.expectEqualStrings("PowerShell — clean", profiles[0].name);
+    try std.testing.expectEqualStrings("C:\\Program Files\\PowerShell\\7\\pwsh.EXE", profiles[0].executable);
+    try std.testing.expectEqualStrings("-NoProfile -WorkingDirectory \"C:\\with spaces\"", profiles[0].args);
+    try std.testing.expectEqualStrings("Second shell", profiles[1].name);
+    try std.testing.expectEqualStrings("", profiles[1].args);
+}
+
+test "Lua rejects ambiguous or workspace-relative terminal profiles" {
+    try std.testing.expectError(error.InvalidConfigValue, evaluate(
+        \\return { terminal = { profiles = {
+        \\  { name = "Shell", executable = [[C:\a.exe]] },
+        \\  { name = "shell", executable = [[C:\b.exe]] },
+        \\} } }
+    ));
+    try std.testing.expectError(error.InvalidConfigValue, evaluate(
+        \\return { terminal = { profiles = { { name = "Shell", executable = [[tools\shell.exe]] } } } }
+    ));
+    try std.testing.expectError(error.InvalidConfigValue, evaluate(
+        \\return { terminal = { profiles = { { name = "Shell", executable = [[C:\a.exe]], args = "a\0b" } } } }
+    ));
 }

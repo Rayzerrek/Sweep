@@ -19,6 +19,15 @@ constexpr wchar_t shellSettingsKey[] = L"Software\\Sweep";
 constexpr wchar_t shellDefaultValue[] = L"DefaultTerminalProfile";
 wchar_t shellPaths[SWEEP_SHELL_COUNT][shellPathCapacity];
 
+int shellTextToWide(SweepText text, wchar_t* out, int capacity) {
+    if (text.length == 0 || text.length >= static_cast<size_t>(capacity) ||
+        !text.bytes || memchr(text.bytes, 0, text.length)) return 0;
+    const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+        reinterpret_cast<const char*>(text.bytes), static_cast<int>(text.length), out, capacity - 1);
+    if (n) out[n] = 0;
+    return n;
+}
+
 bool absoluteDirectory(const wchar_t* path, size_t len) {
     const auto sep = [](wchar_t c) { return c == L'\\' || c == L'/'; };
     return len >= 3 && ((path[1] == L':' && sep(path[2])) || (sep(path[0]) && sep(path[1])));
@@ -109,15 +118,32 @@ extern "C" uint32_t sweep_shell_profiles(void) {
     return profiles & ~(1u << SWEEP_SHELL_AUTO);
 }
 
-extern "C" uint32_t sweep_shell_default(void) {
+extern "C" uint32_t sweep_shell_default(uint8_t* custom_name, size_t* custom_len) {
+    *custom_len = 0;
     DWORD profile = 0;
     DWORD bytes = sizeof(profile);
     if (RegGetValueW(HKEY_CURRENT_USER, shellSettingsKey, shellDefaultValue, RRF_RT_REG_DWORD,
-                     nullptr, &profile, &bytes) != ERROR_SUCCESS) return SWEEP_SHELL_AUTO;
-    return profile;
+                     nullptr, &profile, &bytes) == ERROR_SUCCESS) return profile;
+
+    wchar_t name[SWEEP_SHELL_NAME_BYTES + 1];
+    bytes = sizeof(name);
+    if (RegGetValueW(HKEY_CURRENT_USER, shellSettingsKey, shellDefaultValue, RRF_RT_REG_SZ,
+                     nullptr, name, &bytes) == ERROR_SUCCESS && bytes > sizeof(wchar_t)) {
+        const int len = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, static_cast<int>(wcslen(name)),
+            reinterpret_cast<char*>(custom_name), SWEEP_SHELL_NAME_BYTES, nullptr, nullptr);
+        *custom_len = static_cast<size_t>(len);
+    }
+    return SWEEP_SHELL_AUTO;
 }
 
-extern "C" bool sweep_shell_set_default(uint32_t profile) {
+extern "C" bool sweep_shell_set_default(uint32_t profile, SweepText custom_name) {
+    if (custom_name.length) {
+        if (profile != SWEEP_SHELL_AUTO) return false;
+        wchar_t name[SWEEP_SHELL_NAME_BYTES + 1];
+        const int len = shellTextToWide(custom_name, name, ARRAYSIZE(name));
+        return len && RegSetKeyValueW(HKEY_CURRENT_USER, shellSettingsKey, shellDefaultValue,
+            REG_SZ, name, static_cast<DWORD>((len + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+    }
     if (profile >= SWEEP_SHELL_COUNT) return false;
     const DWORD value = profile;
     return RegSetKeyValueW(HKEY_CURRENT_USER, shellSettingsKey, shellDefaultValue,
@@ -302,6 +328,8 @@ extern "C" int sweep_pty_open(
     uint16_t cols,
     uint16_t rows,
     uint32_t profile,
+    SweepText custom_executable,
+    SweepText custom_args,
     const uint8_t* cwd_utf8,
     size_t cwd_len,
     SweepPty** out_pty
@@ -309,14 +337,28 @@ extern "C" int sweep_pty_open(
     if (!out_pty || token == 0 || cols < 2 || rows < 1 || findSession(token)) return ERROR_INVALID_PARAMETER;
     *out_pty = nullptr;
 
-    if (profile == SWEEP_SHELL_AUTO || profile >= SWEEP_SHELL_COUNT ||
-        !(sweep_shell_profiles() & (1u << profile))) return ERROR_FILE_NOT_FOUND;
-    const wchar_t* executable = shellPaths[profile];
+    wchar_t customPath[shellPathCapacity];
+    const wchar_t* executable;
+    if (profile == SWEEP_SHELL_AUTO) {
+        const int len = shellTextToWide(custom_executable, customPath, ARRAYSIZE(customPath));
+        if (len < 5 || !absoluteDirectory(customPath, len) ||
+            wcschr(customPath, L'"') || _wcsicmp(customPath + len - 4, L".exe") != 0) return ERROR_INVALID_PARAMETER;
+        executable = customPath;
+    } else {
+        if (profile >= SWEEP_SHELL_COUNT || !(sweep_shell_profiles() & (1u << profile))) return ERROR_FILE_NOT_FOUND;
+        executable = shellPaths[profile];
+    }
     const wchar_t* args = profile == SWEEP_SHELL_GIT_BASH ? L" --login -i" : L"";
-    wchar_t command[shellPathCapacity + 16];
-    // Windows requires writable argv storage. Pass the absolute executable separately
-    // so paths containing spaces never participate in executable lookup.
-    if (swprintf(command, ARRAYSIZE(command), L"\"%ls\"%ls", executable, args) < 0) return ERROR_INVALID_PARAMETER;
+    wchar_t command[shellPathCapacity * 2 + 3];
+    // The executable never participates in command-line parsing for image lookup.
+    const int prefix = swprintf(command, ARRAYSIZE(command), L"\"%ls\"%ls", executable, args);
+    if (prefix < 0) return ERROR_INVALID_PARAMETER;
+    if (profile == SWEEP_SHELL_AUTO && custom_args.length) {
+        command[prefix] = L' ';
+        if (!shellTextToWide(custom_args, command + prefix + 1, ARRAYSIZE(command) - prefix - 1)) {
+            return ERROR_INVALID_PARAMETER;
+        }
+    }
 
     wchar_t wcwd[4096] = {};
     const wchar_t* cwd_ptr = nullptr;
