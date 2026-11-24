@@ -33,6 +33,7 @@ const Selection = doc_mod.Selection;
 const Settings = settings_mod.Settings;
 const CommandId = commands.CommandId;
 const FileTree = file_tree.FileTree;
+const file_index = @import("file_index.zig");
 const PaneTree = pane_tree.PaneTree;
 const PaneSlot = pane_tree.PaneSlot;
 const Rect = pane_tree.Rect;
@@ -192,6 +193,8 @@ pub const App = struct {
     save_jobs: ?*format_save.Job = null,
     restore_session: bool = true,
     startup_thread: ?std.Thread = null,
+    startup_index: ?*file_index.StartupJob = null,
+    pending_quick_query: std.ArrayList(u8) = .empty,
     startup_failed: bool = false,
     startup_open_error: ?[]const u8 = null,
     initial_layout_pending: bool = true,
@@ -272,6 +275,8 @@ pub const App = struct {
     }
 
     pub fn deinit(self: *App) void {
+        if (self.startup_index) |job| job.cancel();
+        self.pending_quick_query.deinit(self.gpa);
         while (self.save_jobs) |job| {
             self.save_jobs = job.next;
             job.thread.join();
@@ -385,6 +390,7 @@ pub const App = struct {
             .dialog_event = onDialogEvent,
             .settings_add_shell = onSettingsAddShell,
             .await_startup_state = if (load_in_background) onAwaitStartupState else null,
+            .workspace_index_wake = onWorkspaceIndexWake,
         };
 
         self.syncPlatformThemeAndMetrics();
@@ -572,9 +578,15 @@ pub const App = struct {
 
     fn openFolder(self: *App, dir_path: []const u8) !void {
         if (!self.initial_layout_pending) self.stopWorkspaceTools(null);
+        self.cancelStartupIndex();
         try self.tree.setRoot(self.gpa, dir_path);
-        try self.walkDirectory(dir_path, "", 0, null);
-        try self.tree.rebuildVisible(self.gpa);
+        if (self.initial_layout_pending) {
+            self.startup_index = file_index.StartupJob.start(self.gpa, dir_path) catch null;
+        }
+        if (self.startup_index == null) {
+            try file_index.scan(&self.tree, self.gpa, dir_path);
+            try self.tree.rebuildVisible(self.gpa);
+        }
         self.selected_sidebar_node = null;
         self.sidebar_scroll = 0;
         self.target_sidebar_scroll = 0;
@@ -586,6 +598,7 @@ pub const App = struct {
 
     fn closeFolder(self: *App) void {
         if (self.tree.root_path == null) return;
+        self.cancelStartupIndex();
         self.cancelSidebarInline();
         self.stopWorkspaceTools(null);
         self.tree.clear(self.gpa);
@@ -600,6 +613,8 @@ pub const App = struct {
 
     fn refreshFileTree(self: *App, extra_expand_rel: ?[]const u8) !void {
         const root = self.tree.root_path orelse return;
+        const from_startup = self.startup_index != null;
+        self.cancelStartupIndex();
         const root_copy = try self.gpa.dupe(u8, root);
         defer self.gpa.free(root_copy);
 
@@ -621,10 +636,10 @@ pub const App = struct {
         }
 
         try self.tree.setRoot(self.gpa, root_copy);
-        try self.walkDirectory(root_copy, "", 0, null);
+        try file_index.scan(&self.tree, self.gpa, root_copy);
         for (self.tree.nodes.items) |*n| {
             if (n.is_dir) {
-                n.expanded = expanded_map.contains(n.rel_path);
+                n.expanded = expanded_map.contains(n.rel_path) or (from_startup and n.depth == 0);
             }
         }
         try self.tree.rebuildVisible(self.gpa);
@@ -632,76 +647,31 @@ pub const App = struct {
         platform.c.sweep_window_invalidate();
     }
 
-    fn walkDirectory(self: *App, abs_dir: []const u8, rel_prefix: []const u8, depth: u16, parent: ?usize) !void {
-        if (depth > 8 or self.tree.nodes.items.len > 4000) return;
+    fn cancelStartupIndex(self: *App) void {
+        const job = self.startup_index orelse return;
+        self.startup_index = null;
+        job.cancel();
+        if (!self.initial_layout_pending) platform.c.sweep_window_schedule_workspace_index_wake(false);
+    }
 
-        var entries_ptr: ?[*]platform.DirEntry = null;
-        var count: usize = 0;
-        if (!platform.c.sweep_list_dir(abs_dir.ptr, abs_dir.len, @ptrCast(&entries_ptr), &count)) return;
-        defer platform.c.sweep_free_dir_entries(entries_ptr, count);
-        if (count == 0 or entries_ptr == null) return;
-
-        const slice = entries_ptr.?[0..count];
-        var dirs: std.ArrayList([]const u8) = .empty;
-        defer dirs.deinit(self.gpa);
-        var files: std.ArrayList([]const u8) = .empty;
-        defer files.deinit(self.gpa);
-
-        for (slice) |e| {
-            if (e.name == null or e.name_len == 0) continue;
-            const name = e.name[0..e.name_len];
-            if (e.is_dir) {
-                if (!FileTree.shouldSkipDir(name)) try dirs.append(self.gpa, name);
-            } else {
-                try files.append(self.gpa, name);
+    fn onWorkspaceIndexWake(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *App = @ptrCast(@alignCast(ctx.?));
+        const job = self.startup_index orelse return;
+        if (!job.ready()) return;
+        self.startup_index = null;
+        platform.c.sweep_window_schedule_workspace_index_wake(false);
+        defer job.release();
+        if (job.take()) |tree| {
+            self.tree.deinit(self.gpa);
+            self.tree = tree;
+            if (self.active_dialog == .quick_open) {
+                self.updateQuickOpenItems(self.pending_quick_query.items);
+                self.pending_quick_query.clearRetainingCapacity();
             }
+        } else {
+            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Workspace Index", "Could not index the workspace.");
         }
-
-        const Less = struct {
-            fn cmp(_: void, a: []const u8, b: []const u8) bool {
-                return std.ascii.orderIgnoreCase(a, b) == .lt;
-            }
-        };
-        std.mem.sort([]const u8, dirs.items, {}, Less.cmp);
-        std.mem.sort([]const u8, files.items, {}, Less.cmp);
-
-        var full_buf: [4096]u8 = undefined;
-        const need_sep = abs_dir.len > 0 and abs_dir[abs_dir.len - 1] != '\\' and abs_dir[abs_dir.len - 1] != '/';
-        const full_prefix_len = abs_dir.len + @as(usize, @intFromBool(need_sep));
-        if (full_prefix_len >= full_buf.len) return;
-        @memcpy(full_buf[0..abs_dir.len], abs_dir);
-        if (need_sep) full_buf[abs_dir.len] = '\\';
-
-        var rel_buf: [4096]u8 = undefined;
-        const rel_prefix_len = if (rel_prefix.len == 0) 0 else rel_prefix.len + 1;
-        if (rel_prefix.len > 0) {
-            if (rel_prefix_len >= rel_buf.len) return;
-            @memcpy(rel_buf[0..rel_prefix.len], rel_prefix);
-            rel_buf[rel_prefix.len] = '\\';
-        }
-
-        for (dirs.items) |name| {
-            if (self.tree.nodes.items.len > 4000) return;
-            if (full_prefix_len + name.len > full_buf.len or rel_prefix_len + name.len > rel_buf.len) continue;
-            @memcpy(full_buf[full_prefix_len .. full_prefix_len + name.len], name);
-            const full = full_buf[0 .. full_prefix_len + name.len];
-            @memcpy(rel_buf[rel_prefix_len .. rel_prefix_len + name.len], name);
-            const rel = rel_buf[0 .. rel_prefix_len + name.len];
-            const idx = try self.tree.addNode(self.gpa, name, full, rel, true, depth, parent);
-            if (depth < 8) {
-                try self.walkDirectory(full, rel, depth + 1, idx);
-            }
-        }
-
-        for (files.items) |name| {
-            if (self.tree.nodes.items.len > 4000) return;
-            if (full_prefix_len + name.len > full_buf.len or rel_prefix_len + name.len > rel_buf.len) continue;
-            @memcpy(full_buf[full_prefix_len .. full_prefix_len + name.len], name);
-            const full = full_buf[0 .. full_prefix_len + name.len];
-            @memcpy(rel_buf[rel_prefix_len .. rel_prefix_len + name.len], name);
-            const rel = rel_buf[0 .. rel_prefix_len + name.len];
-            _ = try self.tree.addNode(self.gpa, name, full, rel, false, depth, parent);
-        }
+        platform.c.sweep_window_invalidate();
     }
 
     fn findDoc(self: *const App, doc_id: u32) ?*Document {
@@ -1767,6 +1737,7 @@ pub const App = struct {
     }
 
     fn openQuickOpen(self: *App) void {
+        self.pending_quick_query.clearRetainingCapacity();
         self.filterQuickOpenItems("") catch return;
         self.openDialog(.quick_open, .{
             .kind = platform.c.SWEEP_DIALOG_QUICK_OPEN,
@@ -1785,6 +1756,15 @@ pub const App = struct {
             .match_current = 0,
             .match_total = 0,
         });
+    }
+
+    fn updateQuickOpenItems(self: *App, query: []const u8) void {
+        self.filterQuickOpenItems(query) catch {};
+        platform.c.sweep_dialog_update_items(
+            if (self.dialog_items.items.len > 0) self.dialog_items.items.ptr else null,
+            self.dialog_items.items.len,
+            0,
+        );
     }
 
     fn openGoToLine(self: *App) void {
@@ -3476,6 +3456,11 @@ pub const App = struct {
             }
         }
 
+        if (self.startup_index != null and self.sidebar_inline_kind == .none) {
+            platform.drawTextUi(slide_x + 12, sr.y + 39, full_w - 24, 18, "Indexing files…", 0, cp.text_muted, 235);
+            return;
+        }
+
         const active_doc = self.activeEditorDoc();
         const active_path = if (active_doc) |d| d.path else null;
 
@@ -4138,6 +4123,9 @@ pub const App = struct {
 
     fn finishInitialLayout(self: *App) void {
         self.initial_layout_pending = false;
+        if (self.startup_index) |job| {
+            if (job.ready()) onWorkspaceIndexWake(self) else platform.c.sweep_window_schedule_workspace_index_wake(true);
+        }
         self.layoutWorkspace();
         if (self.panes.focusedLeaf()) |pane| {
             for (self.docs.items) |doc| self.ensureCaretVisible(doc, pane);
@@ -6071,12 +6059,11 @@ pub const App = struct {
                         0,
                     );
                 } else if (self.active_dialog == .quick_open) {
-                    self.filterQuickOpenItems(t1) catch {};
-                    platform.c.sweep_dialog_update_items(
-                        if (self.dialog_items.items.len > 0) self.dialog_items.items.ptr else null,
-                        self.dialog_items.items.len,
-                        0,
-                    );
+                    if (self.startup_index != null) {
+                        self.pending_quick_query.clearRetainingCapacity();
+                        self.pending_quick_query.appendSlice(self.gpa, t1) catch {};
+                    }
+                    self.updateQuickOpenItems(t1);
                 } else if (self.active_dialog == .find_replace) {
                     self.search_query.clearRetainingCapacity();
                     self.search_query.appendSlice(self.gpa, t1) catch {};
