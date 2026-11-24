@@ -831,13 +831,71 @@ pub const Document = struct {
             if (i < primary) delta_before_primary += @as(isize, @intCast(edit.text.len)) - @as(isize, @intCast(edit.end - edit.start));
         }
 
+        const position = @as(usize, @intCast(@as(isize, @intCast(edits[primary].start)) + delta_before_primary)) + edits[primary].text.len;
+        const after = Selection.caret(position);
+        try self.commitTextEdits(gpa, edits, inserted_bytes, inserted_lines, &.{after}, 0, timestamp_ms);
+    }
+
+    /// Apply a formatter's output as one undo step, leaving shared prefix/suffix
+    /// bytes in the piece table and retaining cursor positions where possible.
+    pub fn applyFormatted(self: *Document, gpa: std.mem.Allocator, before: []const u8, after: []const u8, timestamp_ms: i64) !bool {
+        var start = std.mem.indexOfDiff(u8, before, after) orelse return false;
+        while (!textBoundary(before, start) or !textBoundary(after, start)) start -= 1;
+        var old_end = before.len;
+        var new_end = after.len;
+        while (old_end > start and new_end > start and before[old_end - 1] == after[new_end - 1]) {
+            old_end -= 1;
+            new_end -= 1;
+        }
+        while (!textBoundary(before, old_end) or !textBoundary(after, new_end)) {
+            old_end += 1;
+            new_end += 1;
+        }
+
+        var local: [8]Selection = undefined;
+        const count = self.cursors.items.items.len;
+        const mapped = if (count <= local.len) local[0..count] else try gpa.alloc(Selection, count);
+        defer if (count > local.len) gpa.free(mapped);
+        const first_line = self.table.offsetToLineCol(start).line;
+        var mapper: FormatCursorMap = .{
+            .text = after,
+            .start = start,
+            .old_end = old_end,
+            .new_end = new_end,
+            .line = first_line,
+            .line_start = self.table.lineRange(first_line).start,
+        };
+        for (self.cursors.items.items, mapped) |sel, *out| {
+            const lo = mapper.offset(&self.table, sel.start());
+            const hi = if (sel.isEmpty()) lo else mapper.offset(&self.table, sel.end());
+            out.* = if (sel.anchor <= sel.head) .{ .anchor = lo, .head = hi } else .{ .anchor = hi, .head = lo };
+        }
+        var cursors: CursorSet = .{ .items = .fromOwnedSlice(mapped), .primary = self.cursors.primary };
+        cursors.normalize();
+
+        const text = after[start..new_end];
+        try self.commitTextEdits(gpa, &.{.{ .start = start, .end = old_end, .text = text }}, text.len, std.mem.count(u8, text, "\n"), cursors.items.items, cursors.primary, timestamp_ms);
+        if (std.mem.findScalar(u8, after, '\n')) |end| {
+            self.table.line_ending = if (end > 0 and after[end - 1] == '\r') .crlf else .lf;
+        }
+        return true;
+    }
+
+    fn commitTextEdits(
+        self: *Document,
+        gpa: std.mem.Allocator,
+        edits: []const TextEdit,
+        inserted_bytes: usize,
+        inserted_lines: usize,
+        after: []const Selection,
+        after_primary: usize,
+        timestamp_ms: i64,
+    ) !void {
         // Reserve before recording; the edit phase cannot allocate or partially apply.
         try self.table.add.ensureUnusedCapacity(gpa, inserted_bytes);
         try self.table.pieces.ensureUnusedCapacity(gpa, 3 * edits.len);
         try self.syntax_cache.states.ensureTotalCapacity(gpa, self.table.lineCount() + inserted_lines);
         const line_hint = self.table.offsetToLineCol(edits[0].start).line;
-        const position = @as(usize, @intCast(@as(isize, @intCast(edits[primary].start)) + delta_before_primary)) + edits[primary].text.len;
-        const after = Selection.caret(position);
 
         const ops = try gpa.alloc(EditOp, edits.len);
         errdefer gpa.free(ops);
@@ -853,7 +911,7 @@ pub const Document = struct {
                 .inserted = try gpa.dupe(u8, edit.text),
             };
         }
-        try self.history.recordOwned(gpa, .fromOwnedSlice(ops), self.cursors.items.items, self.cursors.primary, &.{after}, 0, .other, timestamp_ms, line_hint);
+        try self.history.recordOwned(gpa, .fromOwnedSlice(ops), self.cursors.items.items, self.cursors.primary, after, after_primary, .other, timestamp_ms, line_hint);
         var index = edits.len;
         while (index != 0) {
             index -= 1;
@@ -861,7 +919,7 @@ pub const Document = struct {
             self.table.delete(gpa, edit.start, edit.end - edit.start) catch unreachable;
             self.table.insert(gpa, edit.start, edit.text) catch unreachable;
         }
-        self.cursors.setSingle(gpa, after) catch unreachable;
+        self.cursors.restoreSlice(gpa, after, after_primary) catch unreachable;
         self.syntax_cache.ensureLineCount(gpa, self.table.lineCount()) catch unreachable;
         self.syntax_cache.invalidateFrom(line_hint);
     }
@@ -941,6 +999,72 @@ pub const Document = struct {
         return path;
     }
 };
+
+fn textBoundary(bytes: []const u8, offset: usize) bool {
+    return offset == 0 or offset == bytes.len or
+        (bytes[offset] & 0xc0 != 0x80 and !(bytes[offset - 1] == '\r' and bytes[offset] == '\n'));
+}
+
+const FormatCursorMap = struct {
+    text: []const u8,
+    start: usize,
+    old_end: usize,
+    new_end: usize,
+    line: usize,
+    line_start: usize,
+    line_end: ?usize = null,
+
+    // Called in ascending order: scan each formatted line at most once.
+    fn offset(self: *FormatCursorMap, old: *const PieceTable, pos: usize) usize {
+        if (pos <= self.start) return pos;
+        if (pos >= self.old_end) return self.new_end + (pos - self.old_end);
+        const lc = old.offsetToLineCol(pos);
+        var end = self.line_end orelse self.nextLineEnd();
+        while (self.line < lc.line and end < self.new_end) {
+            self.line += 1;
+            self.line_start = end + 1;
+            end = self.nextLineEnd();
+        }
+        var mapped = std.math.clamp(self.line_start + @min(lc.col, end - self.line_start), self.start, self.new_end);
+        while (!textBoundary(self.text, mapped)) mapped -= 1;
+        return mapped;
+    }
+
+    fn nextLineEnd(self: *FormatCursorMap) usize {
+        const end = if (std.mem.findScalar(u8, self.text[self.line_start..self.new_end], '\n')) |i|
+            self.line_start + i
+        else
+            self.new_end;
+        self.line_end = end;
+        return end;
+    }
+};
+
+test "formatting keeps cursors around the change and undo restores bytes and dirty state" {
+    const gpa = std.testing.allocator;
+    const before = "let x= 'é';\r\n  x  ++;\r\n";
+    const after = "let x = 'ê';\n  x++;\n";
+    var doc = try Document.initFromFileBytes(gpa, 1, "main.js", before);
+    defer doc.deinit(gpa);
+    try doc.cursors.setSingle(gpa, Selection.caret(4));
+    try doc.cursors.addCursor(gpa, .{ .anchor = before.len, .head = before.len - 2 });
+
+    try std.testing.expect(try doc.applyFormatted(gpa, before, after, 1000));
+    doc.markSaved();
+    try std.testing.expectEqual(@as(usize, 4), doc.cursors.items.items[0].head);
+    try std.testing.expectEqual(after.len, doc.cursors.primarySelection().anchor);
+    try std.testing.expect(try doc.undo(gpa));
+    const undone = try doc.exportBytes(gpa);
+    defer gpa.free(undone);
+    try std.testing.expectEqualStrings(before, undone);
+    try std.testing.expect(doc.isDirty());
+    try std.testing.expectEqual(before.len - 2, doc.cursors.primarySelection().head);
+    try std.testing.expect(try doc.redo(gpa));
+    const redone = try doc.exportBytes(gpa);
+    defer gpa.free(redone);
+    try std.testing.expectEqualStrings(after, redone);
+    try std.testing.expect(!doc.isDirty());
+}
 
 test "document multi-cursor editing, comment toggle, line move, replaceAll, undo/redo" {
     const gpa = std.testing.allocator;

@@ -55,6 +55,7 @@ constexpr UINT_PTR kToastTimerId = 3;
 constexpr UINT_PTR kLspWakeTimerId = 4;
 constexpr UINT_PTR kLspOutputTimerId = 5;
 constexpr UINT kLspOutputMessage = WM_APP + 3;
+constexpr UINT kFormatterDoneMessage = WM_APP + 4;
 
 HWND mainHwnd = nullptr;
 SweepWindowCallbacks gCallbacks = {};
@@ -708,6 +709,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case kLspOutputMessage:
         dispatchLspOutput(hwnd);
         return 0;
+    case kFormatterDoneMessage:
+        if (gCallbacks.formatter_done) gCallbacks.formatter_done(gCallbacks.context, reinterpret_cast<void*>(lp));
+        return 0;
     case WM_TIMER:
         if (wp == kTickTimerId) {
             KillTimer(hwnd, kTickTimerId);
@@ -770,6 +774,19 @@ HWND sweep_native_window() {
 
 bool sweep_lsp_post_output_internal(HWND hwnd) {
     return PostMessageW(hwnd, kLspOutputMessage, 0, 0) != FALSE;
+}
+
+extern "C" void* sweep_window_formatter_target(void) {
+    return mainHwnd;
+}
+
+extern "C" void sweep_window_post_formatter_done(void* target, void* job) {
+    HWND hwnd = static_cast<HWND>(target);
+    // A full queue is temporary. If the window was destroyed, App::deinit owns cleanup.
+    while (!PostMessageW(hwnd, kFormatterDoneMessage, 0, reinterpret_cast<LPARAM>(job)) &&
+           GetLastError() == ERROR_NOT_ENOUGH_QUOTA && IsWindow(hwnd)) {
+        Sleep(1);
+    }
 }
 
 extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test) {

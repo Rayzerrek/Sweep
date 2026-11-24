@@ -140,6 +140,7 @@ typedef struct {
     // Runs on the window thread. bytes is borrowed; NULL means launch failure or exit.
     void (*lsp_message)(void* ctx, uint32_t token, const uint8_t* bytes, size_t len);
     void (*lsp_wake)(void* ctx);
+    void (*formatter_done)(void* ctx, void* job);
 } SweepWindowCallbacks;
 
 typedef struct {
@@ -158,6 +159,8 @@ void sweep_window_set_chrome_palette(SweepChromePalette palette);
 void sweep_window_set_fonts(const uint8_t* family_utf8, size_t len, float editor_size, float terminal_size, float* out_ed_w, float* out_ed_h, float* out_term_w, float* out_term_h);
 void sweep_window_schedule_cursor_wake(uint32_t delay_ms);
 void sweep_window_schedule_lsp_wake(uint32_t delay_ms);
+void* sweep_window_formatter_target(void);
+void sweep_window_post_formatter_done(void* target, void* job);
 void sweep_window_toast(uint32_t kind, const uint8_t* title, size_t title_len, const uint8_t* msg, size_t msg_len);
 void sweep_window_set_caption_drag_region(float drag_start_x_dip, float right_reserved_dip, float titlebar_height_dip);
 bool sweep_animations_enabled(void);
@@ -195,6 +198,11 @@ void sweep_window_paste_clipboard(void);
 bool sweep_read_file(const uint8_t* path_utf8, size_t path_len, uint8_t** out_bytes, size_t* out_len);
 void sweep_free_buffer(uint8_t* ptr);
 bool sweep_write_file(const uint8_t* path_utf8, size_t path_len, const uint8_t* bytes, size_t len);
+
+// Direct process launch. On success stdout is owned by the caller (sweep_free_buffer).
+// Returns 1 for process/IO failure, 2 for timeout, 3 for oversized stdout.
+int sweep_formatter_run(const char* const* argv, size_t argc, const char* cwd,
+                        const uint8_t* input, size_t input_len, uint8_t** output, size_t* output_len);
 // Per-user session storage; read returns 1 (free with sweep_free_buffer), 0 if absent, or -1 on failure.
 #define SWEEP_SESSION_MAX_BYTES (1024 * 1024)
 int sweep_read_session(uint8_t** out_bytes, size_t* out_len);
