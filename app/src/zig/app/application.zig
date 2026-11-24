@@ -1337,10 +1337,27 @@ pub const App = struct {
         }
     }
 
+    fn prepareForModal(self: *App, close_existing_dialog: bool) void {
+        self.clearPointerPress();
+        self.dismissCompletion();
+        self.clearHover();
+        self.context_menu.close();
+        if (close_existing_dialog and self.active_dialog != .none) {
+            self.active_dialog = .none;
+            platform.c.sweep_dialog_close();
+        }
+    }
+
+    fn openDialog(self: *App, dialog_kind: ActiveDialog, req: platform.c.SweepDialogRequest) void {
+        self.prepareForModal(false);
+        self.active_dialog = dialog_kind;
+        _ = platform.c.sweep_dialog_open(req);
+        platform.c.sweep_window_invalidate();
+    }
+
     fn openCommandPalette(self: *App) void {
         self.filterCommandPaletteItems("") catch return;
-        self.active_dialog = .command_palette;
-        _ = platform.c.sweep_dialog_open(.{
+        self.openDialog(.command_palette, .{
             .kind = platform.c.SWEEP_DIALOG_COMMAND_PALETTE,
             .selected = 0,
             .title = platform.text("Command Palette"),
@@ -1361,8 +1378,7 @@ pub const App = struct {
 
     fn openQuickOpen(self: *App) void {
         self.filterQuickOpenItems("") catch return;
-        self.active_dialog = .quick_open;
-        _ = platform.c.sweep_dialog_open(.{
+        self.openDialog(.quick_open, .{
             .kind = platform.c.SWEEP_DIALOG_QUICK_OPEN,
             .selected = 0,
             .title = platform.text("Quick Open"),
@@ -1382,8 +1398,7 @@ pub const App = struct {
     }
 
     fn openGoToLine(self: *App) void {
-        self.active_dialog = .goto_line;
-        _ = platform.c.sweep_dialog_open(.{
+        self.openDialog(.goto_line, .{
             .kind = platform.c.SWEEP_DIALOG_QUICK_INPUT,
             .selected = 0,
             .title = platform.text("Go to Line[:Column]"),
@@ -1417,10 +1432,9 @@ pub const App = struct {
                 }
             }
         }
-        self.active_dialog = .find_replace;
         const cur: u32 = if (doc.search.active_match) |idx| @intCast(idx + 1) else 0;
         const tot: u32 = @intCast(doc.search.matches.items.len);
-        _ = platform.c.sweep_dialog_open(.{
+        self.openDialog(.find_replace, .{
             .kind = platform.c.SWEEP_DIALOG_FIND_REPLACE,
             .selected = 0,
             .title = platform.text("Find"),
@@ -1437,12 +1451,10 @@ pub const App = struct {
             .match_current = cur,
             .match_total = tot,
         });
-        platform.c.sweep_window_invalidate();
     }
 
     fn openSettings(self: *App) void {
-        self.active_dialog = .settings;
-        _ = platform.c.sweep_dialog_open(.{
+        self.openDialog(.settings, .{
             .kind = platform.c.SWEEP_DIALOG_SETTINGS,
             .selected = 0,
             .title = platform.text("Settings"),
@@ -1461,8 +1473,7 @@ pub const App = struct {
         });
     }
     fn openQuickInput(self: *App, kind: ActiveDialog, title: []const u8, desc: []const u8, initial: []const u8) void {
-        self.active_dialog = kind;
-        _ = platform.c.sweep_dialog_open(.{
+        self.openDialog(kind, .{
             .kind = platform.c.SWEEP_DIALOG_QUICK_INPUT,
             .selected = 0,
             .title = platform.text(title),
@@ -1859,8 +1870,7 @@ pub const App = struct {
         const name = baseName(path);
         const title = if (is_dir) "Delete Folder" else "Delete File";
         const desc = std.fmt.bufPrint(&msg_buf, "Move '{s}' to the Recycle Bin?", .{name}) catch "Move item to Recycle Bin?";
-        self.active_dialog = .sidebar_confirm_delete;
-        _ = platform.c.sweep_dialog_open(.{
+        self.openDialog(.sidebar_confirm_delete, .{
             .kind = platform.c.SWEEP_DIALOG_CONFIRM_CLOSE,
             .selected = 0,
             .title = platform.text(title),
@@ -2089,8 +2099,7 @@ pub const App = struct {
     fn openConfirmCloseDialog(self: *App, file_name: []const u8) void {
         var msg_buf: [512]u8 = undefined;
         const desc = std.fmt.bufPrint(&msg_buf, "Do you want to save changes to '{s}' before closing?", .{file_name}) catch "Save changes before closing?";
-        self.active_dialog = .confirm_close;
-        _ = platform.c.sweep_dialog_open(.{
+        self.openDialog(.confirm_close, .{
             .kind = platform.c.SWEEP_DIALOG_CONFIRM_CLOSE,
             .selected = 0,
             .title = platform.text("Unsaved Changes"),
@@ -2115,6 +2124,7 @@ pub const App = struct {
         switch (cmd) {
             .new_file => _ = self.newScratchDoc() catch {},
             .open_file => {
+                self.prepareForModal(false);
                 var buf: [4096]u8 = undefined;
                 var len: usize = 0;
                 if (platform.c.sweep_open_file_dialog(&buf, buf.len, &len) and len > 0) {
@@ -2122,6 +2132,7 @@ pub const App = struct {
                 }
             },
             .open_folder => {
+                self.prepareForModal(false);
                 var buf: [4096]u8 = undefined;
                 var len: usize = 0;
                 if (platform.c.sweep_open_folder_dialog(&buf, buf.len, &len) and len > 0) {
@@ -2569,7 +2580,7 @@ pub const App = struct {
     }
 
     fn completionEditor(self: *const App) ?*Document {
-        if (self.sidebar_focused or self.active_dialog != .none or self.context_menu.is_open) return null;
+        if (self.sidebar_focused or (self.active_dialog != .none and self.active_dialog != .find_replace) or self.context_menu.is_open) return null;
         return self.focusedEditorDocument();
     }
 
@@ -4310,10 +4321,104 @@ pub const App = struct {
         return lr.start + visual_col.byteOffsetAtVisualCol(stack_buf[0..copy_len], vis_col, doc.tab_size);
     }
 
+    fn sidebarVisibleRowAt(self: *const App, y: f32) ?usize {
+        const m = self.settings.metrics();
+        const rel_y = y - (m.titlebar_height + 34.0) + self.sidebar_scroll;
+        if (rel_y < 0) return null;
+        const raw_row: usize = @intFromFloat(@floor(rel_y / 24.0));
+        const inserting = (self.sidebar_inline_kind == .new_file or self.sidebar_inline_kind == .new_folder);
+        if (inserting) {
+            if (raw_row == self.sidebar_inline_insert_vis_idx) return null;
+            return if (raw_row > self.sidebar_inline_insert_vis_idx) raw_row - 1 else raw_row;
+        }
+        return raw_row;
+    }
+
+    fn hitSidebarAction(self: *const App, x: f32, y: f32) ?SidebarActionHit {
+        const m = self.settings.metrics();
+        const sb_w = self.effectiveSidebarWidth();
+        if (sb_w <= 10.0 or !self.sidebarRect().contains(x, y)) return null;
+        if (self.tree.root_path == null) {
+            if (y >= m.titlebar_height + 16.0 and y <= m.titlebar_height + 44.0) {
+                return .{ .kind = .open_folder };
+            }
+            return null;
+        }
+        if (y < m.titlebar_height + 32.0) {
+            const hx0 = sidebarHeaderActionX(sb_w, 0);
+            const hx1 = sidebarHeaderActionX(sb_w, 1);
+            if (x >= hx0 and x < hx0 + 20.0) return .{ .kind = .header_new_file };
+            if (x >= hx1 and x < hx1 + 20.0) return .{ .kind = .header_new_folder };
+            return null;
+        }
+        const vis_i = self.sidebarVisibleRowAt(y) orelse return null;
+        if (vis_i >= self.tree.visible_indices.items.len) return null;
+        const node_idx = self.tree.visible_indices.items[vis_i];
+        const node = self.tree.nodes.items[node_idx];
+        const allow_row_actions = (self.hovered_sidebar_row == vis_i) or
+            (if (self.pressed_sidebar_btn) |p| p.node_idx == node_idx else false);
+        if (!allow_row_actions) return null;
+        const full_w = @max(m.sidebar_width, 140.0);
+        const slide_x = sb_w - full_w;
+        const rx_del = slide_x + full_w - 26.0;
+        const rx_ren = rx_del - 20.0;
+        const rx_new = rx_ren - 20.0;
+        if (x >= rx_del and x < rx_del + 18.0) return .{ .kind = .row_delete, .node_idx = node_idx };
+        if (x >= rx_ren and x < rx_ren + 18.0) return .{ .kind = .row_rename, .node_idx = node_idx };
+        if (node.is_dir and x >= rx_new and x < rx_new + 18.0) return .{ .kind = .row_new_file, .node_idx = node_idx };
+        return null;
+    }
+
+    fn finishSidebarClick(self: *App, x: f32, y: f32) void {
+        const pressed = self.pressed_sidebar_btn orelse return;
+        const over = self.hitSidebarAction(x, y);
+        self.clearPointerPress();
+        const hit = over orelse return;
+        if (!std.meta.eql(hit, pressed)) return;
+        switch (hit.kind) {
+            .open_folder => self.executeCommand(.open_folder),
+            .header_new_file => self.beginSidebarNewFile(.{ .selection = self.selected_sidebar_node }),
+            .header_new_folder => self.beginSidebarNewFolder(.{ .selection = self.selected_sidebar_node }),
+            .row_delete => if (hit.node_idx) |idx| {
+                if (idx < self.tree.nodes.items.len) {
+                    const node = self.tree.nodes.items[idx];
+                    self.beginSidebarDelete(node.full_path, node.is_dir);
+                }
+            },
+            .row_rename => if (hit.node_idx) |idx| {
+                if (idx < self.tree.nodes.items.len) {
+                    self.beginSidebarInlineRename(idx);
+                }
+            },
+            .row_new_file => if (hit.node_idx) |idx| {
+                if (idx < self.tree.nodes.items.len and self.tree.nodes.items[idx].is_dir) {
+                    self.beginSidebarNewFile(.{ .node = idx });
+                }
+            },
+        }
+    }
+
+    fn finishMiddleTabClick(self: *App, x: f32, y: f32) void {
+        const close_id = self.middle_pressed_tab_doc orelse return;
+        self.middle_pressed_tab_doc = null;
+        const m = self.settings.metrics();
+        if (y >= m.titlebar_height) return;
+        self.updateTabLayout();
+        switch (self.tab_bar.hitTest(x, y)) {
+            .tab, .close => |idx| {
+                const id = self.docs.items[idx].id;
+                if (id == close_id) self.closeDocById(id, false) catch {};
+            },
+            else => {},
+        }
+    }
+
     fn clearPointerPress(self: *App) void {
         self.dragging_divider_id = null;
         self.dragging_sidebar_edge = false;
         self.selecting_editor = false;
+        self.pressed_sidebar_btn = null;
+        self.middle_pressed_tab_doc = null;
         if (self.scrollbars.dragging != .none) {
             self.scrollbars.dragging = .none;
             platform.c.sweep_window_request_animation_frame();
@@ -4515,17 +4620,20 @@ pub const App = struct {
         if (!down) {
             if (btn == 0) {
                 self.finishTitlebarClick(x, y);
+                self.finishSidebarClick(x, y);
                 self.clearPointerPress();
+            } else if (btn == 2) {
+                self.finishMiddleTabClick(x, y);
             }
             return;
         }
 
-        // Middle-click tab closes it
+        // Middle-click tab closes on release
         if (btn == 2 and y < m.titlebar_height) {
             self.updateTabLayout();
             switch (self.tab_bar.hitTest(x, y)) {
-                .tab, .close => |idx| self.closeDocById(self.docs.items[idx].id, false) catch {},
-                else => {},
+                .tab, .close => |idx| self.middle_pressed_tab_doc = self.docs.items[idx].id,
+                else => self.middle_pressed_tab_doc = null,
             }
             return;
         }
@@ -4591,75 +4699,34 @@ pub const App = struct {
         // Sidebar clicks (header actions, Open Folder CTA, inline row actions, tree selection)
         if (sb_w > 10.0 and self.sidebarRect().contains(x, y)) {
             self.sidebar_focused = true;
-            if (self.tree.root_path == null) {
-                if (y >= m.titlebar_height + 16.0 and y <= m.titlebar_height + 44.0) {
-                    self.executeCommand(.open_folder);
-                }
+            if (self.hitSidebarAction(x, y)) |hit| {
+                self.pressed_sidebar_btn = hit;
+                if (hit.node_idx) |idx| self.selected_sidebar_node = idx;
+                platform.c.sweep_window_invalidate();
                 return;
             }
+            if (self.tree.root_path == null) return;
 
-            // New File and New Folder header actions.
-            if (y < m.titlebar_height + 32.0) {
-                const hx0 = sidebarHeaderActionX(sb_w, 0);
-                const hx1 = sidebarHeaderActionX(sb_w, 1);
-                if (x >= hx0 and x < hx0 + 20.0) {
-                    self.beginSidebarNewFile(.{ .selection = self.selected_sidebar_node });
-                } else if (x >= hx1 and x < hx1 + 20.0) {
-                    self.beginSidebarNewFolder(.{ .selection = self.selected_sidebar_node });
-                }
-                return;
-            }
+            if (self.sidebarVisibleRowAt(y)) |vis_i| {
+                if (vis_i < self.tree.visible_indices.items.len) {
+                    const node_idx = self.tree.visible_indices.items[vis_i];
+                    const node = self.tree.nodes.items[node_idx];
+                    self.selected_sidebar_node = node_idx;
 
-            const rel_y = y - (m.titlebar_height + 34.0) + self.sidebar_scroll;
-            if (rel_y >= 0) {
-                const raw_row: usize = @intFromFloat(@floor(rel_y / 24.0));
-                const inserting = (self.sidebar_inline_kind == .new_file or self.sidebar_inline_kind == .new_folder);
-                const vis_i_opt: ?usize = if (inserting) blk: {
-                    if (raw_row == self.sidebar_inline_insert_vis_idx) break :blk null;
-                    break :blk if (raw_row > self.sidebar_inline_insert_vis_idx) raw_row - 1 else raw_row;
-                } else raw_row;
-                if (vis_i_opt) |vis_i| {
-                    if (vis_i < self.tree.visible_indices.items.len) {
-                        const node_idx = self.tree.visible_indices.items[vis_i];
-                        const node = self.tree.nodes.items[node_idx];
-                        self.selected_sidebar_node = node_idx;
-
-                        // Check inline hover actions on row right edge
-                        if (self.hovered_sidebar_row == vis_i) {
-                            const full_w = @max(m.sidebar_width, 140.0);
-                            const slide_x = sb_w - full_w;
-                            const rx_del = slide_x + full_w - 26.0;
-                            const rx_ren = rx_del - 20.0;
-                            const rx_new = rx_ren - 20.0;
-                            if (x >= rx_del and x < rx_del + 18.0) {
-                                self.beginSidebarDelete(node.full_path, node.is_dir);
-                                return;
-                            }
-                            if (x >= rx_ren and x < rx_ren + 18.0) {
-                                self.beginSidebarInlineRename(node_idx);
-                                return;
-                            }
-                            if (node.is_dir and x >= rx_new and x < rx_new + 18.0) {
-                                self.beginSidebarNewFile(.{ .node = node_idx });
-                                return;
-                            }
+                    if (node.is_dir) {
+                        self.last_toggled_dir_idx = node_idx;
+                        self.dir_expand_start_ms = platform.timeMs();
+                        self.tree.toggleDir(self.gpa, node_idx) catch {};
+                        if (platform.c.sweep_animations_enabled()) {
+                            platform.c.sweep_window_request_animation_frame();
                         }
-
-                        if (node.is_dir) {
-                            self.last_toggled_dir_idx = node_idx;
-                            self.dir_expand_start_ms = platform.timeMs();
-                            self.tree.toggleDir(self.gpa, node_idx) catch {};
-                            if (platform.c.sweep_animations_enabled()) {
-                                platform.c.sweep_window_request_animation_frame();
-                            }
-                            platform.c.sweep_window_invalidate();
-                        } else {
-                            self.openFile(node.full_path) catch {};
-                        }
-                    } else {
-                        self.selected_sidebar_node = null;
                         platform.c.sweep_window_invalidate();
+                    } else {
+                        self.openFile(node.full_path) catch {};
                     }
+                } else {
+                    self.selected_sidebar_node = null;
+                    platform.c.sweep_window_invalidate();
                 }
             } else {
                 self.selected_sidebar_node = null;
@@ -4857,7 +4924,7 @@ pub const App = struct {
         if (self.panes.hitTestPane(x, y)) |pid| {
             if (self.panes.findLeaf(pid)) |leaf| {
                 if (leaf.kind == .editor and y >= leaf.bounds.y + (if (self.multiplePanesVisible()) m.pane_header_height else 0)) {
-                    if (self.lsp_enabled and self.completion_popup == null and self.active_dialog == .none and !self.selecting_editor) {
+                    if (self.lsp_enabled and self.completion_popup == null and (self.active_dialog == .none or self.active_dialog == .find_replace) and !self.selecting_editor) {
                         if (self.hover_bounds) |hb| {
                             if (hb.contains(x, y)) return platform.c.SWEEP_CURSOR_ARROW;
                         }
