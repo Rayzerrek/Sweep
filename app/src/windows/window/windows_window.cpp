@@ -80,6 +80,7 @@ bool gClientPointerDown = false;
 bool gTrackingLeave = false;
 bool gWindowActive = true;
 bool gStartupComplete = false;
+bool gCloseAfterStartup = false;
 bool gAnimationsEnabled = true;
 uint32_t gActiveCursorKind = SWEEP_CURSOR_ARROW;
 HCURSOR gCursors[5] = {};
@@ -748,6 +749,10 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_CLOSE:
+        if (!gStartupComplete) {
+            gCloseAfterStartup = true;
+            return 0;
+        }
         if (gCallbacks.close_requested && !gCallbacks.close_requested(gCallbacks.context)) {
             return 0;
         }
@@ -796,9 +801,9 @@ extern "C" void sweep_window_post_formatter_done(void* target, void* job) {
 extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    gCallbacks = callbacks;
     gSmokeTestMode = smoke_test;
     gStartupComplete = false;
+    gCloseAfterStartup = false;
     refreshAnimationsEnabled();
     initCachedCursors();
 
@@ -838,6 +843,13 @@ extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test)
 
     gRenderer.fonts.setCodeFonts(gConfiguredFontFamily, gConfiguredEdSize, gConfiguredTermSize, gEditorCellW, gEditorCellH, gTermCellW, gTermCellH);
     applyDwmWindowFrame(mainHwnd);
+    if (callbacks.await_startup_state && !callbacks.await_startup_state(callbacks.context)) {
+        DestroyWindow(mainHwnd);
+        mainHwnd = nullptr;
+        CoUninitialize();
+        return 1;
+    }
+    gCallbacks = callbacks;
     initializeDialogs(mainHwnd, callbacks);
 
     RECT cr = {};
@@ -860,6 +872,7 @@ extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test)
 
     ShowWindow(mainHwnd, SW_SHOW);
     UpdateWindow(mainHwnd);
+    if (gCloseAfterStartup) PostMessageW(mainHwnd, WM_CLOSE, 0, 0);
 
     MSG msg = {};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

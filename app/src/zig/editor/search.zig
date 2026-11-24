@@ -100,6 +100,23 @@ pub const SearchState = struct {
         }
     }
 
+    /// Returns the first match that has not ended at `offset`, or the match count.
+    pub fn firstMatchEndingAfter(self: *const SearchState, offset: usize) usize {
+        // findAll appends non-overlapping matches in document order.
+        const matches = self.matches.items;
+        var lo: usize = 0;
+        var hi = matches.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (matches[mid].end <= offset) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
     fn wordOk(haystack: []const u8, start: usize, len: usize, whole_word: bool) bool {
         if (!whole_word) return true;
         const left_ok = start == 0 or !cursor.isWordByte(haystack[start - 1]);
@@ -159,4 +176,24 @@ test "search case-insensitive whole-word and wrap navigation" {
     try s.setQuery(gpa, "_2");
     try s.findAll(gpa, &table, 0);
     try std.testing.expectEqual(@as(usize, 1), s.matches.items.len);
+}
+
+test "search highlight lookup retains matches crossing a line boundary" {
+    const gpa = std.testing.allocator;
+    var table = try PieceTable.initFromBytes(gpa, "x y\r\nx y\r\nx y");
+    defer table.deinit(gpa);
+
+    var s = SearchState.init();
+    defer s.deinit(gpa);
+
+    try s.setQuery(gpa, "y\r\nx");
+    try s.findAll(gpa, &table, 0);
+    try std.testing.expectEqual(@as(usize, 2), s.matches.items.len);
+    try std.testing.expectEqual(@as(usize, 0), s.firstMatchEndingAfter(table.lineRange(1).start));
+    try std.testing.expectEqual(@as(usize, 1), s.firstMatchEndingAfter(6));
+    try std.testing.expectEqual(@as(usize, 1), s.firstMatchEndingAfter(table.lineRange(2).start));
+    try std.testing.expectEqual(@as(usize, 2), s.firstMatchEndingAfter(11));
+
+    s.clear();
+    try std.testing.expectEqual(@as(usize, 0), s.firstMatchEndingAfter(11));
 }

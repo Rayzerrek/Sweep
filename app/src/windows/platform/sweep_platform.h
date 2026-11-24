@@ -144,6 +144,8 @@ typedef struct {
     void (*lsp_message)(void* ctx, uint32_t token, const uint8_t* bytes, size_t len);
     void (*lsp_wake)(void* ctx);
     void (*formatter_done)(void* ctx, void* job);
+    // Optional; joins workspace loading before the first App callback.
+    bool (*await_startup_state)(void* ctx);
 } SweepWindowCallbacks;
 
 typedef struct {
@@ -221,12 +223,19 @@ bool sweep_write_session(const uint8_t* bytes, size_t len);
 #define SWEEP_SHELL_PROFILES_MAX_BYTES (512 * 1024)
 int sweep_read_shell_profiles(uint8_t** out_bytes, size_t* out_len);
 bool sweep_write_shell_profiles(const uint8_t* bytes, size_t len);
+typedef enum {
+    SWEEP_PATH_MISSING,
+    SWEEP_PATH_FILE,
+    SWEEP_PATH_DIRECTORY
+} SweepPathKind;
+SweepPathKind sweep_path_kind(const uint8_t* path_utf8, size_t path_len);
 bool sweep_path_is_dir(const uint8_t* path_utf8, size_t path_len);
 bool sweep_path_exists(const uint8_t* path_utf8, size_t path_len);
 bool sweep_create_dir(const uint8_t* path_utf8, size_t path_len);
 bool sweep_rename_path(const uint8_t* old_utf8, size_t old_len, const uint8_t* new_utf8, size_t new_len);
 bool sweep_delete_path(const uint8_t* path_utf8, size_t path_len);
 bool sweep_reveal_in_explorer(const uint8_t* path_utf8, size_t path_len);
+bool sweep_open_web_url(const uint8_t* url_utf8, size_t len);
 bool sweep_list_dir(const uint8_t* dir_utf8, size_t dir_len, SweepDirEntry** out_entries, size_t* out_count);
 void sweep_free_dir_entries(SweepDirEntry* entries, size_t count);
 bool sweep_current_dir(uint8_t* out_utf8, size_t cap, size_t* out_len);

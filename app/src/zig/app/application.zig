@@ -11,6 +11,7 @@ const file_tree = @import("../workspace/file_tree.zig");
 const pane_tree = @import("../workspace/pane_tree.zig");
 const ghostty_api = @import("../terminal/ghostty_api.zig");
 const term_sess = @import("../terminal/terminal_session.zig");
+const web_link = @import("../terminal/web_link.zig");
 const shell_profiles = @import("../terminal/shell_profile.zig");
 const custom_shell = @import("../terminal/custom_shell.zig");
 const shell_settings = @import("shell_settings.zig");
@@ -66,6 +67,12 @@ const TerminalButton = enum {
 };
 
 const TerminalButtonHit = struct { pane_id: u32, button: TerminalButton };
+const TerminalLinkHit = struct {
+    pane_id: u32,
+    terminal_id: u32,
+    viewport_revision: u64,
+    link: term_sess.Link,
+};
 const terminal_header_h: f32 = 22;
 const terminal_pad_x: f32 = 7;
 const terminal_pad_y: f32 = 3;
@@ -81,6 +88,7 @@ const SidebarActionKind = enum {
     open_folder,
     header_new_file,
     header_new_folder,
+    header_close_folder,
     row_delete,
     row_rename,
     row_new_file,
@@ -132,6 +140,9 @@ pub const App = struct {
     shell_profiles_omitted: bool = false,
     terminal_hover: ?TerminalButtonHit = null,
     terminal_press: ?TerminalButtonHit = null,
+    terminal_link_hover: ?TerminalLinkHit = null,
+    terminal_link_press: ?TerminalLinkHit = null,
+    terminal_link_uri: [web_link.max_bytes]u8 = undefined,
 
     client_w: f32 = 1280,
     client_h: f32 = 800,
@@ -150,7 +161,7 @@ pub const App = struct {
     hovered_sidebar_row: ?usize = null,
     selected_sidebar_node: ?usize = null,
     sidebar_focused: bool = false,
-    hovered_sidebar_action: ?u8 = null, // 0/1 header; 3/4/5 row actions
+    hovered_sidebar_action: ?u8 = null, // 0–2 header; 3–5 row actions
     pressed_sidebar_btn: ?SidebarActionHit = null,
     middle_pressed_tab_doc: ?u32 = null,
 
@@ -179,6 +190,9 @@ pub const App = struct {
     quit_discarded: std.ArrayList(u32) = .empty,
     save_jobs: ?*format_save.Job = null,
     restore_session: bool = true,
+    startup_thread: ?std.Thread = null,
+    startup_failed: bool = false,
+    startup_open_error: ?[]const u8 = null,
     initial_layout_pending: bool = true,
     config_failed: bool = false,
 
@@ -326,34 +340,18 @@ pub const App = struct {
             }
         }
         self.custom_shells = cfg.custom_shells;
-        if (!smoke_test) {
-            self.ui_shells = shell_settings.Store.load(self.gpa) catch .{ .writable = false };
-            self.rebuildShellProfiles();
-        }
         self.tab_size_overridden = !smoke_test and cfg.tab_size_set;
         self.restore_session = !smoke_test and cfg.restore_session;
         self.lsp_enabled = !smoke_test and cfg.lsp_enabled;
         self.lsp.workspace_tools = cfg.workspace_tools;
         self.lsp.setSearchPaths(cfg.lspSearchPaths());
         self.last_tick_ms_f = platform.timeMs();
-        if (!try self.processStartupArgs() and self.restore_session) self.restoreSession() catch {};
-        self.settings.show_sidebar = self.tree.root_path != null and cfg.editor.show_sidebar;
-        self.sidebar_anim_width = if (self.settings.show_sidebar) self.settings.sidebar_width else 0;
-        self.sidebar_spring.snap(self.sidebar_anim_width);
-        self.sidebar_anim_active = false;
-        if (self.docs.items.len == 0) {
-            _ = try self.newScratchDoc();
-        }
+        const show_sidebar = self.settings.show_sidebar;
+        const load_in_background = !smoke_test and (self.restore_session or platform.c.sweep_get_args_count() > 1);
+        if (!load_in_background) try self.loadStartupState(show_sidebar, smoke_test);
         if (smoke_test) {
-            // Exercise libghostty-vt symbol loading and VT parsing deterministically in CI.
-            if (self.ensureGhostty()) |api| {
-                var term_handle: ghostty_api.c.GhosttyTerminal = null;
-                if (api.terminal_new(null, &term_handle, 80, 24) == ghostty_api.c.GHOSTTY_SUCCESS and term_handle != null) {
-                    const sample = "sweep smoke ok\r\n";
-                    api.terminal_vt_write(term_handle.?, sample.ptr, sample.len);
-                    api.terminal_free(term_handle.?);
-                }
-            }
+            const api = self.ensureGhostty() orelse return error.TerminalUnavailable;
+            try term_sess.smokeTestLinks(self.gpa, api, self.settings.theme.appearance().terminal);
         }
 
         const callbacks = platform.WindowCallbacks{
@@ -379,12 +377,54 @@ pub const App = struct {
             .close_requested = onCloseRequested,
             .dialog_event = onDialogEvent,
             .settings_add_shell = onSettingsAddShell,
+            .await_startup_state = if (load_in_background) onAwaitStartupState else null,
         };
 
         self.syncPlatformThemeAndMetrics();
         self.applyFontSettings();
+        if (load_in_background) {
+            // Only the worker owns the workspace until Win32 finishes setting up
+            // the renderer. No App input or paint callbacks run before the join.
+            self.startup_thread = std.Thread.spawn(.{}, loadStartupWorker, .{ self, show_sidebar }) catch blk: {
+                try self.loadStartupState(show_sidebar, false);
+                break :blk null;
+            };
+        }
+        defer self.joinStartup();
         const code = platform.c.sweep_window_run(callbacks, smoke_test);
         return code;
+    }
+
+    fn loadStartupState(self: *App, show_sidebar: bool, smoke_test: bool) !void {
+        if (!smoke_test) {
+            self.ui_shells = shell_settings.Store.load(self.gpa) catch .{ .writable = false };
+            self.rebuildShellProfiles();
+        }
+        if (!try self.processStartupArgs() and self.restore_session) self.restoreSession() catch {};
+        self.settings.show_sidebar = self.tree.root_path != null and show_sidebar;
+        self.sidebar_anim_width = if (self.settings.show_sidebar) self.settings.sidebar_width else 0;
+        self.sidebar_spring.snap(self.sidebar_anim_width);
+        self.sidebar_anim_active = false;
+        if (self.docs.items.len == 0) _ = try self.newScratchDoc();
+    }
+
+    fn loadStartupWorker(self: *App, show_sidebar: bool) void {
+        self.loadStartupState(show_sidebar, false) catch {
+            self.startup_failed = true;
+        };
+    }
+
+    fn joinStartup(self: *App) void {
+        if (self.startup_thread) |thread| {
+            thread.join();
+            self.startup_thread = null;
+        }
+    }
+
+    fn onAwaitStartupState(ctx: ?*anyopaque) callconv(.c) bool {
+        const self: *App = @ptrCast(@alignCast(ctx.?));
+        self.joinStartup();
+        return !self.startup_failed;
     }
 
     fn processStartupArgs(self: *App) !bool {
@@ -400,10 +440,10 @@ pub const App = struct {
             explicit = true;
             const path = platform.absolutePath(self.gpa, arg) catch continue;
             defer self.gpa.free(path);
-            if (platform.c.sweep_path_is_dir(path.ptr, path.len)) {
-                try self.openFolder(path);
-            } else if (platform.c.sweep_path_exists(path.ptr, path.len)) {
-                try self.openFile(path);
+            switch (platform.c.sweep_path_kind(path.ptr, path.len)) {
+                platform.c.SWEEP_PATH_DIRECTORY => try self.openFolder(path),
+                platform.c.SWEEP_PATH_FILE => try self.openFile(path),
+                else => {},
             }
         }
         return explicit;
@@ -417,8 +457,7 @@ pub const App = struct {
         }
         var active: ?u32 = null;
         for (saved.value.tabs, 0..) |tab, index| {
-            if (!platform.c.sweep_path_exists(tab.path.ptr, tab.path.len) or
-                platform.c.sweep_path_is_dir(tab.path.ptr, tab.path.len)) continue;
+            if (platform.c.sweep_path_kind(tab.path.ptr, tab.path.len) != platform.c.SWEEP_PATH_FILE) continue;
             const count = self.docs.items.len;
             self.openFile(tab.path) catch continue;
             if (self.docs.items.len == count) continue;
@@ -486,7 +525,11 @@ pub const App = struct {
         }
 
         const bytes = platform.readFileAlloc(self.gpa, path) catch |err| {
-            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Open Failed", @errorName(err));
+            if (self.initial_layout_pending) {
+                self.startup_open_error = @errorName(err);
+            } else {
+                self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Open Failed", @errorName(err));
+            }
             return;
         };
         defer self.gpa.free(bytes);
@@ -521,16 +564,36 @@ pub const App = struct {
     }
 
     fn openFolder(self: *App, dir_path: []const u8) !void {
-        self.dismissCompletion();
-        self.lsp_focused_doc = null;
+        if (!self.initial_layout_pending) {
+            self.dismissCompletion();
+            self.lsp_focused_doc = null;
+        }
         try self.tree.setRoot(self.gpa, dir_path);
         try self.walkDirectory(dir_path, "", 0, null);
         try self.tree.rebuildVisible(self.gpa);
         self.selected_sidebar_node = null;
         self.sidebar_scroll = 0;
         self.target_sidebar_scroll = 0;
-        self.startSidebarToggle(true);
-        platform.c.sweep_window_invalidate();
+        if (!self.initial_layout_pending) {
+            self.startSidebarToggle(true);
+            platform.c.sweep_window_invalidate();
+        }
+    }
+
+    fn closeFolder(self: *App) void {
+        if (self.tree.root_path == null) return;
+        self.cancelSidebarInline();
+        self.dismissCompletion();
+        self.clearHover();
+        self.lsp_focused_doc = null;
+        self.tree.clear(self.gpa);
+        self.selected_sidebar_node = null;
+        self.hovered_sidebar_row = null;
+        self.hovered_sidebar_action = null;
+        self.last_toggled_dir_idx = null;
+        self.sidebar_scroll = 0;
+        self.target_sidebar_scroll = 0;
+        self.sidebar_focused = false;
     }
 
     fn refreshFileTree(self: *App, extra_expand_rel: ?[]const u8) !void {
@@ -666,7 +729,7 @@ pub const App = struct {
     }
 
     fn assignDocToFocusedEditorPane(self: *App, doc_id: u32) void {
-        self.dismissCompletion();
+        if (!self.initial_layout_pending) self.dismissCompletion();
         if (self.panes.focusedLeaf()) |leaf| {
             if (leaf.kind == .editor) {
                 leaf.active_doc_id = doc_id;
@@ -2226,6 +2289,10 @@ pub const App = struct {
         n += 1;
         items[n] = .{ .action = .sb_collapse_all, .label = "Collapse All Folders", .icon = .collapse };
         n += 1;
+        if (!has_target) {
+            items[n] = .{ .action = .sb_close_folder, .label = "Close Folder", .icon = .close, .separator_before = true };
+            n += 1;
+        }
         self.openMenu(x, y, items[0..n]);
     }
 
@@ -2380,6 +2447,7 @@ pub const App = struct {
                 _ = platform.c.sweep_reveal_in_explorer(reveal.ptr, reveal.len);
             },
             .sb_collapse_all => self.collapseAllFolders(),
+            .sb_close_folder => self.closeFolder(),
             .ed_cut => {
                 if (self.activeEditorDoc()) |d| {
                     if (d.cutText(self.gpa, platform.tickMs())) |txt| {
@@ -2807,7 +2875,7 @@ pub const App = struct {
         }
 
         // Paint tooltips and popup last, above the workspace.
-        self.renderTerminalButtonTooltip(cp);
+        self.renderPointerTooltip(cp);
         self.context_menu.render(cp, platform.timeMs(), platform.c.sweep_animations_enabled());
     }
 
@@ -3252,8 +3320,8 @@ pub const App = struct {
         }
     }
 
-    fn sidebarHeaderActionX(width: f32, action: u1) f32 {
-        return width - 52.0 + 22.0 * @as(f32, @floatFromInt(action));
+    fn sidebarHeaderActionX(width: f32, action: u8) f32 {
+        return width - 74.0 + 22.0 * @as(f32, @floatFromInt(action));
     }
 
     fn renderSidebar(self: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette, m: settings_mod.UiMetrics) void {
@@ -3280,28 +3348,28 @@ pub const App = struct {
         }
 
         const root_label = baseName(self.tree.root_path.?);
-        platform.drawTextUi(slide_x + 12, sr.y + 8, full_w - 70, 18, root_label, 1, cp.text_muted, 235);
+        platform.drawTextUi(slide_x + 12, sr.y + 8, full_w - 88, 18, root_label, 1, cp.text_muted, 235);
 
-        // Sidebar header: New File, New Folder.
         const act_y = sr.y + 6.0;
-        const hx0 = sidebarHeaderActionX(sr.width, 0);
-        const hx1 = sidebarHeaderActionX(sr.width, 1);
-        for ([_]struct { id: u8, x: f32 }{
-            .{ .id = 0, .x = hx0 },
-            .{ .id = 1, .x = hx1 },
-        }) |btn| {
-            if (self.hovered_sidebar_action == btn.id) {
-                platform.drawRoundedRect(btn.x, act_y, 20, 20, 4, 0, cp.inactive_tab_hover_bg, 235);
+        for (0..3) |i| {
+            const id: u8 = @intCast(i);
+            const x = sidebarHeaderActionX(sr.width, id);
+            if (self.hovered_sidebar_action == id) {
+                const pressed = id == 2 and (if (self.pressed_sidebar_btn) |hit| hit.kind == .header_close_folder else false);
+                platform.drawRoundedRect(x, act_y, 20, 20, 4, 0, cp.inactive_tab_hover_bg, if (pressed) 255 else 235);
             }
-            const ic = if (self.hovered_sidebar_action == btn.id) cp.text_primary else cp.text_muted;
-            const cx = btn.x + 10.0;
+            const ic = if (self.hovered_sidebar_action == id) cp.text_primary else cp.text_muted;
+            const cx = x + 10.0;
             const cy = act_y + 10.0;
-            if (btn.id == 0) {
+            if (id == 0) {
                 platform.drawLine(cx - 4, cy, cx + 4, cy, 1.2, true, ic, 230);
                 platform.drawLine(cx, cy - 4, cx, cy + 4, 1.2, true, ic, 230);
-            } else {
+            } else if (id == 1) {
                 platform.drawRoundedRect(cx - 5.5, cy - 3.5, 11, 8, 1.5, 1.1, ic, 225);
                 platform.drawLine(cx - 5.0, cy - 5.0, cx - 1.0, cy - 5.0, 1.2, true, ic, 225);
+            } else {
+                platform.drawLine(cx - 3, cy - 3, cx + 3, cy + 3, 1.2, true, ic, 230);
+                platform.drawLine(cx - 3, cy + 3, cx + 3, cy - 3, 1.2, true, ic, 230);
             }
         }
 
@@ -3320,7 +3388,9 @@ pub const App = struct {
             }
         }
 
-        for (self.tree.visible_indices.items, 0..) |node_idx, vis_i| {
+        const first_row: usize = @intFromFloat(@max(0, @floor(self.sidebar_scroll / row_h) - 1));
+        const first_vis = @min(self.tree.visible_indices.items.len, if (inserting and first_row > self.sidebar_inline_insert_vis_idx) first_row - 1 else first_row);
+        for (self.tree.visible_indices.items[first_vis..], first_vis..) |node_idx, vis_i| {
             const shift_row: usize = if (inserting and vis_i >= self.sidebar_inline_insert_vis_idx) vis_i + 1 else vis_i;
             const ry = top_y + @as(f32, @floatFromInt(shift_row)) * row_h - self.sidebar_scroll;
             if (ry + row_h < sr.y + 28) continue;
@@ -3462,6 +3532,8 @@ pub const App = struct {
         var num_buf: [16]u8 = undefined;
         var max_vis_cols: usize = 0;
         const diags = self.lsp.diagnosticsFor(doc);
+        const search_matches = doc.search.matches.items;
+        var previous_first_match: ?usize = null;
 
         for (first_vis_line..last_vis_line) |line_idx| {
             const ly = content_y + 4.0 + @as(f32, @floatFromInt(line_idx)) * self.ed_cell_h - doc.scroll_y;
@@ -3494,9 +3566,12 @@ pub const App = struct {
                 platform.drawTextCode(num_x, ly, gutter_w, self.ed_cell_h, num_str, 0, num_col, 255, false);
             }
 
-            // Search match highlights on this line
-            for (doc.search.matches.items, 0..) |m_range, m_idx| {
-                if (m_range.end <= range.start or m_range.start >= range.end) continue;
+            // Seek once per pane, then skip expired matches as the line ranges advance.
+            var first_match = previous_first_match orelse doc.search.firstMatchEndingAfter(range.start);
+            while (first_match < search_matches.len and search_matches[first_match].end <= range.start) : (first_match += 1) {}
+            previous_first_match = first_match;
+            for (search_matches[first_match..], first_match..) |m_range, m_idx| {
+                if (m_range.start >= range.end) break;
                 const hs_b = @min(@max(m_range.start, range.start) - range.start, line_slice.len);
                 const he_b = @min(@min(m_range.end, range.end) - range.start, line_slice.len);
                 const hs = visual_col.visualColAtByte(line_slice, hs_b, doc.tab_size);
@@ -3735,7 +3810,7 @@ pub const App = struct {
                     if (cell.wide == 1 or cell_txt.len != 1 or cell_txt[0] >= 0x80) {
                         const w_cells: f32 = if (cell.wide == 1) 2.0 else 1.0;
                         platform.drawTextCode(cx, ry, self.term_cell_w * w_cells + 4.0, self.term_cell_h, cell_txt, style_flags, cell.fg, 255, true);
-                        if (cell.underline) {
+                        if (cell.underline or cell.hyperlink) {
                             platform.drawLine(cx, ry + self.term_cell_h - 2, cx + self.term_cell_w * w_cells, ry + self.term_cell_h - 2, 1.0, false, cell.fg, 220);
                         }
                         c_idx += 1;
@@ -3746,12 +3821,14 @@ pub const App = struct {
                     var run_end = c_idx;
                     while (run_end < row_cells.len) {
                         const rc = &row_cells[run_end];
-                        if (rc.wide != 0 or rc.fg != cell.fg or rc.bold != cell.bold or rc.italic != cell.italic or rc.underline != cell.underline) break;
+                        if (rc.wide != 0 or rc.fg != cell.fg or rc.bold != cell.bold or rc.italic != cell.italic or
+                            rc.underline != cell.underline or rc.hyperlink != cell.hyperlink) break;
                         if (rc.text_len == 0) {
                             if (run_end + 1 < row_cells.len) {
                                 const nxt = &row_cells[run_end + 1];
                                 const nxt_txt = if (nxt.text_len > 0) term.cellText(nxt) else "";
                                 if (nxt.wide == 0 and nxt_txt.len == 1 and nxt_txt[0] < 0x80 and
+                                    nxt.hyperlink == cell.hyperlink and
                                     nxt.fg == cell.fg and nxt.bold == cell.bold and nxt.italic == cell.italic and nxt.underline == cell.underline)
                                 {
                                     self.line_buf.append(self.gpa, ' ') catch break;
@@ -3770,11 +3847,22 @@ pub const App = struct {
                     if (self.line_buf.items.len > 0) {
                         const run_w = self.term_cell_w * @as(f32, @floatFromInt(run_cols));
                         platform.drawTextCode(cx, ry, run_w + 6.0, self.term_cell_h, self.line_buf.items, style_flags, cell.fg, 255, true);
-                        if (cell.underline) {
+                        if (cell.underline or cell.hyperlink) {
                             platform.drawLine(cx, ry + self.term_cell_h - 2, cx + run_w, ry + self.term_cell_h - 2, 1.0, false, cell.fg, 220);
                         }
                     }
                     c_idx = @max(run_end, c_idx + 1);
+                }
+            }
+        }
+        if (self.terminal_link_hover) |hit| {
+            if (hit.pane_id == pane.id and hit.terminal_id == tid and hit.viewport_revision == term.viewport_revision) {
+                const range = hit.link.cells;
+                for (range.start / cols..(range.end - 1) / cols + 1) |row| {
+                    const first = range.start -| (row * cols);
+                    const last = @min(cols, range.end - row * cols);
+                    const y = gy + @as(f32, @floatFromInt(row + 1)) * self.term_cell_h - 2;
+                    platform.drawLine(gx + @as(f32, @floatFromInt(first)) * self.term_cell_w, y, gx + @as(f32, @floatFromInt(last)) * self.term_cell_w, y, 1, false, cp.accent, 255);
                 }
             }
         }
@@ -3817,17 +3905,41 @@ pub const App = struct {
         }
     }
 
-    fn renderTerminalButtonTooltip(self: *const App, cp: theme.ChromePalette) void {
-        if (self.terminal_press != null or self.context_menu.is_open or self.active_dialog != .none) return;
-        const hit = self.terminal_hover orelse return;
-        const pane = self.panes.findLeaf(hit.pane_id) orelse return;
-        if (pane.kind != .terminal) return;
-        const btn = hit.button.bounds(pane.bounds) orelse return;
-        const info = hit.button.tooltip();
+    fn renderPointerTooltip(self: *const App, cp: theme.ChromePalette) void {
+        if (self.context_menu.is_open or self.active_dialog != .none) return;
+        if (self.terminal_link_hover) |hit| {
+            const term = self.findTerminal(hit.terminal_id) orelse return;
+            if (self.terminal_link_press != null or hit.viewport_revision != term.viewport_revision) return;
+            if (self.panes.zoomed_pane_id) |zoomed| {
+                if (zoomed != hit.pane_id) return;
+            }
+            const pane = self.panes.findLeaf(hit.pane_id) orelse return;
+            const col = hit.link.cells.start % term.snapshot_cols;
+            const row = hit.link.cells.start / term.snapshot_cols;
+            self.drawPointerTooltip(.{
+                .x = pane.bounds.x + terminal_pad_x + @as(f32, @floatFromInt(col)) * self.term_cell_w,
+                .y = pane.bounds.y + terminal_header_h + terminal_pad_y + @as(f32, @floatFromInt(row)) * self.term_cell_h,
+                .width = self.term_cell_w,
+                .height = self.term_cell_h,
+            }, self.terminal_link_uri[0..hit.link.uri_len], "", cp);
+        } else if (self.terminal_hover) |hit| {
+            if (self.terminal_press != null) return;
+            const pane = self.panes.findLeaf(hit.pane_id) orelse return;
+            if (pane.kind != .terminal) return;
+            const btn = hit.button.bounds(pane.bounds) orelse return;
+            const info = hit.button.tooltip();
+            self.drawPointerTooltip(btn, info.label, info.shortcut, cp);
+        } else if (self.hovered_sidebar_action == 2 and self.tree.root_path != null and self.pressed_sidebar_btn == null) {
+            const sidebar = self.sidebarRect();
+            self.drawPointerTooltip(.{ .x = sidebarHeaderActionX(sidebar.width, 2), .y = sidebar.y + 6, .width = 20, .height = 20 }, "Close Folder", "", cp);
+        }
+    }
 
-        const label_w = platform.measureTextUi(info.label, 4);
-        const sc_w: f32 = if (info.shortcut.len > 0) platform.measureTextUi(info.shortcut, 4) + 10.0 else 0.0;
+    fn drawPointerTooltip(self: *const App, btn: Rect, label: []const u8, shortcut: []const u8, cp: theme.ChromePalette) void {
+        const sc_w: f32 = if (shortcut.len > 0) platform.measureTextUi(shortcut, 4) + 10.0 else 0.0;
         const gap: f32 = if (sc_w > 0) 8.0 else 0.0;
+        const max_label_w = @max(0, @min(520, self.client_w - 24 - sc_w - gap));
+        const label_w = @min(max_label_w, platform.measureTextUi(label, 4));
         const w = label_w + gap + sc_w + 16.0;
         const h: f32 = 24.0;
         const m = self.settings.metrics();
@@ -3841,11 +3953,11 @@ pub const App = struct {
         platform.drawRoundedRect(x, y, w, h, 5.0, 0, border, 255);
         platform.drawRoundedRect(x + 1.0, y + 1.0, w - 2.0, h - 2.0, 4.0, 0, bg, 255);
 
-        platform.drawTextUi(x + 8.0, y + 4.0, label_w + 2.0, 16.0, info.label, 4, cp.text_primary, 245);
+        platform.drawTextUi(x + 8.0, y + 4.0, label_w + 2.0, 16.0, label, 4, cp.text_primary, 245);
         if (sc_w > 0) {
             const sx = x + 8.0 + label_w + gap;
             platform.drawRoundedRect(sx, y + 4.0, sc_w, 16.0, 3.5, 0, theme.mix(bg, cp.text_primary, 0.10), 255);
-            platform.drawTextUi(sx + 5.0, y + 4.0, sc_w - 8.0, 16.0, info.shortcut, 4, cp.text_muted, 240);
+            platform.drawTextUi(sx + 5.0, y + 4.0, sc_w - 8.0, 16.0, shortcut, 4, cp.text_muted, 240);
         }
     }
 
@@ -3871,6 +3983,38 @@ pub const App = struct {
         platform.c.sweep_window_invalidate();
     }
 
+    fn clearTerminalLinkHover(self: *App) void {
+        if (self.terminal_link_hover == null) return;
+        self.terminal_link_hover = null;
+        platform.c.sweep_window_invalidate();
+    }
+
+    fn terminalLinkAt(self: *App, pane: *const PaneSlot, x: f32, y: f32) ?TerminalLinkHit {
+        if (pane.kind != .terminal or !pane.bounds.contains(x, y)) return null;
+        const term = self.findTerminal(pane.terminal_id orelse return null) orelse return null;
+        if (term.starting or term.dirty) return null;
+        const col = @floor((x - pane.bounds.x - terminal_pad_x) / self.term_cell_w);
+        const row = @floor((y - pane.bounds.y - terminal_header_h - terminal_pad_y) / self.term_cell_h);
+        if (col < 0 or col >= @as(f32, @floatFromInt(term.snapshot_cols)) or
+            row < 0 or row >= @as(f32, @floatFromInt(term.snapshot_rows))) return null;
+        const index = @as(usize, @intFromFloat(row)) * term.snapshot_cols + @as(usize, @intFromFloat(col));
+        if (self.terminal_link_hover) |hit| {
+            if (hit.pane_id == pane.id and hit.terminal_id == term.id and hit.viewport_revision == term.viewport_revision and
+                index >= hit.link.cells.start and index < hit.link.cells.end) return hit;
+        }
+        const link = term.linkAt(index, &self.terminal_link_uri) orelse return null;
+        return .{ .pane_id = pane.id, .terminal_id = term.id, .viewport_revision = term.viewport_revision, .link = link };
+    }
+
+    fn updateTerminalLinkHover(self: *App, pane: ?*const PaneSlot, x: f32, y: f32) ?TerminalLinkHit {
+        const hit = if (pane) |leaf| self.terminalLinkAt(leaf, x, y) else null;
+        if (!std.meta.eql(hit, self.terminal_link_hover)) {
+            self.terminal_link_hover = hit;
+            platform.c.sweep_window_invalidate();
+        }
+        return hit;
+    }
+
     // ---- Input & Platform Callbacks ----
     fn onResize(ctx: ?*anyopaque, w: f32, h: f32, dpi: f32, ew: f32, eh: f32, tw: f32, th: f32) callconv(.c) void {
         const self: *App = @ptrCast(@alignCast(ctx.?));
@@ -3883,21 +4027,29 @@ pub const App = struct {
         self.term_cell_w = tw;
         self.term_cell_h = th;
         if (self.initial_layout_pending) {
-            self.initial_layout_pending = false;
-            self.layoutWorkspace();
-            if (self.panes.focusedLeaf()) |pane| {
-                for (self.docs.items) |doc| self.ensureCaretVisible(doc, pane);
-            }
-            self.updateWindowTitle();
-            self.resetCursorBlink();
-            if (self.config_failed) self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Lua configuration ignored", "Check %LOCALAPPDATA%\\Sweep\\config.lua.");
-            if (!self.ui_shells.writable) {
-                self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Saved shell profiles could not be loaded", "Check %LOCALAPPDATA%\\Sweep\\shell-profiles.json.");
-            } else if (self.shell_profiles_omitted) {
-                self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Some Lua shell profiles were skipped", "Check for duplicate names or more than 10 custom profiles.");
-            }
+            self.finishInitialLayout();
         } else {
             self.layoutWorkspace();
+        }
+    }
+
+    fn finishInitialLayout(self: *App) void {
+        self.initial_layout_pending = false;
+        self.layoutWorkspace();
+        if (self.panes.focusedLeaf()) |pane| {
+            for (self.docs.items) |doc| self.ensureCaretVisible(doc, pane);
+        }
+        self.updateWindowTitle();
+        self.resetCursorBlink();
+        if (self.config_failed) self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Lua configuration ignored", "Check %LOCALAPPDATA%\\Sweep\\config.lua.");
+        if (self.startup_open_error) |msg| {
+            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Open Failed", msg);
+            self.startup_open_error = null;
+        }
+        if (!self.ui_shells.writable) {
+            self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Saved shell profiles could not be loaded", "Check %LOCALAPPDATA%\\Sweep\\shell-profiles.json.");
+        } else if (self.shell_profiles_omitted) {
+            self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Some Lua shell profiles were skipped", "Check for duplicate names or more than 10 custom profiles.");
         }
     }
 
@@ -4795,10 +4947,11 @@ pub const App = struct {
             return null;
         }
         if (y < m.titlebar_height + 32.0) {
-            const hx0 = sidebarHeaderActionX(sb_w, 0);
-            const hx1 = sidebarHeaderActionX(sb_w, 1);
-            if (x >= hx0 and x < hx0 + 20.0) return .{ .kind = .header_new_file };
-            if (x >= hx1 and x < hx1 + 20.0) return .{ .kind = .header_new_folder };
+            if (y < m.titlebar_height + 6.0 or y >= m.titlebar_height + 26.0) return null;
+            for ([_]SidebarActionKind{ .header_new_file, .header_new_folder, .header_close_folder }, 0..) |kind, i| {
+                const hx = sidebarHeaderActionX(sb_w, @intCast(i));
+                if (x >= hx and x < hx + 20.0) return .{ .kind = kind };
+            }
             return null;
         }
         const vis_i = self.sidebarVisibleRowAt(y) orelse return null;
@@ -4829,6 +4982,7 @@ pub const App = struct {
             .open_folder => self.executeCommand(.open_folder),
             .header_new_file => self.beginSidebarNewFile(.{ .selection = self.selected_sidebar_node }),
             .header_new_folder => self.beginSidebarNewFolder(.{ .selection = self.selected_sidebar_node }),
+            .header_close_folder => self.closeFolder(),
             .row_delete => if (hit.node_idx) |idx| {
                 if (idx < self.tree.nodes.items.len) {
                     const node = self.tree.nodes.items[idx];
@@ -4869,6 +5023,7 @@ pub const App = struct {
         self.selecting_editor = false;
         self.pressed_sidebar_btn = null;
         self.middle_pressed_tab_doc = null;
+        self.terminal_link_press = null;
         if (self.terminal_press != null) {
             self.terminal_press = null;
             platform.c.sweep_window_invalidate();
@@ -4889,6 +5044,7 @@ pub const App = struct {
         self.clearPointerPress();
         self.context_menu.close();
         self.setTerminalHover(null);
+        self.clearTerminalLinkHover();
         if (self.tab_bar.setHover(.none)) platform.c.sweep_window_invalidate();
     }
 
@@ -4968,7 +5124,7 @@ pub const App = struct {
             if (self.sidebar_inline_kind != .none) self.cancelSidebarInline();
             self.sidebar_focused = true;
             const row_y = y - (m.titlebar_height + 34) + self.sidebar_scroll;
-            if (row_y >= 0) {
+            if (y >= m.titlebar_height + 34 and row_y >= 0) {
                 const raw_row: usize = @intFromFloat(@floor(row_y / 24));
                 const vis_row_opt: ?usize = if (was_inserting) blk: {
                     if (raw_row == ins_vis) break :blk null;
@@ -5074,6 +5230,18 @@ pub const App = struct {
         }
         if (!down) {
             if (btn == 0) {
+                if (self.terminal_link_press) |pressed| {
+                    self.clearPointerPress();
+                    const pane = if (self.panes.hitTestPane(x, y)) |id| self.panes.findLeaf(id) else null;
+                    const over = self.updateTerminalLinkHover(pane, x, y);
+                    if (std.meta.eql(over, @as(?TerminalLinkHit, pressed))) {
+                        if (!platform.c.sweep_open_web_url(&self.terminal_link_uri, pressed.link.uri_len)) {
+                            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Could not open link", "Check your default browser.");
+                        }
+                    }
+                    platform.c.sweep_window_invalidate();
+                    return;
+                }
                 if (self.terminal_press) |pressed| {
                     self.clearPointerPress();
                     if (std.meta.eql(self.hitTerminalButton(x, y), @as(?TerminalButtonHit, pressed))) {
@@ -5228,6 +5396,9 @@ pub const App = struct {
         if (self.panes.hitTestPane(x, y)) |pid| {
             self.panes.focused_pane_id = pid;
             const leaf = self.panes.findLeaf(pid) orelse return;
+            if (leaf.kind == .terminal and clicks == 1) {
+                self.terminal_link_press = self.updateTerminalLinkHover(leaf, x, y);
+            }
             if (leaf.kind == .editor) {
                 const doc = (if (leaf.active_doc_id) |id| self.findDoc(id) else null) orelse self.activeEditorDoc() orelse return;
                 const off = self.editorOffsetAt(doc, leaf, x, y);
@@ -5264,12 +5435,16 @@ pub const App = struct {
                 self.completion_hover = hover;
                 platform.c.sweep_window_invalidate();
             }
-            if (popup.containsAny(x, y)) return platform.c.SWEEP_CURSOR_ARROW;
+            if (popup.containsAny(x, y)) {
+                self.clearTerminalLinkHover();
+                return platform.c.SWEEP_CURSOR_ARROW;
+            }
         }
         const m = self.settings.metrics();
 
         if (self.context_menu.handleMouseMove(x, y)) {
             self.setTerminalHover(null);
+            self.clearTerminalLinkHover();
             return platform.c.SWEEP_CURSOR_ARROW;
         }
 
@@ -5344,9 +5519,14 @@ pub const App = struct {
                     new_sb_action = 0;
                 }
             } else if (y < m.titlebar_height + 32.0) {
-                const hx0 = sidebarHeaderActionX(sb_w, 0);
-                const hx1 = sidebarHeaderActionX(sb_w, 1);
-                if (x >= hx0 and x < hx0 + 20.0) new_sb_action = 0 else if (x >= hx1 and x < hx1 + 20.0) new_sb_action = 1;
+                if (self.hitSidebarAction(x, y)) |hit| {
+                    new_sb_action = switch (hit.kind) {
+                        .header_new_file => 0,
+                        .header_new_folder => 1,
+                        .header_close_folder => 2,
+                        else => null,
+                    };
+                }
             } else {
                 const rel_y = y - (m.titlebar_height + 34.0) + self.sidebar_scroll;
                 if (rel_y >= 0) {
@@ -5394,6 +5574,7 @@ pub const App = struct {
         const pane = if (self.panes.hitTestPane(x, y)) |id| self.panes.findLeaf(id) else null;
         const terminal_hit = if (pane) |leaf| terminalButtonAt(leaf, x, y) else null;
         self.setTerminalHover(terminal_hit);
+        const over_link = self.updateTerminalLinkHover(if (terminal_hit == null and self.terminal_press == null) pane else null, x, y);
         if (terminal_hit != null or self.terminal_press != null) return platform.c.SWEEP_CURSOR_ARROW;
 
         if (sb_target != .none) return platform.c.SWEEP_CURSOR_ARROW;
@@ -5407,6 +5588,8 @@ pub const App = struct {
                 return if (branch.kind.branch.axis == .horizontal) platform.c.SWEEP_CURSOR_SIZE_WE else platform.c.SWEEP_CURSOR_SIZE_NS;
             }
         }
+
+        if (over_link != null) return platform.c.SWEEP_CURSOR_HAND;
 
         if (pane) |leaf| {
             if (leaf.kind == .editor and y >= leaf.bounds.y + (if (self.multiplePanesVisible()) m.pane_header_height else 0)) {

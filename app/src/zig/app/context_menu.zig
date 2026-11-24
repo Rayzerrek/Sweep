@@ -24,6 +24,7 @@ pub const Action = union(enum) {
     sb_copy_path,
     sb_reveal,
     sb_collapse_all,
+    sb_close_folder,
     ed_cut,
     ed_copy,
     ed_paste,
