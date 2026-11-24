@@ -616,19 +616,24 @@ void scheduleSelfDelete(const wchar_t* install_dir) {
     wchar_t setup_copy[512] = {};
     if (!joinPath(setup_copy, ARRAYSIZE(setup_copy), dir, L"Sweep Setup.exe")) return;
 
+    wchar_t system_dir[MAX_PATH] = {};
+    const UINT system_dir_len = GetSystemDirectoryW(system_dir, ARRAYSIZE(system_dir));
+    wchar_t shell[MAX_PATH] = {};
+    if (!system_dir_len || system_dir_len >= ARRAYSIZE(system_dir) ||
+        !joinPath(shell, ARRAYSIZE(shell), system_dir, L"cmd.exe")) return;
+
     wchar_t cmd[1400] = {};
     _snwprintf(
         cmd, ARRAYSIZE(cmd),
-        L"cmd.exe /c ping 127.0.0.1 -n 2 >nul & del /f /q \"%s\" & rmdir /q \"%s\"",
+        L"cmd.exe /d /c ping 127.0.0.1 -n 2 >nul & del /f /q \"%s\" & rmdir /q \"%s\"",
         setup_copy, dir
     );
 
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi = {};
-    if (CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
+    // DETACHED_PROCESS would make Windows ignore CREATE_NO_WINDOW.
+    if (CreateProcessW(shell, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }
