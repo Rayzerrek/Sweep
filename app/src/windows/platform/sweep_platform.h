@@ -219,10 +219,23 @@ void sweep_free_dir_entries(SweepDirEntry* entries, size_t count);
 bool sweep_current_dir(uint8_t* out_utf8, size_t cap, size_t* out_len);
 size_t sweep_get_args_count(void);
 bool sweep_get_arg(size_t index, uint8_t* out_utf8, size_t cap, size_t* out_len);
-bool sweep_default_shell(uint8_t* out_utf8, size_t cap, size_t* out_len);
+// Stable profile IDs (also stored in the per-user default preference).
+enum {
+    SWEEP_SHELL_AUTO = 0,
+    SWEEP_SHELL_PWSH = 1,
+    SWEEP_SHELL_WINDOWS_POWERSHELL = 2,
+    SWEEP_SHELL_CMD = 3,
+    SWEEP_SHELL_GIT_BASH = 4,
+    SWEEP_SHELL_WSL = 5,
+    SWEEP_SHELL_COUNT,
+};
+// Window-thread only. Detection is lazy and cached for the life of the app.
+uint32_t sweep_shell_profiles(void);
+uint32_t sweep_shell_default(void);
+bool sweep_shell_set_default(uint32_t profile);
 
 // ConPTY integrated terminal backend
-int sweep_pty_open(uint32_t token, uint16_t cols, uint16_t rows, const uint8_t* shell_utf8, size_t shell_len, const uint8_t* cwd_utf8, size_t cwd_len, SweepPty** out_pty);
+int sweep_pty_open(uint32_t token, uint16_t cols, uint16_t rows, uint32_t profile, const uint8_t* cwd_utf8, size_t cwd_len, SweepPty** out_pty);
 int sweep_pty_write(SweepPty* pty, const uint8_t* bytes, size_t len);
 bool sweep_pty_resize(SweepPty* pty, uint16_t cols, uint16_t rows);
 void sweep_pty_close(SweepPty* pty);

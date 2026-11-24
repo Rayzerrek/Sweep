@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 HWND sweep_native_window();
 
@@ -10,6 +11,118 @@ HWND sweep_native_window();
 #define WM_APP_PTY_OUTPUT (WM_APP + 1)
 #define WM_APP_PTY_EXITED (WM_APP + 2)
 #endif
+
+namespace {
+
+constexpr size_t shellPathCapacity = 4096;
+constexpr wchar_t shellSettingsKey[] = L"Software\\Sweep";
+constexpr wchar_t shellDefaultValue[] = L"DefaultTerminalProfile";
+wchar_t shellPaths[SWEEP_SHELL_COUNT][shellPathCapacity];
+
+bool absoluteDirectory(const wchar_t* path, size_t len) {
+    const auto sep = [](wchar_t c) { return c == L'\\' || c == L'/'; };
+    return len >= 3 && ((path[1] == L':' && sep(path[2])) || (sep(path[0]) && sep(path[1])));
+}
+
+bool findShell(wchar_t (&out)[shellPathCapacity], const wchar_t* dir, size_t len, const wchar_t* relative) {
+    if (out[0]) return true;
+    const size_t suffixLen = wcslen(relative);
+    if (len >= shellPathCapacity - suffixLen - 1 || !absoluteDirectory(dir, len)) return false;
+    wmemcpy(out, dir, len);
+    if (out[len - 1] != L'\\' && out[len - 1] != L'/') out[len++] = L'\\';
+    wmemcpy(out + len, relative, suffixLen + 1);
+    const DWORD attr = GetFileAttributesW(out);
+    if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) return true;
+    out[0] = 0;
+    return false;
+}
+
+uint32_t detectShells() {
+    wchar_t dir[shellPathCapacity];
+    const UINT systemLen = GetSystemDirectoryW(dir, ARRAYSIZE(dir));
+    if (systemLen && systemLen < ARRAYSIZE(dir)) {
+        findShell(shellPaths[SWEEP_SHELL_WINDOWS_POWERSHELL], dir, systemLen, L"WindowsPowerShell\\v1.0\\powershell.exe");
+        findShell(shellPaths[SWEEP_SHELL_CMD], dir, systemLen, L"cmd.exe");
+        // The inbox wsl.exe can exist even with no registered distribution.
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Lxss",
+                         L"DefaultDistribution", RRF_RT_REG_SZ, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+            findShell(shellPaths[SWEEP_SHELL_WSL], dir, systemLen, L"wsl.exe");
+        }
+    }
+    const HKEY hives[] = {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    for (HKEY hive : hives) {
+        DWORD bytes = sizeof(dir);
+        if (RegGetValueW(hive, L"Software\\GitForWindows", L"InstallPath", RRF_RT_REG_SZ,
+                         nullptr, dir, &bytes) == ERROR_SUCCESS &&
+            findShell(shellPaths[SWEEP_SHELL_GIT_BASH], dir, wcslen(dir), L"bin\\bash.exe")) break;
+    }
+    const wchar_t* locations[] = {L"ProgramFiles", L"ProgramFiles(x86)", L"LOCALAPPDATA"};
+    for (const wchar_t* env : locations) {
+        const DWORD len = GetEnvironmentVariableW(env, dir, ARRAYSIZE(dir));
+        if (len && len < ARRAYSIZE(dir)) {
+            findShell(shellPaths[SWEEP_SHELL_PWSH], dir, len, L"PowerShell\\7\\pwsh.exe");
+            findShell(shellPaths[SWEEP_SHELL_GIT_BASH], dir, len, L"Git\\bin\\bash.exe");
+            if (wcscmp(env, L"LOCALAPPDATA") == 0) {
+                findShell(shellPaths[SWEEP_SHELL_GIT_BASH], dir, len, L"Programs\\Git\\bin\\bash.exe");
+            }
+        }
+    }
+    // Do not search the workspace/current directory or relative PATH entries.
+    wchar_t path[32768];
+    const DWORD pathLen = GetEnvironmentVariableW(L"PATH", path, ARRAYSIZE(path));
+    if (pathLen && pathLen < ARRAYSIZE(path) &&
+        (!shellPaths[SWEEP_SHELL_PWSH][0] || !shellPaths[SWEEP_SHELL_GIT_BASH][0])) {
+        for (const wchar_t* start = path; *start;) {
+            const wchar_t* end = wcschr(start, L';');
+            if (!end) end = path + pathLen;
+            const wchar_t* dirStart = start;
+            const wchar_t* dirEnd = end;
+            if (dirEnd - dirStart >= 2 && *dirStart == L'"' && dirEnd[-1] == L'"') {
+                ++dirStart;
+                --dirEnd;
+            }
+            const size_t len = static_cast<size_t>(dirEnd - dirStart);
+            findShell(shellPaths[SWEEP_SHELL_PWSH], dirStart, len, L"pwsh.exe");
+            if (!shellPaths[SWEEP_SHELL_GIT_BASH][0] && len > 4 &&
+                (_wcsnicmp(dirEnd - 4, L"\\cmd", 4) == 0 || _wcsnicmp(dirEnd - 4, L"\\bin", 4) == 0)) {
+                dir[0] = 0;
+                if (findShell(dir, dirStart, len - 4, L"cmd\\git.exe")) {
+                    findShell(shellPaths[SWEEP_SHELL_GIT_BASH], dirStart, len - 4, L"bin\\bash.exe");
+                }
+            }
+            if ((shellPaths[SWEEP_SHELL_PWSH][0] && shellPaths[SWEEP_SHELL_GIT_BASH][0]) || !*end) break;
+            start = end + 1;
+        }
+    }
+    uint32_t mask = 0;
+    for (uint32_t id = 1; id < SWEEP_SHELL_COUNT; ++id) {
+        if (shellPaths[id][0]) mask |= 1u << id;
+    }
+    return mask;
+}
+
+} // namespace
+
+extern "C" uint32_t sweep_shell_profiles(void) {
+    static uint32_t profiles = 0;
+    if (!profiles) profiles = detectShells() | (1u << SWEEP_SHELL_AUTO);
+    return profiles & ~(1u << SWEEP_SHELL_AUTO);
+}
+
+extern "C" uint32_t sweep_shell_default(void) {
+    DWORD profile = 0;
+    DWORD bytes = sizeof(profile);
+    if (RegGetValueW(HKEY_CURRENT_USER, shellSettingsKey, shellDefaultValue, RRF_RT_REG_DWORD,
+                     nullptr, &profile, &bytes) != ERROR_SUCCESS) return SWEEP_SHELL_AUTO;
+    return profile;
+}
+
+extern "C" bool sweep_shell_set_default(uint32_t profile) {
+    if (profile >= SWEEP_SHELL_COUNT) return false;
+    const DWORD value = profile;
+    return RegSetKeyValueW(HKEY_CURRENT_USER, shellSettingsKey, shellDefaultValue,
+                           REG_DWORD, &value, sizeof(value)) == ERROR_SUCCESS;
+}
 
 struct InputRing {
     uint8_t data[262144];
@@ -188,8 +301,7 @@ extern "C" int sweep_pty_open(
     uint32_t token,
     uint16_t cols,
     uint16_t rows,
-    const uint8_t* shell_utf8,
-    size_t shell_len,
+    uint32_t profile,
     const uint8_t* cwd_utf8,
     size_t cwd_len,
     SweepPty** out_pty
@@ -197,14 +309,14 @@ extern "C" int sweep_pty_open(
     if (!out_pty || token == 0 || cols < 2 || rows < 1 || findSession(token)) return ERROR_INVALID_PARAMETER;
     *out_pty = nullptr;
 
-    wchar_t wshell[4096] = {};
-    if (shell_utf8 && shell_len > 0) {
-        int n = MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(shell_utf8), static_cast<int>(shell_len), wshell, ARRAYSIZE(wshell) - 1);
-        if (n <= 0) return ERROR_INVALID_PARAMETER;
-        wshell[n] = 0;
-    } else {
-        wcscpy(wshell, L"cmd.exe");
-    }
+    if (profile == SWEEP_SHELL_AUTO || profile >= SWEEP_SHELL_COUNT ||
+        !(sweep_shell_profiles() & (1u << profile))) return ERROR_FILE_NOT_FOUND;
+    const wchar_t* executable = shellPaths[profile];
+    const wchar_t* args = profile == SWEEP_SHELL_GIT_BASH ? L" --login -i" : L"";
+    wchar_t command[shellPathCapacity + 16];
+    // Windows requires writable argv storage. Pass the absolute executable separately
+    // so paths containing spaces never participate in executable lookup.
+    if (swprintf(command, ARRAYSIZE(command), L"\"%ls\"%ls", executable, args) < 0) return ERROR_INVALID_PARAMETER;
 
     wchar_t wcwd[4096] = {};
     const wchar_t* cwd_ptr = nullptr;
@@ -277,7 +389,7 @@ extern "C" int sweep_pty_open(
         si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         si.lpAttributeList = attrList;
         PROCESS_INFORMATION pi = {};
-        if (!CreateProcessW(nullptr, wshell, nullptr, nullptr, FALSE, EXTENDED_STARTUPINFO_PRESENT, nullptr, cwd_ptr, &si.StartupInfo, &pi)) {
+        if (!CreateProcessW(executable, command, nullptr, nullptr, FALSE, EXTENDED_STARTUPINFO_PRESENT, nullptr, cwd_ptr, &si.StartupInfo, &pi)) {
             err = GetLastError();
         } else {
             s->process = pi.hProcess;

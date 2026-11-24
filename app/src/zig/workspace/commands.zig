@@ -48,6 +48,8 @@ pub const CommandId = enum(u32) {
     next_problem = 50,
     prev_problem = 51,
     toggle_line_ending = 52,
+    open_terminal_profile = 53,
+    select_default_terminal_profile = 54,
 };
 
 pub const CommandDef = struct {
@@ -70,6 +72,8 @@ pub const catalog = [_]CommandDef{
     .{ .id = .toggle_sidebar, .label = "View: Toggle Sidebar", .shortcut = "Ctrl+B" },
     .{ .id = .toggle_terminal, .label = "Terminal: Toggle Integrated Terminal", .shortcut = "Ctrl+`" },
     .{ .id = .split_terminal, .label = "Terminal: New Terminal Split", .shortcut = "Ctrl+Shift+`" },
+    .{ .id = .open_terminal_profile, .label = "Terminal: New Terminal with Profile...", .shortcut = "" },
+    .{ .id = .select_default_terminal_profile, .label = "Terminal: Select Default Profile...", .shortcut = "" },
     .{ .id = .split_editor_right, .label = "View: Split Editor Right", .shortcut = "Ctrl+\\" },
     .{ .id = .split_editor_down, .label = "View: Split Editor Down", .shortcut = "Ctrl+Shift+\\" },
     .{ .id = .toggle_zoom_pane, .label = "View: Toggle Pane Zoom", .shortcut = "Ctrl+Shift+E" },
