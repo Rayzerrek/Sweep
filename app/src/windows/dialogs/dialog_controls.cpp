@@ -194,6 +194,14 @@ bool createDialogControls() {
     } else if (state.kind == SWEEP_DIALOG_SETTINGS) {
         complete = makeButton(idPageEditor, L"Editor") && makeButton(idPageTerminal, L"Terminal");
 
+        HWND themeCb = makeCombo(idSetTheme);
+        complete = complete && themeCb;
+        if (themeCb) {
+            if (SendMessageW(themeCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Dark — Sweep Graphite")) < 0) complete = false;
+            if (SendMessageW(themeCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Light — Sweep Paper")) < 0) complete = false;
+            SendMessageW(themeCb, CB_SETCURSEL, state.settings.dark_theme ? 0 : 1, 0);
+        }
+
         HWND fontCb = makeCombo(idSetFontFamily);
         complete = complete && fontCb;
         const wchar_t* fontChoices[] = {
@@ -272,10 +280,18 @@ void refreshDialogControlMetrics() {
         SendMessageW(ctrl, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
         if (id == idList) {
             SendMessageW(ctrl, LB_SETITEMHEIGHT, 0, px(34));
-        } else if (id == idSetFontFamily) {
+        } else if (id == idSetTheme || id == idSetFontFamily) {
             SendMessageW(ctrl, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), px(24));
             SendMessageW(ctrl, CB_SETITEMHEIGHT, 0, px(28));
         }
+    }
+}
+
+void refreshDialogThemes() {
+    if (!state.window) return;
+    const int ids[] = { idList, idSetTheme, idSetFontFamily };
+    for (const int id : ids) {
+        if (HWND ctrl = GetDlgItem(state.window, id)) setDarkScrollTheme(ctrl);
     }
 }
 
@@ -285,6 +301,7 @@ void refreshSettingsVisibility() {
     auto show = [](int id, bool vis) {
         if (HWND h = GetDlgItem(state.window, id)) ShowWindow(h, vis ? SW_SHOWNA : SW_HIDE);
     };
+    show(idSetTheme, p == 0);
     show(idSetFontFamily, p == 0);
     show(idSetEdFontSize, p == 0);
     show(idSetTabSize, p == 0);
@@ -337,32 +354,33 @@ void layoutDialogControls() {
         place(idClose, w - px(98), h - px(42), px(76), px(30));
 
         const int rx = w - px(200);
-        const int rowH = px(48);
-        const int y0 = px(110);
+        const int rowH = px(44);
+        const int y0 = px(108);
         // Editor page
-        place(idSetFontFamily, rx, y0, px(162), px(172));
-        place(idSetEdFontSize, rx + px(82), y0 + 1 * rowH + px(4), px(80), px(22));
-        place(idSetTabSize, rx + px(82), y0 + 2 * rowH + px(4), px(80), px(22));
-        place(idSetInsertSpaces, rx + px(112), y0 + 3 * rowH + px(2), px(50), px(28));
-        place(idSetLineNumbers, rx + px(112), y0 + 4 * rowH + px(2), px(50), px(28));
-        place(idSetActiveLine, rx + px(112), y0 + 5 * rowH + px(2), px(50), px(28));
-        place(idSetCursorBlink, rx + px(112), y0 + 6 * rowH + px(2), px(50), px(28));
+        place(idSetTheme, rx, y0, px(162), px(120));
+        place(idSetFontFamily, rx, y0 + 1 * rowH, px(162), px(172));
+        place(idSetEdFontSize, rx + px(82), y0 + 2 * rowH + px(4), px(80), px(22));
+        place(idSetTabSize, rx + px(82), y0 + 3 * rowH + px(4), px(80), px(22));
+        place(idSetInsertSpaces, rx + px(112), y0 + 4 * rowH + px(2), px(50), px(28));
+        place(idSetLineNumbers, rx + px(112), y0 + 5 * rowH + px(2), px(50), px(28));
+        place(idSetActiveLine, rx + px(112), y0 + 6 * rowH + px(2), px(50), px(28));
+        place(idSetCursorBlink, rx + px(112), y0 + 7 * rowH + px(2), px(50), px(28));
 
         // Terminal page
         place(idSetTermFontSize, rx + px(82), y0 + 0 * rowH + px(4), px(80), px(22));
         const int fieldX = px(141);
         const int right = w - px(28);
-        place(idShellHeading, px(24), px(169), right - px(24), px(20));
-        place(idShellHint, px(24), px(193), right - px(24), px(20));
-        place(idShellNameLabel, px(24), px(230), px(106), px(22));
-        place(idShellName, fieldX, px(225), right - fieldX, px(25));
-        place(idShellPathLabel, px(24), px(272), px(106), px(22));
-        place(idShellPath, fieldX, px(267), right - fieldX - px(91), px(25));
-        place(idShellBrowse, right - px(79), px(264), px(79), px(30));
-        place(idShellArgsLabel, px(24), px(314), px(106), px(22));
-        place(idShellArgs, fieldX, px(309), right - fieldX, px(25));
-        place(idShellAdd, right - px(108), px(352), px(108), px(30));
-        place(idShellStatus, px(24), px(359), right - px(148), px(22));
+        place(idShellHeading, px(24), px(165), right - px(24), px(20));
+        place(idShellHint, px(24), px(189), right - px(24), px(20));
+        place(idShellNameLabel, px(24), px(226), px(106), px(22));
+        place(idShellName, fieldX, px(221), right - fieldX, px(25));
+        place(idShellPathLabel, px(24), px(268), px(106), px(22));
+        place(idShellPath, fieldX, px(263), right - fieldX - px(91), px(25));
+        place(idShellBrowse, right - px(79), px(260), px(79), px(30));
+        place(idShellArgsLabel, px(24), px(310), px(106), px(22));
+        place(idShellArgs, fieldX, px(305), right - fieldX, px(25));
+        place(idShellAdd, right - px(108), px(348), px(108), px(30));
+        place(idShellStatus, px(24), px(355), right - px(148), px(22));
     } else if (state.kind == SWEEP_DIALOG_CONFIRM_CLOSE) {
         if (GetDlgItem(state.window, idDiscardClose)) {
             place(idSaveClose, w - px(294), h - px(48), px(86), px(32));

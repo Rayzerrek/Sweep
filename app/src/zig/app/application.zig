@@ -38,15 +38,29 @@ const TerminalSession = term_sess.TerminalSession;
 
 const TerminalButton = enum {
     profiles,
+    kill,
     close,
 
     fn bounds(self: TerminalButton, pane: Rect) ?Rect {
-        if (pane.width < 46 or pane.height < terminal_header_h) return null;
+        if (pane.width < 68 or pane.height < terminal_header_h) return null;
+        const offset_from_right: f32 = switch (self) {
+            .close => 23,
+            .kill => 44,
+            .profiles => 65,
+        };
         return .{
-            .x = pane.x + pane.width - @as(f32, if (self == .close) 23 else 44),
+            .x = pane.x + pane.width - offset_from_right,
             .y = pane.y + 2,
             .width = 20,
             .height = terminal_header_h - 4,
+        };
+    }
+
+    fn tooltip(self: TerminalButton) struct { label: []const u8, shortcut: []const u8 } {
+        return switch (self) {
+            .profiles => .{ .label = "Terminal Profiles...", .shortcut = "" },
+            .kill => .{ .label = "Kill Terminal Session", .shortcut = "Ctrl+Shift+Q" },
+            .close => .{ .label = "Hide Terminal", .shortcut = "Ctrl+`" },
         };
     }
 };
@@ -304,6 +318,13 @@ pub const App = struct {
             break :blk config_mod.Config{};
         };
         self.settings = cfg.editor;
+        if (!smoke_test and !cfg.theme_set) {
+            switch (platform.c.sweep_theme_preference()) {
+                0 => self.settings.theme = .dark,
+                1 => self.settings.theme = .light,
+                else => {},
+            }
+        }
         self.custom_shells = cfg.custom_shells;
         if (!smoke_test) {
             self.ui_shells = shell_settings.Store.load(self.gpa) catch .{ .writable = false };
@@ -885,7 +906,8 @@ pub const App = struct {
     }
 
     fn toggleTerminal(self: *App) !void {
-        // If focused pane is terminal, or any terminal pane exists, toggle focus or close/open.
+        // If focused pane is terminal, hide it; if another terminal is visible, focus it;
+        // otherwise restore any hidden terminal sessions or open a new split.
         var leaves: std.ArrayList(*PaneSlot) = .empty;
         defer leaves.deinit(self.gpa);
         try self.panes.collectLeaves(self.gpa, &leaves);
@@ -893,11 +915,7 @@ pub const App = struct {
         for (leaves.items) |leaf| {
             if (leaf.kind == .terminal) {
                 if (self.panes.focused_pane_id == leaf.id) {
-                    // Close terminal pane if user toggles it while focused.
-                    if (leaf.terminal_id) |tid| self.destroyTerminalById(tid);
-                    _ = self.panes.closePane(self.gpa, leaf.id);
-                    self.layoutWorkspace();
-                    platform.c.sweep_window_invalidate();
+                    self.hideTerminalPane(leaf.id);
                     return;
                 } else {
                     self.panes.focused_pane_id = leaf.id;
@@ -907,7 +925,28 @@ pub const App = struct {
             }
         }
 
+        if (try self.restoreHiddenTerminals()) return;
+
         self.openNewTerminalSplit(null);
+    }
+
+    fn restoreHiddenTerminals(self: *App) !bool {
+        var restored = false;
+        for (self.terminals.items) |term| {
+            if (term.pane_id != null) continue;
+            const target = self.panes.focusedLeaf() orelse break;
+            const ratio: f32 = if (target.kind == .terminal) 0.5 else 0.74;
+            const pane_id = try self.panes.splitPane(self.gpa, target.id, .vertical, ratio, .terminal, null, term.id);
+            term.pane_id = pane_id;
+            term.force_full_snapshot = true;
+            term.dirty = true;
+            restored = true;
+        }
+        if (restored) {
+            self.layoutWorkspace();
+            platform.c.sweep_window_invalidate();
+        }
+        return restored;
     }
 
     fn customProfiles(self: *const App) []const *const custom_shell.Profile {
@@ -1028,23 +1067,107 @@ pub const App = struct {
         }
     }
 
+    fn clearTerminalPointerForPane(self: *App, pid: u32) void {
+        if (self.terminal_hover) |h| {
+            if (h.pane_id == pid) self.terminal_hover = null;
+        }
+        if (self.terminal_press) |p| {
+            if (p.pane_id == pid) self.terminal_press = null;
+        }
+    }
+
+    fn detachOrReplaceTerminalLeaf(self: *App, pid: u32) void {
+        if (!self.panes.closePane(self.gpa, pid)) {
+            if (self.panes.findLeaf(pid)) |leaf| {
+                const doc_id: ?u32 = if (self.docs.items.len > 0)
+                    self.docs.items[0].id
+                else if (self.newScratchDoc()) |d|
+                    d.id
+                else |_|
+                    null;
+                leaf.kind = .editor;
+                leaf.active_doc_id = doc_id;
+                leaf.terminal_id = null;
+            }
+        }
+    }
+
+    fn hideTerminalPane(self: *App, pid: u32) void {
+        const leaf = self.panes.findLeaf(pid) orelse return;
+        if (leaf.kind != .terminal) return;
+        const tid = leaf.terminal_id;
+        if (tid) |id| {
+            if (self.findTerminal(id)) |term| term.pane_id = null;
+        }
+        self.clearTerminalPointerForPane(pid);
+        self.detachOrReplaceTerminalLeaf(pid);
+        self.layoutWorkspace();
+        platform.c.sweep_window_invalidate();
+    }
+
+    fn killTerminalPane(self: *App, pid: u32) void {
+        const leaf = self.panes.findLeaf(pid) orelse return;
+        if (leaf.kind != .terminal) return;
+        const tid = leaf.terminal_id;
+        self.clearTerminalPointerForPane(pid);
+        self.detachOrReplaceTerminalLeaf(pid);
+        if (tid) |id| self.destroyTerminalById(id);
+        self.layoutWorkspace();
+        platform.c.sweep_window_invalidate();
+    }
+
+    fn killFocusedTerminal(self: *App) void {
+        if (self.panes.focusedLeaf()) |leaf| {
+            if (leaf.kind == .terminal) {
+                self.killTerminalPane(leaf.id);
+                return;
+            }
+        }
+        var leaves: std.ArrayList(*PaneSlot) = .empty;
+        defer leaves.deinit(self.gpa);
+        self.panes.collectLeaves(self.gpa, &leaves) catch {};
+        for (leaves.items) |leaf| {
+            if (leaf.kind == .terminal) {
+                self.killTerminalPane(leaf.id);
+                return;
+            }
+        }
+        if (self.terminals.items.len > 0) {
+            self.destroyTerminalById(self.terminals.items[self.terminals.items.len - 1].id);
+            platform.c.sweep_window_invalidate();
+        }
+    }
+
     fn closeFocusedPane(self: *App) void {
         self.closePane(self.panes.focused_pane_id);
     }
 
     fn closePane(self: *App, pid: u32) void {
         const leaf = self.panes.findLeaf(pid) orelse return;
-        const tid = leaf.terminal_id;
+        if (leaf.kind == .terminal) {
+            self.hideTerminalPane(pid);
+            return;
+        }
         if (self.panes.closePane(self.gpa, pid)) {
-            if (tid) |id| self.destroyTerminalById(id);
             self.layoutWorkspace();
             platform.c.sweep_window_invalidate();
         }
     }
 
+    fn setTheme(self: *App, choice: theme.Choice) void {
+        self.settings.theme = choice;
+        _ = platform.c.sweep_set_theme_preference(choice == .dark);
+        self.syncPlatformThemeAndMetrics();
+        platform.c.sweep_window_invalidate();
+    }
+
     fn syncPlatformThemeAndMetrics(self: *const App) void {
         const t = self.settings.theme.appearance().terminal;
-        platform.c.sweep_window_set_chrome_palette(self.currentChromeStruct());
+        const chrome = self.currentChromeStruct();
+        platform.c.sweep_window_set_chrome_palette(chrome);
+        if (self.active_dialog != .none) {
+            platform.c.sweep_dialog_set_palette(chrome);
+        }
         platform.c.sweep_window_set_caption_drag_region(180.0, 120.0, self.settings.metrics().titlebar_height);
         for (self.terminals.items) |term| {
             term.applyTheme(t);
@@ -1318,10 +1441,11 @@ pub const App = struct {
 
     fn resizeTerminalPanes(self: *App) void {
         for (self.terminals.items) |term| {
+            const pid = term.pane_id orelse continue;
             if (self.panes.zoomed_pane_id) |zoomed| {
-                if (zoomed != term.pane_id) continue;
+                if (zoomed != pid) continue;
             }
-            if (self.panes.findLeaf(term.pane_id)) |pane| term.resize(self.terminalGrid(pane.bounds));
+            if (self.panes.findLeaf(pid)) |pane| term.resize(self.terminalGrid(pane.bounds));
         }
     }
 
@@ -1406,6 +1530,7 @@ pub const App = struct {
         us.show_line_numbers = self.settings.show_line_numbers;
         us.highlight_active_line = self.settings.highlight_active_line;
         us.cursor_blink = self.settings.cursor_blink;
+        us.dark_theme = self.settings.theme == .dark;
         @memcpy(&us.font_family, &self.settings.font_family);
         return us;
     }
@@ -2129,7 +2254,8 @@ pub const App = struct {
             .{ .action = .term_paste, .label = "Paste", .shortcut = "Ctrl+Shift+V", .icon = .paste },
             .{ .action = .term_split, .label = "New Terminal Split", .shortcut = "Ctrl+Shift+`", .icon = .terminal, .separator_before = true },
             .{ .action = .term_profiles, .label = "New Terminal with Profile...", .icon = .terminal },
-            .{ .action = .term_close, .label = "Close Terminal", .icon = .close },
+            .{ .action = .term_hide, .label = "Hide Terminal", .shortcut = "Ctrl+`", .icon = .close, .separator_before = true },
+            .{ .action = .term_kill, .label = "Kill Terminal Session", .shortcut = "Ctrl+Shift+Q", .icon = .trash },
         };
         self.openMenu(x, y, &items);
     }
@@ -2306,7 +2432,10 @@ pub const App = struct {
                     self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Could not save the default shell", profile.label());
                 }
             },
-            .term_close => self.closeFocusedPane(),
+            .term_hide => if (self.panes.focusedLeaf()) |leaf| {
+                if (leaf.kind == .terminal) self.hideTerminalPane(leaf.id);
+            },
+            .term_kill => self.killFocusedTerminal(),
         }
         platform.c.sweep_window_invalidate();
     }
@@ -2371,6 +2500,7 @@ pub const App = struct {
             },
             .toggle_terminal => self.toggleTerminal() catch {},
             .split_terminal => self.openNewTerminalSplit(null),
+            .kill_terminal => self.killFocusedTerminal(),
             .open_terminal_profile => self.openShellMenu(false),
             .select_default_terminal_profile => self.openShellMenu(true),
             .split_editor_right => {
@@ -2395,6 +2525,9 @@ pub const App = struct {
             .next_tab => self.cycleTab(1),
             .prev_tab => self.cycleTab(-1),
             .open_settings => self.openSettings(),
+            .toggle_theme => self.setTheme(if (self.settings.theme == .dark) .light else .dark),
+            .theme_dark => self.setTheme(.dark),
+            .theme_light => self.setTheme(.light),
             .toggle_line_numbers => self.settings.show_line_numbers = !self.settings.show_line_numbers,
             .toggle_cursor_blink => {
                 self.settings.cursor_blink = !self.settings.cursor_blink;
@@ -2673,7 +2806,8 @@ pub const App = struct {
             self.hover_bounds = null;
         }
 
-        // Paint the popup last, above the workspace.
+        // Paint tooltips and popup last, above the workspace.
+        self.renderTerminalButtonTooltip(cp);
         self.context_menu.render(cp, platform.timeMs(), platform.c.sweep_animations_enabled());
     }
 
@@ -3538,11 +3672,11 @@ pub const App = struct {
         const header_h = @min(terminal_header_h, b.height);
         platform.pushClip(b.x, b.y, b.width, header_h);
         platform.drawRoundedRect(b.x, b.y, b.width, header_h + pane_rad, pane_rad, 0, cp.pane_header_bg, 255);
-        const label_w = b.width - 52;
+        const label_w = b.width - 74;
         if (label_w > 0) {
             platform.drawTextUi(b.x + terminal_pad_x, b.y + (header_h - 18) * 0.5, label_w, 18, term.profile.label(), 4, if (focused) cp.text_primary else cp.text_muted, 255);
         }
-        inline for (.{ TerminalButton.profiles, TerminalButton.close }) |button| {
+        inline for (.{ TerminalButton.profiles, TerminalButton.kill, TerminalButton.close }) |button| {
             if (button.bounds(b)) |r| self.drawTerminalButton(pane.id, button, r, cp);
         }
         platform.popClip();
@@ -3671,10 +3805,47 @@ pub const App = struct {
                 platform.drawLine(cx - 3, cy - 1.5, cx, cy + 1.5, 1.2, true, color, 255);
                 platform.drawLine(cx, cy + 1.5, cx + 3, cy - 1.5, 1.2, true, color, 255);
             },
+            .kill => {
+                platform.drawLine(cx - 4.0, cy - 2.5, cx + 4.0, cy - 2.5, 1.1, true, color, 255);
+                platform.drawRoundedRect(cx - 3.0, cy - 1.5, 6.0, 6.0, 1.2, 1.1, color, 255);
+                platform.drawLine(cx - 1.2, cy - 4.0, cx + 1.2, cy - 4.0, 1.1, true, color, 255);
+            },
             .close => {
                 platform.drawLine(cx - 3, cy - 3, cx + 3, cy + 3, 1.2, true, color, 255);
                 platform.drawLine(cx - 3, cy + 3, cx + 3, cy - 3, 1.2, true, color, 255);
             },
+        }
+    }
+
+    fn renderTerminalButtonTooltip(self: *const App, cp: theme.ChromePalette) void {
+        if (self.terminal_press != null or self.context_menu.is_open or self.active_dialog != .none) return;
+        const hit = self.terminal_hover orelse return;
+        const pane = self.panes.findLeaf(hit.pane_id) orelse return;
+        if (pane.kind != .terminal) return;
+        const btn = hit.button.bounds(pane.bounds) orelse return;
+        const info = hit.button.tooltip();
+
+        const label_w = platform.measureTextUi(info.label, 4);
+        const sc_w: f32 = if (info.shortcut.len > 0) platform.measureTextUi(info.shortcut, 4) + 10.0 else 0.0;
+        const gap: f32 = if (sc_w > 0) 8.0 else 0.0;
+        const w = label_w + gap + sc_w + 16.0;
+        const h: f32 = 24.0;
+        const m = self.settings.metrics();
+        const x = std.math.clamp(btn.x + btn.width * 0.5 - w * 0.5, 4.0, @max(4.0, self.client_w - w - 4.0));
+        const above_y = btn.y - h - 5.0;
+        const y = if (above_y >= m.titlebar_height + 2.0) above_y else btn.y + btn.height + 5.0;
+
+        const bg = theme.mix(cp.pane_bg, cp.text_primary, 0.05);
+        const border = theme.mix(bg, cp.text_primary, 0.18);
+        platform.drawRoundedRect(x - 2.0, y - 1.0, w + 4.0, h + 4.0, 7.0, 0, 0x000000, 38);
+        platform.drawRoundedRect(x, y, w, h, 5.0, 0, border, 255);
+        platform.drawRoundedRect(x + 1.0, y + 1.0, w - 2.0, h - 2.0, 4.0, 0, bg, 255);
+
+        platform.drawTextUi(x + 8.0, y + 4.0, label_w + 2.0, 16.0, info.label, 4, cp.text_primary, 245);
+        if (sc_w > 0) {
+            const sx = x + 8.0 + label_w + gap;
+            platform.drawRoundedRect(sx, y + 4.0, sc_w, 16.0, 3.5, 0, theme.mix(bg, cp.text_primary, 0.10), 255);
+            platform.drawTextUi(sx + 5.0, y + 4.0, sc_w - 8.0, 16.0, info.shortcut, 4, cp.text_muted, 240);
         }
     }
 
@@ -3686,7 +3857,7 @@ pub const App = struct {
 
     fn terminalButtonAt(pane: *const PaneSlot, x: f32, y: f32) ?TerminalButtonHit {
         if (pane.kind != .terminal or y >= pane.bounds.y + terminal_header_h) return null;
-        inline for (.{ TerminalButton.profiles, TerminalButton.close }) |button| {
+        inline for (.{ TerminalButton.profiles, TerminalButton.kill, TerminalButton.close }) |button| {
             if (button.bounds(pane.bounds)) |r| {
                 if (r.contains(x, y)) return .{ .pane_id = pane.id, .button = button };
             }
@@ -3827,6 +3998,10 @@ pub const App = struct {
                 },
                 'W' => {
                     self.executeCommand(.close_pane);
+                    return true;
+                },
+                'Q' => {
+                    self.executeCommand(.kill_terminal);
                     return true;
                 },
                 'E' => {
@@ -4907,9 +5082,13 @@ pub const App = struct {
                                 self.panes.focused_pane_id = pressed.pane_id;
                                 self.openShellMenu(false);
                             },
+                            .kill => {
+                                self.setTerminalHover(null);
+                                self.killTerminalPane(pressed.pane_id);
+                            },
                             .close => {
                                 self.setTerminalHover(null);
-                                self.closePane(pressed.pane_id);
+                                self.hideTerminalPane(pressed.pane_id);
                             },
                         }
                     }
@@ -5300,7 +5479,11 @@ pub const App = struct {
                 const label = term.profile.label();
                 var buf: [192]u8 = undefined;
                 const detail = std.fmt.bufPrint(&buf, "{s} (Windows error 0x{X})", .{ label, error_code }) catch label;
-                self.closePane(term.pane_id);
+                if (term.pane_id) |pid| {
+                    self.killTerminalPane(pid);
+                } else {
+                    self.destroyTerminalById(term.id);
+                }
                 self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Could not open terminal", detail);
             }
             return;
@@ -5601,6 +5784,11 @@ pub const App = struct {
                 self.settings.highlight_active_line = us.highlight_active_line;
                 self.settings.cursor_blink = us.cursor_blink;
                 self.settings.setFontFamily(new_fam);
+                const new_theme: theme.Choice = if (us.dark_theme) .dark else .light;
+                if (new_theme != self.settings.theme) {
+                    self.settings.theme = new_theme;
+                    _ = platform.c.sweep_set_theme_preference(new_theme == .dark);
+                }
 
                 for (self.docs.items) |d| {
                     d.tab_size = self.effectiveTabSize(d.language);

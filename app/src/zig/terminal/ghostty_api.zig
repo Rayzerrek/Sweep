@@ -44,6 +44,7 @@ pub const Api = struct {
     key_event_set_mods: Function("key_event_set_mods"),
     key_event_set_utf8: Function("key_event_set_utf8"),
     key_event_set_unshifted_codepoint: Function("key_event_set_unshifted_codepoint"),
+    color_palette_generate: Function("color_palette_generate"),
 
     pub fn load() !Api {
         var loaded: Api = undefined;

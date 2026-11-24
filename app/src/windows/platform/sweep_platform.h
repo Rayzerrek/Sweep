@@ -54,6 +54,7 @@ typedef struct {
     bool show_line_numbers;
     bool highlight_active_line;
     bool cursor_blink;
+    bool dark_theme;
     uint8_t font_family[128];
 } SweepUserSettings;
 
@@ -184,7 +185,10 @@ void sweep_pop_clip(void);
 int sweep_dialog_open(SweepDialogRequest request);
 void sweep_dialog_update_items(const SweepDialogItem* items, size_t count, uint32_t selected);
 void sweep_dialog_update_match_status(uint32_t current, uint32_t total);
+void sweep_dialog_set_palette(SweepChromePalette palette);
 void sweep_dialog_close(void);
+int sweep_theme_preference(void);
+bool sweep_set_theme_preference(bool is_dark);
 bool sweep_open_file_dialog(uint8_t* out_utf8, size_t capacity, size_t* out_len);
 bool sweep_open_folder_dialog(uint8_t* out_utf8, size_t capacity, size_t* out_len);
 bool sweep_save_file_dialog(const uint8_t* default_name, size_t default_len, uint8_t* out_utf8, size_t capacity, size_t* out_len);

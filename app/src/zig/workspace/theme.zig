@@ -201,6 +201,54 @@ pub fn mix(a: u32, b: u32, t: f32) u32 {
     return (r << 16) | (g << 8) | b_out;
 }
 
+const srgb_to_linear_lut: [256]f32 = blk: {
+    @setEvalBranchQuota(50000);
+    var lut: [256]f32 = undefined;
+    for (&lut, 0..) |*entry, i| {
+        const s = @as(f32, @floatFromInt(i)) / 255.0;
+        entry.* = if (s <= 0.04045) s / 12.92 else std.math.pow(f32, (s + 0.055) / 1.055, 2.4);
+    }
+    break :blk lut;
+};
+
+pub fn relativeLuminance(rgb: u32) f32 {
+    const r = srgb_to_linear_lut[(rgb >> 16) & 0xFF];
+    const g = srgb_to_linear_lut[(rgb >> 8) & 0xFF];
+    const b = srgb_to_linear_lut[rgb & 0xFF];
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+pub fn contrastRatio(a: u32, b: u32) f32 {
+    const la = relativeLuminance(a);
+    const lb = relativeLuminance(b);
+    const hi = @max(la, lb);
+    const lo = @min(la, lb);
+    return (hi + 0.05) / (lo + 0.05);
+}
+
+/// Ensures terminal text remains legible when a program emits dark foreground colors
+/// against a dark background (or very bright text on a light background).
+pub fn ensureTerminalContrast(fg: u32, bg: u32) u32 {
+    const min_contrast: f32 = 3.0;
+    if (fg == bg or contrastRatio(fg, bg) >= min_contrast) return fg;
+
+    const bg_lum = relativeLuminance(bg);
+    const target: u32 = if (bg_lum < 0.18) 0xFFFFFF else 0x000000;
+    if (contrastRatio(target, bg) < min_contrast) return target;
+
+    var lo: f32 = 0.0;
+    var hi: f32 = 1.0;
+    for (0..7) |_| {
+        const mid = (lo + hi) * 0.5;
+        if (contrastRatio(mix(fg, target, mid), bg) >= min_contrast) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    return mix(fg, target, hi);
+}
+
 /// Neutral chrome and interaction states; syntax and terminal ANSI retain their colors.
 pub const default_theme: Theme = .{
     .name = "Sweep Graphite",
@@ -238,4 +286,14 @@ test "default theme derives valid chrome and syntax palettes" {
     try std.testing.expect(default_theme.chromePalette().is_dark);
     try std.testing.expectEqual(default_theme.ansi[5], default_theme.syntaxPalette().colorForToken(.keyword));
     try std.testing.expectEqual(default_theme.background, mix(default_theme.background, 0xFFFFFF, 0.0));
+}
+
+test "terminal contrast adjustment lifts dark text on dark background while preserving readable colors" {
+    const lifted_black = ensureTerminalContrast(0x000000, default_theme.background);
+    try std.testing.expect(contrastRatio(lifted_black, default_theme.background) >= 3.0);
+    const lifted_ansi0 = ensureTerminalContrast(default_theme.ansi[0], default_theme.background);
+    try std.testing.expect(contrastRatio(lifted_ansi0, default_theme.background) >= 3.0);
+    try std.testing.expectEqual(default_theme.foreground, ensureTerminalContrast(default_theme.foreground, default_theme.background));
+    try std.testing.expectEqual(default_theme.ansi[8], ensureTerminalContrast(default_theme.ansi[8], default_theme.background));
+    try std.testing.expectEqual(@as(u32, 0x111111), ensureTerminalContrast(0x111111, 0x111111));
 }

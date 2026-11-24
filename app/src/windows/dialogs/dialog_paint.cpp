@@ -162,6 +162,7 @@ void paintDialogBackground(HDC dc, RECT client) {
 
         struct RowLabel { const wchar_t* title; const wchar_t* desc; };
         const RowLabel editorRows[] = {
+            { L"Color Theme", L"Editor & terminal appearance (Dark / Light)" },
             { L"Font Family", L"Monospace typeface for editor & terminal" },
             { L"Editor Font Size", L"Code font size in DIP (9 - 32)" },
             { L"Tab Size", L"Spaces per indentation level (2 - 8)" },
@@ -175,8 +176,8 @@ void paintDialogBackground(HDC dc, RECT client) {
         };
 
         const RowLabel* rows = state.settingsPage == 0 ? editorRows : terminalRows;
-        const int rowCount = state.settingsPage == 0 ? 7 : 1;
-        const int rowH = px(48);
+        const int rowCount = state.settingsPage == 0 ? 8 : 1;
+        const int rowH = px(44);
         const int startY = px(102);
 
         for (int i = 0; i < rowCount; ++i) {
@@ -184,10 +185,10 @@ void paintDialogBackground(HDC dc, RECT client) {
             if (i > 0) {
                 fillSolid(dc, { rowLeft, ry, rowRight, ry + 1 }, border);
             }
-            const RECT labels = { rowLeft, ry + px(6), rowLeft + px(340), ry + px(42) };
+            const RECT labels = { rowLeft, ry + px(4), rowLeft + px(340), ry + px(40) };
             if (!RectVisible(dc, &labels)) continue;
-            RECT tRc = { rowLeft, ry + px(6), rowLeft + px(340), ry + px(24) };
-            RECT dRc = { rowLeft, ry + px(24), rowLeft + px(340), ry + px(42) };
+            RECT tRc = { rowLeft, ry + px(4), rowLeft + px(340), ry + px(22) };
+            RECT dRc = { rowLeft, ry + px(22), rowLeft + px(340), ry + px(40) };
             HGDIOBJ o1 = SelectObject(dc, state.boldFont);
             SetTextColor(dc, ink);
             DrawTextW(dc, rows[i].title, -1, &tRc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
@@ -201,7 +202,7 @@ void paintDialogBackground(HDC dc, RECT client) {
             drawEditFrame(dc, idSetTabSize);
         } else {
             drawEditFrame(dc, idSetTermFontSize);
-            fillSolid(dc, { rowLeft, px(150), rowRight, px(150) + 1 }, border);
+            fillSolid(dc, { rowLeft, px(146), rowRight, px(146) + 1 }, border);
             drawEditFrame(dc, idShellName);
             drawEditFrame(dc, idShellPath);
             drawEditFrame(dc, idShellArgs);
