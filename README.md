@@ -83,9 +83,17 @@ return {
 
 The terminal menu supports up to 10 custom profiles with unique names across Settings and Lua. Settings profiles take precedence if a later Lua edit introduces a name conflict or exceeds the combined limit. For both sources, quote argument values containing spaces. Use **Terminal: Select Default Profile…** to make a custom profile the default. Sweep remembers it by name, so reordering the list does not change it.
 
+## Workspace Trust
+
+Sweep starts in Restricted Mode for folders you have not approved. This blocks automatic and manual language servers and formatting, even if the tools are installed globally or configured explicitly. Editing, syntax highlighting, Quick Open, plain saves, and terminals you open yourself still work.
+
+In the Command Palette (`Ctrl+Shift+P`), run **Workspace: Trust Folder** to enable external tools for the current folder. Only trust folders whose code and tool configuration you trust: language servers and formatters can run project code. **Workspace: Show Trust Status** reports the effective folder and its status. **Workspace: Revoke Folder Trust** stops language servers and discards any pending formatter output; pending saves can still write the unformatted text.
+
+Approvals are stored per Windows user in `%LOCALAPPDATA%\Sweep\workspace-trust.json` and are separate from `config.lua`. With a folder open, only files inside that exact approved folder can use tools; a junction that resolves outside does not count. With no folder open, a standalone file uses its own parent folder, which must be approved separately if it is not already trusted.
+
 ## Format on Save
 
-Sweep formats supported files on **Save** and **Save As** using tools already installed. It sends the buffer to the formatter over stdin with the target filename where supported; the formatter is never asked to write the file. A formatting change is a single Undo step.
+In a trusted folder, Sweep formats supported files on **Save** and **Save As** using tools already installed. It sends the buffer to the formatter over stdin with the target filename where supported; the formatter is never asked to write the file. A formatting change is a single Undo step.
 
 | Files | Formatters |
 | --- | --- |
@@ -103,11 +111,9 @@ For web projects, Sweep looks at nearby formatter configs and `package.json` dep
 
 If no formatter is available or the web project gives equally strong signals for multiple tools, the file is saved normally. If a formatter fails or times out, Sweep saves the original buffer and shows a warning. Discovery and formatting run in the background for buffers up to 8 MiB; if you change the buffer during formatting, the stale result is discarded. Save again to format the new revision.
 
-Local formatter binaries, JavaScript configs, and plugins can execute project code. Disable formatting for untrusted projects with `editor.format_on_save = false` in `%LOCALAPPDATA%\Sweep\config.lua`.
-
 ## Language Servers
 
-Sweep automatically finds and starts an installed language server when a supported file becomes active. Open the project root as a folder so the server can use its build and dependency configuration. Suggestions appear as you type in a themed list beside the caret with vector symbol icons, fuzzy match highlighting, parameter signatures, and documentation flyouts; `Ctrl+Space` is optional. Navigate with `↑`/`↓` or `PageUp`/`PageDown` or the mouse wheel, accept with `Enter`, `Tab` or a click, and dismiss with `Esc`.
+In a trusted folder, Sweep automatically finds and starts an installed language server when a supported file becomes active. Open the project root as a folder so the server can use its build and dependency configuration. Suggestions appear as you type in a themed list beside the caret with vector symbol icons, fuzzy match highlighting, parameter signatures, and documentation flyouts; `Ctrl+Space` is optional. Navigate with `↑`/`↓` or `PageUp`/`PageDown` or the mouse wheel, accept with `Enter`, `Tab` or a click, and dismiss with `Esc`.
 
 Sweep supports LSP snippet tabstops, `completionItem/resolve` (auto-imports and lazy documentation), `textDocument/signatureHelp` (`Ctrl+Shift+Space`), live `textDocument/publishDiagnostics` squiggles (`F8` / `Shift+F8`), `textDocument/hover` (mouse dwell or `Ctrl+K Ctrl+I`), and `textDocument/definition` (`F12` or `Ctrl+Click`).
 

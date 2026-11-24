@@ -26,6 +26,7 @@ const config_mod = @import("config.zig");
 const session_mod = @import("session.zig");
 const format_save = @import("format_save.zig");
 const formatter = @import("formatter.zig");
+const workspace_trust = @import("workspace_trust.zig");
 
 const Document = doc_mod.Document;
 const Selection = doc_mod.Selection;
@@ -205,6 +206,7 @@ pub const App = struct {
     tab_bar: tab_bar_mod.TabBarState = .{},
     context_menu: context_menu_mod.ContextMenu = .{},
     lsp: lsp_mod.Manager = .{},
+    trust: workspace_trust.Store = .{},
     completion_wake: ?CompletionWake = null,
     lsp_warm_deadline: ?i64 = null,
     doc_sync_deadline: ?i64 = null,
@@ -276,6 +278,7 @@ pub const App = struct {
             job.destroy(self.gpa);
         }
         self.lsp.deinit(self.gpa);
+        self.trust.deinit(self.gpa);
         self.quit_discarded.deinit(self.gpa);
         self.clearDialogBuffers();
         self.dialog_items.deinit(self.gpa);
@@ -347,6 +350,8 @@ pub const App = struct {
         self.lsp_enabled = !smoke_test and cfg.lsp_enabled;
         self.lsp.workspace_tools = cfg.workspace_tools;
         self.lsp.setSearchPaths(cfg.lspSearchPaths());
+        if (!smoke_test) self.trust = workspace_trust.Store.load(self.gpa) catch .{};
+        self.lsp.trust = &self.trust;
         self.last_tick_ms_f = platform.timeMs();
         const show_sidebar = self.settings.show_sidebar;
         const load_in_background = !smoke_test and (self.restore_session or platform.c.sweep_get_args_count() > 1);
@@ -566,10 +571,7 @@ pub const App = struct {
     }
 
     fn openFolder(self: *App, dir_path: []const u8) !void {
-        if (!self.initial_layout_pending) {
-            self.dismissCompletion();
-            self.lsp_focused_doc = null;
-        }
+        if (!self.initial_layout_pending) self.stopWorkspaceTools(null);
         try self.tree.setRoot(self.gpa, dir_path);
         try self.walkDirectory(dir_path, "", 0, null);
         try self.tree.rebuildVisible(self.gpa);
@@ -585,9 +587,7 @@ pub const App = struct {
     fn closeFolder(self: *App) void {
         if (self.tree.root_path == null) return;
         self.cancelSidebarInline();
-        self.dismissCompletion();
-        self.clearHover();
-        self.lsp_focused_doc = null;
+        self.stopWorkspaceTools(null);
         self.tree.clear(self.gpa);
         self.selected_sidebar_node = null;
         self.hovered_sidebar_row = null;
@@ -796,10 +796,11 @@ pub const App = struct {
         const bytes = try doc.exportBytes(self.gpa);
         var warning: ?[]const u8 = null;
         if (self.settings.format_on_save and bytes.len != 0 and bytes.len <= formatter.max_bytes and formatter.supports(path)) {
-            self.startFormatJob(doc, path, bytes, after, true) catch {
-                warning = "Could not start formatter; saved without formatting.";
-            };
-            if (warning == null) return; // The job owns bytes.
+            if (self.startFormatJob(doc, path, bytes, after, true)) |_| {
+                return; // The job owns bytes.
+            } else |err| {
+                if (err != error.WorkspaceRestricted) warning = "Could not start formatter; saved without formatting.";
+            }
         }
         defer self.gpa.free(bytes);
         self.finishSave(doc.id, after, self.persistDocument(doc, path, bytes, warning));
@@ -815,13 +816,9 @@ pub const App = struct {
             return;
         }
         if (self.findSaveJob(doc.id) != null or doc.table.totalBytes() == 0) return;
-        const bytes = doc.exportBytes(self.gpa) catch {
-            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Format Document", "Could not read document text.");
-            return;
-        };
-        self.startFormatJob(doc, path, bytes, .none, false) catch {
-            self.gpa.free(bytes);
-            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Format Document", "Could not start formatter.");
+        self.startFormatJob(doc, path, null, .none, false) catch |err| switch (err) {
+            error.WorkspaceRestricted => self.showToast(platform.c.SWEEP_NOTICE_INFO, "Format Document Restricted", "External tools require a trusted folder. See Workspace: Show Trust Status."),
+            else => self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Format Document", "Could not start formatter."),
         };
     }
 
@@ -833,16 +830,26 @@ pub const App = struct {
         return null;
     }
 
-    fn startFormatJob(self: *App, doc: *const Document, path: []const u8, bytes: []u8, after: format_save.After, save_requested: bool) !void {
+    fn startFormatJob(self: *App, doc: *const Document, path: []const u8, snapshot: ?[]u8, after: format_save.After, save_requested: bool) !void {
+        var scratch: workspace_trust.Paths = .{};
+        const granted = try self.trust.authorize(self.tree.root_path, path, save_requested, &scratch);
+        const bytes = snapshot orelse try doc.exportBytes(self.gpa);
+        errdefer if (snapshot == null) self.gpa.free(bytes);
         const target = platform.c.sweep_window_formatter_target() orelse return error.NoWindow;
         const job = try self.gpa.create(format_save.Job);
         errdefer self.gpa.destroy(job);
         const owned_path = try self.gpa.dupe(u8, path);
         errdefer self.gpa.free(owned_path);
+        const tool_folder = try self.gpa.dupe(u8, granted.folder);
+        errdefer self.gpa.free(tool_folder);
+        const tool_path = try self.gpa.dupe(u8, granted.path);
+        errdefer self.gpa.free(tool_path);
         job.* = .{
             .doc_id = doc.id,
             .revision = doc.table.revision,
             .path = owned_path,
+            .tool_folder = tool_folder,
+            .tool_path = tool_path,
             .input = bytes,
             .target = target,
             .next = self.save_jobs,
@@ -884,6 +891,11 @@ pub const App = struct {
                     self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Format Canceled", "Document changed during formatting.");
                 }
                 self.finishSave(doc.id, job.after, false);
+                return;
+            }
+
+            if (job.revoked.load(.acquire) or (job.result == .formatted and !workspace_trust.matchesFile(job.tool_path, path))) {
+                if (job.save_requested) self.finishSave(doc.id, job.after, self.persistDocument(doc, path, job.input, null));
                 return;
             }
 
@@ -2760,15 +2772,12 @@ pub const App = struct {
                     self.showToast(platform.c.SWEEP_NOTICE_INFO, "Line Endings", next_eol.label());
                 }
             },
+            .trust_workspace => self.workspaceTrustAction(doc_opt, true),
+            .revoke_workspace_trust => self.workspaceTrustAction(doc_opt, false),
+            .workspace_trust_status => self.workspaceTrustAction(doc_opt, null),
             .restart_lsp => {
                 if (self.lsp_enabled) {
-                    self.dismissCompletion();
-                    self.lsp.dismissSignatureHelp();
-                    self.clearHover();
-                    self.lsp.restartAll(self.gpa);
-                    self.lsp_focused_doc = null;
-                    self.lsp_warm_pending = false;
-                    self.lsp_warm_deadline = null;
+                    self.resetLanguageServers();
                     if (self.focusedEditorDocument()) |doc| {
                         self.observeLspFocus(doc.id, true);
                     }
@@ -2777,6 +2786,55 @@ pub const App = struct {
             },
         }
         platform.c.sweep_window_invalidate();
+    }
+
+    fn workspaceTrustAction(self: *App, doc: ?*Document, approve: ?bool) void {
+        const path = if (doc) |d| d.path else null;
+        var scratch: workspace_trust.PathBuffer = undefined;
+        const folder = workspace_trust.effectiveFolder(self.tree.root_path, path, &scratch) catch {
+            self.showToast(platform.c.SWEEP_NOTICE_INFO, "Workspace Restricted", "Open an existing folder or saved file to manage trust.");
+            return;
+        };
+        if (approve) |allow| {
+            if (allow) {
+                self.trust.approve(self.gpa, folder) catch {
+                    self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Could Not Save Trust", "The folder remains restricted.");
+                    return;
+                };
+                self.lsp_focused_doc = null;
+            } else {
+                self.stopWorkspaceTools(folder);
+                self.trust.revoke(self.gpa, folder) catch {
+                    self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Could Not Save Revocation", "The folder is restricted for this window, but the revocation could not be saved.");
+                    return;
+                };
+            }
+        }
+        const title = if (!self.trust.isTrusted(folder))
+            "Workspace Restricted"
+        else if (path != null and !workspace_trust.containsFile(folder, path.?))
+            "Folder Trusted; Active File Restricted"
+        else
+            "Workspace Trusted";
+        self.showToast(platform.c.SWEEP_NOTICE_INFO, title, folder);
+    }
+
+    fn stopWorkspaceTools(self: *App, folder: ?[]const u8) void {
+        var next = self.save_jobs;
+        while (next) |job| : (next = job.next) {
+            if (folder == null or workspace_trust.sameFolder(job.tool_folder, folder.?)) job.revoked.store(true, .release);
+        }
+        self.resetLanguageServers();
+    }
+
+    fn resetLanguageServers(self: *App) void {
+        self.dismissCompletion();
+        self.clearHover();
+        self.lsp.restartAll(self.gpa);
+        self.lsp_focused_doc = null;
+        self.lsp_warm_pending = false;
+        self.lsp_warm_deadline = null;
+        self.rescheduleLspWake();
     }
 
     fn cycleTab(self: *App, delta: isize) void {

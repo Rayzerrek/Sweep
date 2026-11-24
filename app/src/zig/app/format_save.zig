@@ -1,5 +1,6 @@
 const std = @import("std");
 const formatter = @import("formatter.zig");
+const workspace_trust = @import("workspace_trust.zig");
 const c = @import("../windows/platform.zig").c;
 
 pub const After = enum { none, close_tab, quit };
@@ -10,6 +11,9 @@ pub const Job = struct {
     doc_id: u32,
     revision: u64,
     path: []u8,
+    tool_folder: []const u8,
+    tool_path: []const u8,
+    revoked: std.atomic.Value(bool) = .init(false),
     input: []u8,
     target: *anyopaque,
     thread: std.Thread = undefined,
@@ -60,6 +64,8 @@ pub const Job = struct {
         c.sweep_free_buffer(self.output);
         gpa.free(self.input);
         gpa.free(self.path);
+        gpa.free(self.tool_folder);
+        gpa.free(self.tool_path);
         gpa.destroy(self);
     }
 
@@ -72,18 +78,23 @@ pub const Job = struct {
         c.sweep_window_post_formatter_done(self.target, self);
     }
 
+    fn authorizeLaunch(context: ?*anyopaque) callconv(.c) bool {
+        const self: *Job = @ptrCast(@alignCast(context.?));
+        return workspace_trust.matchesFile(self.tool_path, self.path) and !self.revoked.load(.acquire);
+    }
+
     fn format(self: *Job) !Result {
-        if (!isText(self.input)) return .skipped;
+        if (self.revoked.load(.acquire) or !isText(self.input)) return .skipped;
         var io: std.Io.Threaded = .init_single_threaded;
         defer io.deinit();
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const gpa = arena.allocator();
-        const command = try formatter.resolve(gpa, io.io(), self.path) orelse return .skipped;
+        const command = try formatter.resolve(gpa, io.io(), self.tool_path) orelse return .skipped;
         var args: std.ArrayList([*c]const u8) = .empty;
         try args.ensureTotalCapacity(gpa, command.argv.len);
         for (command.argv) |arg| args.appendAssumeCapacity(arg.ptr);
-        const status = c.sweep_formatter_run(args.items.ptr, args.items.len, command.cwd.ptr, self.input.ptr, self.input.len, @ptrCast(&self.output), &self.output_len);
+        const status = c.sweep_formatter_run(args.items.ptr, args.items.len, command.cwd.ptr, self.input.ptr, self.input.len, @ptrCast(&self.output), &self.output_len, authorizeLaunch, self);
         switch (status) {
             0 => {},
             2 => return .timed_out,
