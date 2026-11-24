@@ -486,18 +486,6 @@ extern "C" bool sweep_get_arg(size_t index, uint8_t* out_utf8, size_t cap, size_
     return ok;
 }
 
-extern "C" bool sweep_default_shell(uint8_t* out_utf8, size_t cap, size_t* out_len) {
-    const wchar_t* candidates[] = { L"pwsh.exe", L"powershell.exe", L"cmd.exe" };
-    wchar_t resolved[4096];
-    for (const wchar_t* cand : candidates) {
-        DWORD n = SearchPathW(nullptr, cand, nullptr, ARRAYSIZE(resolved), resolved, nullptr);
-        if (n > 0 && n < ARRAYSIZE(resolved)) {
-            return wideToUtf8(resolved, out_utf8, cap, out_len);
-        }
-    }
-    return wideToUtf8(L"cmd.exe", out_utf8, cap, out_len);
-}
-
 extern "C" bool sweep_open_file_dialog(uint8_t* out_utf8, size_t capacity, size_t* out_len) {
     if (!out_utf8 || !out_len) return false;
     SweepComPtr<IFileOpenDialog> dlg;

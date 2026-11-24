@@ -45,6 +45,14 @@ Launch with a file or workspace directory:
 .\app\zig-out\bin\sweep.exe app\src\zig\main.zig
 ```
 
+## Integrated Terminal
+
+Use the terminal header’s chevron to open a new split with a specific shell. The same picker is available from **Terminal: New Terminal with Profile…** in the Command Palette (`Ctrl+Shift+P`).
+
+**Terminal: Select Default Profile…** saves your choice per Windows user. It applies to new terminals opened with `` Ctrl+` `` or `` Ctrl+Shift+` ``; existing terminals keep their shell.
+
+Sweep detects PowerShell 7, Windows PowerShell, Command Prompt, Git Bash, and WSL (when a default distribution is registered) on first use, then reuses the list until restart. **Automatic** uses the first available profile in that order. The same order is used if the saved profile is no longer installed.
+
 ## Format on Save
 
 Sweep formats supported files on **Save** and **Save As** using tools already installed. It sends the buffer to the formatter over stdin with the target filename where supported; the formatter is never asked to write the file. A formatting change is a single Undo step.

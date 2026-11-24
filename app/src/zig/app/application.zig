@@ -11,6 +11,7 @@ const file_tree = @import("../workspace/file_tree.zig");
 const pane_tree = @import("../workspace/pane_tree.zig");
 const ghostty_api = @import("../terminal/ghostty_api.zig");
 const term_sess = @import("../terminal/terminal_session.zig");
+const shell_profiles = @import("../terminal/shell_profile.zig");
 const scrollbar_mod = @import("scrollbar.zig");
 const tab_bar_mod = @import("tab_bar.zig");
 const context_menu_mod = @import("context_menu.zig");
@@ -32,6 +33,26 @@ const PaneTree = pane_tree.PaneTree;
 const PaneSlot = pane_tree.PaneSlot;
 const Rect = pane_tree.Rect;
 const TerminalSession = term_sess.TerminalSession;
+
+const TerminalButton = enum {
+    profiles,
+    close,
+
+    fn bounds(self: TerminalButton, pane: Rect) ?Rect {
+        if (pane.width < 46 or pane.height < terminal_header_h) return null;
+        return .{
+            .x = pane.x + pane.width - @as(f32, if (self == .close) 23 else 44),
+            .y = pane.y + 2,
+            .width = 20,
+            .height = terminal_header_h - 4,
+        };
+    }
+};
+
+const TerminalButtonHit = struct { pane_id: u32, button: TerminalButton };
+const terminal_header_h: f32 = 22;
+const terminal_pad_x: f32 = 7;
+const terminal_pad_y: f32 = 3;
 
 const SidebarInlineKind = enum {
     none,
@@ -86,6 +107,9 @@ pub const App = struct {
     tree: FileTree,
     settings: Settings,
     ghostty: ?ghostty_api.Api,
+    shell_catalog: ?shell_profiles.Catalog = null,
+    terminal_hover: ?TerminalButtonHit = null,
+    terminal_press: ?TerminalButtonHit = null,
 
     client_w: f32 = 1280,
     client_h: f32 = 800,
@@ -829,19 +853,29 @@ pub const App = struct {
             }
         }
 
-        try self.openNewTerminalSplit(.vertical);
+        self.openNewTerminalSplit(null);
     }
 
-    fn openNewTerminalSplit(self: *App, axis: pane_tree.SplitAxis) !void {
-        const api_ptr = &(self.ghostty orelse {
-            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Terminal Unavailable", "ghostty-vt.dll could not be loaded");
-            return;
-        });
+    fn shellCatalog(self: *App) *shell_profiles.Catalog {
+        if (self.shell_catalog == null) self.shell_catalog = shell_profiles.Catalog.load();
+        return &self.shell_catalog.?;
+    }
 
-        var shell_buf: [512]u8 = undefined;
-        var shell_len: usize = 0;
-        _ = platform.c.sweep_default_shell(&shell_buf, shell_buf.len, &shell_len);
-        const shell = shell_buf[0..shell_len];
+    fn openNewTerminalSplit(self: *App, requested: ?shell_profiles.Profile) void {
+        const profile = requested orelse self.shellCatalog().default() orelse {
+            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Terminal unavailable", "No installed shell profile was found.");
+            return;
+        };
+        self.spawnTerminal(profile) catch {
+            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Could not open terminal", profile.label());
+        };
+    }
+
+    fn spawnTerminal(self: *App, profile: shell_profiles.Profile) !void {
+        const api_ptr = if (self.ghostty) |*api| api else {
+            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Terminal unavailable", "ghostty-vt.dll could not be loaded");
+            return;
+        };
 
         var cwd_buf: [4096]u8 = undefined;
         var cwd_len: usize = 0;
@@ -857,14 +891,15 @@ pub const App = struct {
         const tok = self.next_pty_token;
         self.next_pty_token += 1;
 
+        try self.terminals.ensureUnusedCapacity(self.gpa, 1);
         const sess = try self.gpa.create(TerminalSession);
         errdefer self.gpa.destroy(sess);
-        sess.* = try TerminalSession.init(self.gpa, tid, tok, api_ptr, 80, 16, shell, cwd, self.settings.activeTheme());
+        sess.* = try TerminalSession.init(tid, tok, api_ptr, 80, 16, profile, cwd, self.settings.activeTheme());
         errdefer sess.deinit(self.gpa);
 
-        try self.terminals.append(self.gpa, sess);
-        const ratio: f32 = if (axis == .vertical) 0.68 else 0.5;
-        _ = try self.panes.splitPane(self.gpa, self.panes.focused_pane_id, axis, ratio, .terminal, null, tid);
+        const ratio: f32 = if (self.panes.focusedLeaf()) |leaf| (if (leaf.kind == .terminal) 0.5 else 0.74) else 0.74;
+        _ = try self.panes.splitPane(self.gpa, self.panes.focused_pane_id, .vertical, ratio, .terminal, null, tid);
+        self.terminals.appendAssumeCapacity(sess);
         self.layoutWorkspace();
         platform.c.sweep_window_invalidate();
     }
@@ -881,8 +916,11 @@ pub const App = struct {
     }
 
     fn closeFocusedPane(self: *App) void {
-        const leaf = self.panes.focusedLeaf() orelse return;
-        const pid = leaf.id;
+        self.closePane(self.panes.focused_pane_id);
+    }
+
+    fn closePane(self: *App, pid: u32) void {
+        const leaf = self.panes.findLeaf(pid) orelse return;
         const tid = leaf.terminal_id;
         if (self.panes.closePane(self.gpa, pid)) {
             if (tid) |id| self.destroyTerminalById(id);
@@ -1159,11 +1197,8 @@ pub const App = struct {
             if (leaf.kind == .terminal) {
                 if (leaf.terminal_id) |tid| {
                     if (self.findTerminal(tid)) |term| {
-                        const header_h = m.pane_header_height;
-                        const pad_x: f32 = 10.0;
-                        const pad_y: f32 = 6.0;
-                        const usable_w = @max(leaf.bounds.width - pad_x * 2.0, self.term_cell_w * 2.0);
-                        const usable_h = @max(leaf.bounds.height - header_h - pad_y * 2.0, self.term_cell_h);
+                        const usable_w = @max(leaf.bounds.width - terminal_pad_x * 2, self.term_cell_w * 2);
+                        const usable_h = @max(leaf.bounds.height - terminal_header_h - terminal_pad_y * 2, self.term_cell_h);
                         const cols: u16 = @intFromFloat(@max(2.0, @floor(usable_w / self.term_cell_w)));
                         const rows: u16 = @intFromFloat(@max(1.0, @floor(usable_h / self.term_cell_h)));
                         term.resize(cols, rows, @intFromFloat(self.term_cell_w), @intFromFloat(self.term_cell_h));
@@ -1976,9 +2011,53 @@ pub const App = struct {
         const items = [_]context_menu_mod.Item{
             .{ .action = .term_paste, .label = "Paste", .shortcut = "Ctrl+Shift+V", .icon = .paste },
             .{ .action = .term_split, .label = "New Terminal Split", .shortcut = "Ctrl+Shift+`", .icon = .terminal, .separator_before = true },
+            .{ .action = .term_profiles, .label = "New Terminal with Profile...", .icon = .terminal },
             .{ .action = .term_close, .label = "Close Terminal", .icon = .close },
         };
         self.openMenu(x, y, &items);
+    }
+
+    fn terminalMenuAnchor(self: *const App) struct { x: f32, y: f32 } {
+        if (self.panes.focusedLeaf()) |leaf| {
+            if (leaf.kind == .terminal) {
+                if (TerminalButton.profiles.bounds(leaf.bounds)) |button| {
+                    return .{ .x = button.x, .y = leaf.bounds.y + terminal_header_h };
+                }
+            }
+            return .{ .x = leaf.bounds.x + 8, .y = leaf.bounds.y + terminal_header_h };
+        }
+        return .{ .x = 8, .y = self.settings.metrics().titlebar_height + 4 };
+    }
+
+    fn openShellMenu(self: *App, choose_default: bool) void {
+        const catalog = self.shellCatalog().*;
+        const selected = if (choose_default) catalog.preferred else catalog.default();
+        var items: [shell_profiles.profiles.len]context_menu_mod.Item = undefined;
+        var n: usize = 0;
+        for (shell_profiles.profiles) |profile| {
+            if (profile == .auto) {
+                if (!choose_default) continue;
+            } else if (!catalog.has(profile)) continue;
+            items[n] = .{
+                .action = if (choose_default) .{ .term_set_default = profile } else .{ .term_open_profile = profile },
+                .label = profile.label(),
+                .shortcut = if (selected == profile) "Default" else "",
+                .icon = .terminal,
+            };
+            n += 1;
+        }
+        if (!choose_default) {
+            items[n] = .{
+                .action = .term_choose_default,
+                .label = "Select Default Profile...",
+                .separator_before = n > 0,
+            };
+            n += 1;
+        }
+        self.context_menu.target_node_idx = null;
+        self.context_menu.target_doc_id = null;
+        const anchor = self.terminalMenuAnchor();
+        self.openMenu(anchor.x, anchor.y, items[0..n]);
     }
 
     fn openTabContextMenu(self: *App, x: f32, y: f32, doc_id: u32) void {
@@ -2091,7 +2170,15 @@ pub const App = struct {
                     self.layoutWorkspace();
                 }
             },
-            .term_split => self.openNewTerminalSplit(.vertical) catch {},
+            .term_split => self.openNewTerminalSplit(null),
+            .term_profiles => self.openShellMenu(false),
+            .term_choose_default => self.openShellMenu(true),
+            .term_open_profile => |profile| self.openNewTerminalSplit(profile),
+            .term_set_default => |profile| {
+                if (!self.shellCatalog().setDefault(profile)) {
+                    self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Could not save the default shell", profile.label());
+                }
+            },
             .term_close => self.closeFocusedPane(),
         }
         platform.c.sweep_window_invalidate();
@@ -2156,7 +2243,9 @@ pub const App = struct {
                 self.startSidebarToggle(!self.settings.show_sidebar);
             },
             .toggle_terminal => self.toggleTerminal() catch {},
-            .split_terminal => self.openNewTerminalSplit(.vertical) catch {},
+            .split_terminal => self.openNewTerminalSplit(null),
+            .open_terminal_profile => self.openShellMenu(false),
+            .select_default_terminal_profile => self.openShellMenu(true),
             .split_editor_right => {
                 const did = if (doc_opt) |d| d.id else null;
                 _ = self.panes.splitPane(self.gpa, self.panes.focused_pane_id, .horizontal, 0.5, .editor, did, null) catch {};
@@ -3307,29 +3396,31 @@ pub const App = struct {
         cp: theme.ChromePalette,
         m: settings_mod.UiMetrics,
     ) void {
+        const tid = pane.terminal_id orelse return;
+        const term = self.findTerminal(tid) orelse return;
         const b = pane.bounds;
         const pane_rad: f32 = if (m.pane_gap > 1) 6 else 0;
         platform.drawRoundedRect(b.x, b.y, b.width, b.height, pane_rad, 0, cp.pane_bg, 255);
 
-        const header_h = m.pane_header_height;
-        if (pane_rad > 0) {
-            platform.pushClip(b.x, b.y, b.width, header_h);
-            platform.drawRoundedRect(b.x, b.y, b.width, header_h + pane_rad, pane_rad, 0, cp.pane_header_bg, 255);
-            platform.popClip();
-        } else {
-            platform.drawRect(b.x, b.y, b.width, header_h, cp.pane_header_bg, 255);
+        const header_h = @min(terminal_header_h, b.height);
+        platform.pushClip(b.x, b.y, b.width, header_h);
+        platform.drawRoundedRect(b.x, b.y, b.width, header_h + pane_rad, pane_rad, 0, cp.pane_header_bg, 255);
+        const label_w = b.width - 52;
+        if (label_w > 0) {
+            platform.drawTextUi(b.x + terminal_pad_x, b.y + (header_h - 18) * 0.5, label_w, 18, term.profile.label(), 4, if (focused) cp.text_primary else cp.text_muted, 255);
         }
-        platform.drawTextUi(b.x + 12, b.y + (header_h - 17) * 0.5, b.width - 40, 18, "Terminal", if (focused) 1 else 0, if (focused) cp.text_primary else cp.text_muted, 240);
+        inline for (.{ TerminalButton.profiles, TerminalButton.close }) |button| {
+            if (button.bounds(b)) |r| self.drawTerminalButton(pane.id, button, r, cp);
+        }
+        platform.popClip();
         platform.drawLine(b.x, b.y + header_h - 0.5, b.x + b.width, b.y + header_h - 0.5, 1.0, false, cp.border, 120);
         const focus_alpha: u8 = if (focused) @intFromFloat(@round(75.0 + 85.0 * self.pane_focus_t)) else 75;
         platform.drawRoundedRect(b.x, b.y, b.width, b.height, pane_rad, 1.0, cp.border, focus_alpha);
 
-        const tid = pane.terminal_id orelse return;
-        const term = self.findTerminal(tid) orelse return;
         term.updateSnapshot(self.gpa) catch return;
 
-        const gx = b.x + 10.0;
-        const gy = b.y + header_h + 6.0;
+        const gx = b.x + terminal_pad_x;
+        const gy = b.y + header_h + terminal_pad_y;
         platform.pushClip(b.x, b.y + header_h, b.width, @max(b.height - header_h, 0));
         defer platform.popClip();
 
@@ -3421,6 +3512,50 @@ pub const App = struct {
                 platform.drawRect(cx, cy + 1, 2.0, self.term_cell_h - 2, cp.accent, 255);
             }
         }
+    }
+
+    fn drawTerminalButton(self: *const App, pane_id: u32, button: TerminalButton, r: Rect, cp: theme.ChromePalette) void {
+        const hit = TerminalButtonHit{ .pane_id = pane_id, .button = button };
+        const hovered = std.meta.eql(self.terminal_hover, @as(?TerminalButtonHit, hit));
+        const pressed = std.meta.eql(self.terminal_press, @as(?TerminalButtonHit, hit));
+        if (hovered) {
+            platform.drawRoundedRect(r.x, r.y, r.width, r.height, 3, 0, cp.text_primary, if (pressed) 43 else 24);
+        }
+        const cx = r.x + r.width * 0.5;
+        const cy = r.y + r.height * 0.5;
+        const color = if (hovered) cp.text_primary else cp.text_muted;
+        switch (button) {
+            .profiles => {
+                platform.drawLine(cx - 3, cy - 1.5, cx, cy + 1.5, 1.2, true, color, 255);
+                platform.drawLine(cx, cy + 1.5, cx + 3, cy - 1.5, 1.2, true, color, 255);
+            },
+            .close => {
+                platform.drawLine(cx - 3, cy - 3, cx + 3, cy + 3, 1.2, true, color, 255);
+                platform.drawLine(cx - 3, cy + 3, cx + 3, cy - 3, 1.2, true, color, 255);
+            },
+        }
+    }
+
+    fn hitTerminalButton(self: *const App, x: f32, y: f32) ?TerminalButtonHit {
+        if (self.terminals.items.len == 0) return null;
+        const id = self.panes.hitTestPane(x, y) orelse return null;
+        return terminalButtonAt(self.panes.findLeaf(id) orelse return null, x, y);
+    }
+
+    fn terminalButtonAt(pane: *const PaneSlot, x: f32, y: f32) ?TerminalButtonHit {
+        if (pane.kind != .terminal or y >= pane.bounds.y + terminal_header_h) return null;
+        inline for (.{ TerminalButton.profiles, TerminalButton.close }) |button| {
+            if (button.bounds(pane.bounds)) |r| {
+                if (r.contains(x, y)) return .{ .pane_id = pane.id, .button = button };
+            }
+        }
+        return null;
+    }
+
+    fn setTerminalHover(self: *App, hit: ?TerminalButtonHit) void {
+        if (std.meta.eql(self.terminal_hover, hit)) return;
+        self.terminal_hover = hit;
+        platform.c.sweep_window_invalidate();
     }
 
     // ---- Input & Platform Callbacks ----
@@ -4419,6 +4554,10 @@ pub const App = struct {
         self.selecting_editor = false;
         self.pressed_sidebar_btn = null;
         self.middle_pressed_tab_doc = null;
+        if (self.terminal_press != null) {
+            self.terminal_press = null;
+            platform.c.sweep_window_invalidate();
+        }
         if (self.scrollbars.dragging != .none) {
             self.scrollbars.dragging = .none;
             platform.c.sweep_window_request_animation_frame();
@@ -4434,6 +4573,7 @@ pub const App = struct {
         self.dismissCompletion();
         self.clearPointerPress();
         self.context_menu.close();
+        self.setTerminalHover(null);
         if (self.tab_bar.setHover(.none)) platform.c.sweep_window_invalidate();
     }
 
@@ -4455,7 +4595,7 @@ pub const App = struct {
         }
         const leaf = self.panes.focusedLeaf() orelse return;
         if (leaf.kind == .terminal) {
-            self.openTerminalContextMenu(leaf.bounds.x + 12, leaf.bounds.y + m.pane_header_height + 12);
+            self.openTerminalContextMenu(leaf.bounds.x + terminal_pad_x, leaf.bounds.y + terminal_header_h);
             return;
         }
         const doc = self.docForLeaf(leaf) orelse return;
@@ -4619,6 +4759,22 @@ pub const App = struct {
         }
         if (!down) {
             if (btn == 0) {
+                if (self.terminal_press) |pressed| {
+                    self.clearPointerPress();
+                    if (std.meta.eql(self.hitTerminalButton(x, y), @as(?TerminalButtonHit, pressed))) {
+                        switch (pressed.button) {
+                            .profiles => {
+                                self.panes.focused_pane_id = pressed.pane_id;
+                                self.openShellMenu(false);
+                            },
+                            .close => {
+                                self.setTerminalHover(null);
+                                self.closePane(pressed.pane_id);
+                            },
+                        }
+                    }
+                    return;
+                }
                 self.finishTitlebarClick(x, y);
                 self.finishSidebarClick(x, y);
                 self.clearPointerPress();
@@ -4736,6 +4892,12 @@ pub const App = struct {
         }
 
         self.sidebar_focused = false;
+        if (self.hitTerminalButton(x, y)) |hit| {
+            self.terminal_press = hit;
+            self.terminal_hover = hit;
+            platform.c.sweep_window_invalidate();
+            return;
+        }
 
         // Divider drag
         if (self.panes.hitTestDivider(x, y, 4.0)) |bid| {
@@ -4788,6 +4950,7 @@ pub const App = struct {
         const m = self.settings.metrics();
 
         if (self.context_menu.handleMouseMove(x, y)) {
+            self.setTerminalHover(null);
             return platform.c.SWEEP_CURSOR_ARROW;
         }
 
@@ -4909,6 +5072,11 @@ pub const App = struct {
         }
         if (hover_dirty) platform.c.sweep_window_invalidate();
 
+        const pane = if (self.panes.hitTestPane(x, y)) |id| self.panes.findLeaf(id) else null;
+        const terminal_hit = if (pane) |leaf| terminalButtonAt(leaf, x, y) else null;
+        self.setTerminalHover(terminal_hit);
+        if (terminal_hit != null or self.terminal_press != null) return platform.c.SWEEP_CURSOR_ARROW;
+
         if (sb_target != .none) return platform.c.SWEEP_CURSOR_ARROW;
 
         if (self.settings.show_sidebar and sb_w > 10.0 and @abs(x - sb_w) <= 4.0 and y >= m.titlebar_height) {
@@ -4921,35 +5089,33 @@ pub const App = struct {
             }
         }
 
-        if (self.panes.hitTestPane(x, y)) |pid| {
-            if (self.panes.findLeaf(pid)) |leaf| {
-                if (leaf.kind == .editor and y >= leaf.bounds.y + (if (self.multiplePanesVisible()) m.pane_header_height else 0)) {
-                    if (self.lsp_enabled and self.completion_popup == null and (self.active_dialog == .none or self.active_dialog == .find_replace) and !self.selecting_editor) {
-                        if (self.hover_bounds) |hb| {
-                            if (hb.contains(x, y)) return platform.c.SWEEP_CURSOR_ARROW;
+        if (pane) |leaf| {
+            if (leaf.kind == .editor and y >= leaf.bounds.y + (if (self.multiplePanesVisible()) m.pane_header_height else 0)) {
+                if (self.lsp_enabled and self.completion_popup == null and (self.active_dialog == .none or self.active_dialog == .find_replace) and !self.selecting_editor) {
+                    if (self.hover_bounds) |hb| {
+                        if (hb.contains(x, y)) return platform.c.SWEEP_CURSOR_ARROW;
+                    }
+                    if (self.docForLeaf(leaf)) |doc| {
+                        const off = self.editorOffsetAt(doc, leaf, x, y);
+                        if ((mods & platform.c.SWEEP_MOD_CTRL) != 0) {
+                            return platform.c.SWEEP_CURSOR_HAND;
                         }
-                        if (self.docForLeaf(leaf)) |doc| {
-                            const off = self.editorOffsetAt(doc, leaf, x, y);
-                            if ((mods & platform.c.SWEEP_MOD_CTRL) != 0) {
-                                return platform.c.SWEEP_CURSOR_HAND;
-                            }
-                            if (self.hover_dwell_doc_id != doc.id or self.hover_dwell_offset != off) {
-                                const keep_existing = if (self.lsp.hoverFor(doc)) |hi|
-                                    (off >= hi.range.start and off <= hi.range.end)
-                                else
-                                    false;
-                                if (!keep_existing and self.hover_active_offset != off) {
-                                    self.clearHover();
-                                    self.hover_dwell_doc_id = doc.id;
-                                    self.hover_dwell_offset = off;
-                                    self.hover_dwell_deadline = platform.tickMs() + 380;
-                                    self.rescheduleLspWake();
-                                }
+                        if (self.hover_dwell_doc_id != doc.id or self.hover_dwell_offset != off) {
+                            const keep_existing = if (self.lsp.hoverFor(doc)) |hi|
+                                (off >= hi.range.start and off <= hi.range.end)
+                            else
+                                false;
+                            if (!keep_existing and self.hover_active_offset != off) {
+                                self.clearHover();
+                                self.hover_dwell_doc_id = doc.id;
+                                self.hover_dwell_offset = off;
+                                self.hover_dwell_deadline = platform.tickMs() + 380;
+                                self.rescheduleLspWake();
                             }
                         }
                     }
-                    return platform.c.SWEEP_CURSOR_IBEAM;
                 }
+                return platform.c.SWEEP_CURSOR_IBEAM;
             }
         }
         if (self.hover_dwell_deadline != null or self.hover_active_offset != null or self.lsp.hover_info != null) {

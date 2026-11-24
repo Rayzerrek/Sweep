@@ -2,6 +2,7 @@ const std = @import("std");
 const platform = @import("../windows/platform.zig");
 const theme = @import("../workspace/theme.zig");
 const motion = @import("motion.zig");
+const ShellProfile = @import("../terminal/shell_profile.zig").Profile;
 
 const base_row_h: f32 = 24.0;
 const base_sep_h: f32 = 7.0;
@@ -13,7 +14,7 @@ const label_inset: f32 = 31.0;
 const right_inset: f32 = 12.0;
 const shortcut_gap: f32 = 16.0;
 
-pub const Action = enum {
+pub const Action = union(enum) {
     sb_new_file,
     sb_new_folder,
     sb_rename,
@@ -41,6 +42,10 @@ pub const Action = enum {
     term_paste,
     term_split,
     term_close,
+    term_profiles,
+    term_choose_default,
+    term_open_profile: ShellProfile,
+    term_set_default: ShellProfile,
 };
 
 pub const Icon = enum {

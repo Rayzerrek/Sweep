@@ -2,6 +2,7 @@ const std = @import("std");
 const ghostty = @import("ghostty_api.zig");
 const platform = @import("../windows/platform.zig");
 const theme = @import("../workspace/theme.zig");
+const Profile = @import("shell_profile.zig").Profile;
 
 const c = ghostty.c;
 const check = ghostty.checkResult;
@@ -45,16 +46,15 @@ pub const TerminalSession = struct {
     default_fg: u32,
     default_bg: u32,
     dirty: bool,
-    title: []u8,
+    profile: Profile,
 
     pub fn init(
-        gpa: std.mem.Allocator,
         id: u32,
         token: u32,
         api: *const ghostty.Api,
         cols: u16,
         rows: u16,
-        shell: []const u8,
+        profile: Profile,
         cwd: ?[]const u8,
         active_theme: theme.Theme,
     ) !TerminalSession {
@@ -94,13 +94,9 @@ pub const TerminalSession = struct {
         var pty_ptr: ?*platform.Pty = null;
         const cwd_bytes: [*c]const u8 = if (cwd) |d| (if (d.len > 0) d.ptr else null) else null;
         const cwd_len: usize = if (cwd) |d| d.len else 0;
-        const shell_ptr: [*c]const u8 = if (shell.len > 0) shell.ptr else null;
-        const open_err = platform.c.sweep_pty_open(token, safe_cols, safe_rows, shell_ptr, shell.len, cwd_bytes, cwd_len, &pty_ptr);
+        const open_err = platform.c.sweep_pty_open(token, safe_cols, safe_rows, @backingInt(profile), cwd_bytes, cwd_len, &pty_ptr);
         if (open_err != 0) return error.PtyOpenFailed;
         errdefer if (pty_ptr) |p| platform.c.sweep_pty_close(p);
-
-        const title = try gpa.dupe(u8, "Terminal");
-        errdefer gpa.free(title);
 
         var sess = TerminalSession{
             .id = id,
@@ -123,7 +119,7 @@ pub const TerminalSession = struct {
             .default_fg = active_theme.foreground,
             .default_bg = active_theme.background,
             .dirty = true,
-            .title = title,
+            .profile = profile,
         };
         sess.applyTheme(active_theme);
         return sess;
@@ -142,7 +138,6 @@ pub const TerminalSession = struct {
         self.api.terminal_free(self.handle);
         self.cells.deinit(gpa);
         self.utf8.deinit(gpa);
-        gpa.free(self.title);
         self.* = undefined;
     }
 
