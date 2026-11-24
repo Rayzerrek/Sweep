@@ -6,8 +6,8 @@ platforms = ["win-64"]
 version = "0.1.0"
 
 [tasks]
-fmt = { cmd = "zig fmt build.zig src", cwd = "app" }
-fmt-check = { cmd = "zig fmt --check build.zig src", cwd = "app" }
+fmt = { cmd = "zig fmt build.zig build.zig.zon src", cwd = "app" }
+fmt-check = { cmd = "zig fmt --check build.zig build.zig.zon src", cwd = "app" }
 build = { cmd = "zig build", cwd = "app" }
 build-release = { cmd = "zig build -Drelease", cwd = "app" }
 test-core = { cmd = "zig build test-core", cwd = "app" }

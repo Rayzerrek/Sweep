@@ -2,48 +2,57 @@ name: CI
 
 on:
   push:
-    branches: [main, "feat/**"]
+    branches: ["**"]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     name: Build & Test (Windows x64)
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: prefix-dev/setup-pixi@v0.8.1
+      - uses: actions/checkout@v7.0.1
         with:
-          pixi-version: latest
+          persist-credentials: false
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: v0.84.2
+          locked: true
+          # Cache the locked toolchain, not build outputs.
           cache: true
 
       - name: Check Zig formatting
-        run: pixi run fmt-check
+        run: pixi run --locked fmt-check
 
-      - name: Run Zig core unit tests
-        run: pixi run test-core
+      - name: Run editor, workspace, and Lua config unit tests
+        run: pixi run --locked test --summary all
 
       - name: Build Sweep (Debug)
-        run: pixi run build
+        run: pixi run --locked build
 
       - name: Build Sweep (ReleaseSafe)
-        run: pixi run build-release
-
-      - name: Run test suite
-        run: pixi run test
+        run: pixi run --locked build-release
 
       - name: Run headless smoke test
+        timeout-minutes: 2
         shell: pwsh
         run: |
           $p = Start-Process -FilePath .\app\zig-out\bin\sweep.exe -ArgumentList '--smoke-test' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Smoke test failed with exit code $($p.ExitCode)" }
 
-      - uses: actions/upload-artifact@v4
+      - name: Include third-party notices in the artifact
+        run: Copy-Item THIRD-PARTY-NOTICES.md app/zig-out/bin/
+
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: sweep-win-x64
           path: app/zig-out/bin/
