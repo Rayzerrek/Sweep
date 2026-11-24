@@ -1121,7 +1121,7 @@ fn isEscapedBackwards(s: []const u8, idx: usize) bool {
 
 fn hasSlashLineComment(lang: Language) bool {
     return switch (lang) {
-        .zig, .c_cpp, .rust, .go, .ts_js, .java, .hlsl, .json => true,
+        .zig, .c_cpp, .rust, .go, .ts_js, .java, .hlsl, .json, .jsonc => true,
         else => false,
     };
 }

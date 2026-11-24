@@ -367,6 +367,17 @@ pub const PieceTable = struct {
         return slice[loc.in_piece];
     }
 
+    /// Borrows a range if it fits in one piece. The slice expires on mutation.
+    pub fn contiguousSlice(self: *const PieceTable, start: usize, end: usize) ?[]const u8 {
+        std.debug.assert(start <= end and end <= self.total_bytes);
+        if (start == end) return "";
+        const loc = self.locateOffset(start);
+        const piece = self.pieceSlice(self.pieces.items[loc.piece_idx]);
+        const len = end - start;
+        if (len > piece.len - loc.in_piece) return null;
+        return piece[loc.in_piece..][0..len];
+    }
+
     pub fn copyRange(self: *const PieceTable, start_in: usize, end_in: usize, out: []u8) usize {
         if (start_in >= end_in or start_in >= self.total_bytes or out.len == 0) return 0;
         const end = @min(end_in, self.total_bytes);

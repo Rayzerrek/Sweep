@@ -183,6 +183,11 @@ fn readEditor(state: *State, editor: *Settings, tab_size_set: *bool) !void {
     var fields = FieldIterator.init(state);
     while (fields.next()) |key| {
         switch (std.meta.stringToEnum(std.meta.FieldEnum(Settings), key) orelse continue) {
+            .theme => {
+                if (lua.lua_type(state, -1) != lua.LUA_TSTRING) return error.InvalidConfigValue;
+                editor.theme = std.meta.stringToEnum(@TypeOf(editor.theme), readString(state, -1)) orelse
+                    return error.InvalidConfigValue;
+            },
             .font_family => {
                 if (lua.lua_type(state, -1) != lua.LUA_TSTRING) return error.InvalidConfigValue;
                 const font = readString(state, -1);
@@ -256,6 +261,16 @@ test "Lua overrides application settings and preserves omitted defaults" {
     try std.testing.expect(!config.editor.show_line_numbers and !config.editor.cursor_blink);
     try std.testing.expect(!config.editor.format_on_save);
     try std.testing.expect(config.editor.insert_spaces and config.editor.highlight_active_line and config.editor.show_sidebar);
+}
+
+test "Lua selects a light appearance and can disable syntax highlighting" {
+    const config = try evaluate("return { editor = { theme = 'light', syntax_highlighting = false } }");
+    try std.testing.expect(!config.editor.theme.appearance().chrome.is_dark);
+    try std.testing.expect(!config.editor.syntax_highlighting);
+    const defaults = try evaluate("return {}");
+    try std.testing.expect(defaults.editor.theme.appearance().chrome.is_dark);
+    try std.testing.expect(defaults.editor.syntax_highlighting);
+    try std.testing.expectError(error.InvalidConfigValue, evaluate("return { editor = { theme = 'unknown' } }"));
 }
 
 test "Lua reads LSP search paths in array order" {

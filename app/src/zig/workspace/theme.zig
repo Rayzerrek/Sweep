@@ -1,6 +1,32 @@
 const std = @import("std");
 const syntax = @import("../editor/syntax.zig");
 
+pub const Choice = enum {
+    dark,
+    light,
+
+    pub fn appearance(self: Choice) *const Appearance {
+        return switch (self) {
+            .dark => &graphite,
+            .light => &paper,
+        };
+    }
+};
+
+pub const Appearance = struct {
+    terminal: Theme,
+    chrome: ChromePalette,
+    syntax: SyntaxPalette,
+
+    fn fromTheme(comptime preset: Theme) Appearance {
+        return .{
+            .terminal = preset,
+            .chrome = preset.chromePalette(),
+            .syntax = preset.syntaxPalette(),
+        };
+    }
+};
+
 pub const TokenKind = syntax.TokenKind;
 
 pub const ChromePalette = struct {
@@ -190,6 +216,22 @@ pub const default_theme: Theme = .{
         0x858294, 0xF0ADBA, 0xB4D9B7, 0xEDD4A6, 0xB0C9EA, 0xCEBDEB, 0xA9DDDF, 0xF4F1F8,
     },
 };
+
+const graphite = Appearance.fromTheme(default_theme);
+const paper = Appearance.fromTheme(.{
+    .name = "Sweep Paper",
+    .subtitle = "Light neutral chrome",
+    .is_dark = false,
+    .background = 0xFAF9F6,
+    .foreground = 0x252830,
+    .cursor = 0x252830,
+    .selection_background = 0xDCE6F2,
+    .accent = 0x325E94,
+    .ansi = .{
+        0x343740, 0xA13043, 0x28643D, 0x805609, 0x245AA2, 0x763B91, 0x17646B, 0x555B67,
+        0x646975, 0xB7324C, 0x2B7546, 0x906307, 0x2968B6, 0x8945A7, 0x19737B, 0x292D36,
+    },
+});
 
 test "default theme derives valid chrome and syntax palettes" {
     try std.testing.expect(default_theme.is_dark);

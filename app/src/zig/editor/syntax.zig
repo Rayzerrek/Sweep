@@ -11,6 +11,7 @@ pub const Language = enum {
     java,
     lua,
     json,
+    jsonc,
     html_css,
     markdown,
     shell,
@@ -28,6 +29,7 @@ pub const Language = enum {
             .java => "Java",
             .lua => "Lua",
             .json => "JSON",
+            .jsonc => "JSON with Comments",
             .html_css => "HTML / CSS",
             .markdown => "Markdown",
             .shell => "Shell",
@@ -37,7 +39,7 @@ pub const Language = enum {
 
     pub fn lineCommentPrefix(self: Language) ?[]const u8 {
         return switch (self) {
-            .zig, .c_cpp, .rust, .go, .ts_js, .java, .hlsl => "//",
+            .zig, .c_cpp, .rust, .go, .ts_js, .java, .hlsl, .jsonc => "//",
             .python, .shell => "#",
             .lua => "--",
             .plain, .json, .html_css, .markdown => null,
@@ -48,6 +50,13 @@ pub const Language = enum {
         return switch (self) {
             .python => 4,
             else => 2,
+        };
+    }
+
+    pub fn tracksLineState(self: Language) bool {
+        return switch (self) {
+            .plain, .zig, .json, .shell => false,
+            else => true,
         };
     }
 
@@ -72,7 +81,8 @@ pub const Language = enum {
         if (eqlIgnoreCase(ext, "py") or eqlIgnoreCase(ext, "pyw") or eqlIgnoreCase(ext, "pyi")) return .python;
         if (eqlIgnoreCase(ext, "java") or eqlIgnoreCase(ext, "kt") or eqlIgnoreCase(ext, "kts")) return .java;
         if (eqlIgnoreCase(ext, "lua")) return .lua;
-        if (eqlIgnoreCase(ext, "json") or eqlIgnoreCase(ext, "jsonc") or eqlIgnoreCase(ext, "toml")) return .json;
+        if (eqlIgnoreCase(ext, "jsonc")) return .jsonc;
+        if (eqlIgnoreCase(ext, "json") or eqlIgnoreCase(ext, "toml")) return .json;
         if (eqlIgnoreCase(ext, "html") or eqlIgnoreCase(ext, "htm") or
             eqlIgnoreCase(ext, "css") or eqlIgnoreCase(ext, "scss") or
             eqlIgnoreCase(ext, "less") or eqlIgnoreCase(ext, "xml") or
@@ -555,8 +565,7 @@ fn tokenizeInternal(
             const s = i;
             i += 1;
             while (i < line.len and isIdentChar(line[i])) : (i += 1) {}
-            const word = line[s..i];
-            const kind = classifyWord(lang, word, line[i..]);
+            const kind = if (out_tokens != null) classifyWord(lang, line[s..i], line[i..]) else .plain;
             try emitToken(gpa, out_tokens, base_offset + s, i - s, kind);
             continue;
         }
@@ -1806,14 +1815,14 @@ fn tokenizeMarkdown(
 
 fn hasLineCommentSlash(lang: Language) bool {
     return switch (lang) {
-        .zig, .c_cpp, .rust, .go, .ts_js, .java, .hlsl, .json => true,
+        .zig, .c_cpp, .rust, .go, .ts_js, .java, .hlsl, .json, .jsonc => true,
         else => false,
     };
 }
 
 fn hasBlockCommentSlash(lang: Language) bool {
     return switch (lang) {
-        .c_cpp, .rust, .go, .ts_js, .java, .hlsl, .html_css => true,
+        .c_cpp, .rust, .go, .ts_js, .java, .hlsl, .html_css, .jsonc => true,
         else => false,
     };
 }
@@ -2191,4 +2200,18 @@ test "string formatting and interpolation highlighting across languages" {
         LexState.ts_template_expr_1,
         advanceLineState(.ts_js, "const x = `hi ${foo", .normal),
     );
+}
+
+test "JSONC colors block comments across lines and resumes highlighting after the closer" {
+    const gpa = std.testing.allocator;
+    var tokens: std.ArrayList(Token) = .empty;
+    defer tokens.deinit(gpa);
+    const lang = Language.fromPath("settings.JSONC");
+    const start = advanceLineState(lang, "{ /* documentation", .normal);
+    const line = "continued */ \"enabled\": true";
+    const end = try tokenizeLine(gpa, lang, line, start, &tokens);
+    try expectTokenPartition(line, tokens.items);
+    try std.testing.expectEqual(@as(?TokenKind, .comment), findTokenForSubstring(line, tokens.items, "continued */"));
+    try std.testing.expectEqual(@as(?TokenKind, .string), findTokenForSubstring(line, tokens.items, "\"enabled\""));
+    try std.testing.expectEqual(LexState.normal, end);
 }

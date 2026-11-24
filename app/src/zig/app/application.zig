@@ -1011,7 +1011,7 @@ pub const App = struct {
         }
         self.layoutWorkspaceImpl(false);
         const pane = self.panes.focusedLeaf() orelse unreachable;
-        sess.* = try TerminalSession.init(tid, pane_id, tok, api_ptr, self.terminalGrid(pane.bounds), profile, self.tree.root_path, self.settings.activeTheme());
+        sess.* = try TerminalSession.init(tid, pane_id, tok, api_ptr, self.terminalGrid(pane.bounds), profile, self.tree.root_path, self.settings.theme.appearance().terminal);
         self.resizeTerminalPanes();
         self.terminals.appendAssumeCapacity(sess);
         platform.c.sweep_window_invalidate();
@@ -1043,7 +1043,7 @@ pub const App = struct {
     }
 
     fn syncPlatformThemeAndMetrics(self: *const App) void {
-        const t = self.settings.activeTheme();
+        const t = self.settings.theme.appearance().terminal;
         platform.c.sweep_window_set_chrome_palette(self.currentChromeStruct());
         platform.c.sweep_window_set_caption_drag_region(180.0, 120.0, self.settings.metrics().titlebar_height);
         for (self.terminals.items) |term| {
@@ -1411,7 +1411,7 @@ pub const App = struct {
     }
 
     fn currentChromeStruct(self: *const App) platform.ChromePalette {
-        const cp = self.settings.activeTheme().chromePalette();
+        const cp = &self.settings.theme.appearance().chrome;
         return .{
             .window_bg = cp.window_bg,
             .titlebar_bg = cp.titlebar_bg,
@@ -2550,9 +2550,9 @@ pub const App = struct {
 
     // ---- Rendering ----
     fn render(self: *App) void {
-        const t = self.settings.activeTheme();
-        const cp = t.chromePalette();
-        const sp = t.syntaxPalette();
+        const appearance = self.settings.theme.appearance();
+        const cp = appearance.chrome;
+        const sp = appearance.syntax;
         const m = self.settings.metrics();
 
         if (self.panes.focused_pane_id != self.pane_focus_last_id) {
@@ -3321,20 +3321,9 @@ pub const App = struct {
 
         const prim_lc = doc.table.offsetToLineCol(doc.cursors.primarySelection().head);
 
-        // Ensure syntax states up to last_vis_line
-        doc.syntax_cache.ensureLineCount(self.gpa, total_lines) catch {};
-        if (doc.syntax_cache.dirty_from < last_vis_line) {
-            var sl = doc.syntax_cache.dirty_from;
-            while (sl < last_vis_line) : (sl += 1) {
-                const st_before = doc.syntax_cache.stateBeforeLine(sl);
-                const lr = doc.table.lineRange(sl);
-                const len = lr.end - lr.start;
-                self.line_buf.resize(self.gpa, len) catch break;
-                _ = doc.table.copyRange(lr.start, lr.end, self.line_buf.items);
-                const st_after = syntax.advanceLineState(doc.language, self.line_buf.items, st_before);
-                doc.syntax_cache.recordEndState(self.gpa, sl, st_after) catch {};
-            }
-        }
+        const highlight = self.settings.syntax_highlighting and doc.language != .plain;
+        const tracks_state = highlight and doc.language.tracksLineState();
+        if (tracks_state) doc.ensureSyntaxStateBefore(self.gpa, first_vis_line) catch {};
 
         var num_buf: [16]u8 = undefined;
         var max_vis_cols: usize = 0;
@@ -3344,14 +3333,19 @@ pub const App = struct {
             const ly = content_y + 4.0 + @as(f32, @floatFromInt(line_idx)) * self.ed_cell_h - doc.scroll_y;
             const range = doc.table.lineRange(line_idx);
             const line_len = range.end - range.start;
-            const max_draw_len = @min(line_len, 4096);
-            if (max_draw_len > 0) {
-                self.line_buf.resize(self.gpa, max_draw_len) catch continue;
-                _ = doc.table.copyRange(range.start, range.start + max_draw_len, self.line_buf.items);
-            } else {
-                self.line_buf.clearRetainingCapacity();
+            const draw_end = range.start + @min(line_len, 4096);
+            // Read at most one extra byte to see if the display limit splits a UTF-8 sequence.
+            const read_end = draw_end + @intFromBool(draw_end < range.end);
+            const bytes = doc.table.contiguousSlice(range.start, read_end) orelse blk: {
+                self.line_buf.resize(self.gpa, read_end - range.start) catch continue;
+                _ = doc.table.copyRange(range.start, read_end, self.line_buf.items);
+                break :blk self.line_buf.items;
+            };
+            var draw_len = draw_end - range.start;
+            if (read_end != draw_end) {
+                while (draw_len > 0 and bytes[draw_len] & 0xC0 == 0x80) draw_len -= 1;
             }
-            const line_slice = self.line_buf.items[0..max_draw_len];
+            const line_slice = bytes[0..draw_len];
 
             // Active line highlight
             if (self.settings.highlight_active_line and line_idx == prim_lc.line) {
@@ -3415,13 +3409,25 @@ pub const App = struct {
                 cp,
             );
 
-            // Syntax-highlighted code tokens
-            if (max_draw_len > 0) {
-                const st_before = doc.syntax_cache.stateBeforeLine(line_idx);
-                _ = syntax.tokenizeLine(self.gpa, doc.language, line_slice, st_before, &self.tokens_buf) catch .normal;
+            if (line_slice.len != 0 or (tracks_state and doc.syntax_cache.dirty_from == line_idx)) {
+                const plain_run = [1]syntax.Token{.{ .start = 0, .len = @intCast(line_slice.len), .kind = .plain }};
+                var runs: []const syntax.Token = &plain_run;
+                if (highlight and (!tracks_state or doc.syntax_cache.dirty_from >= line_idx)) {
+                    const st_before = if (tracks_state) doc.syntax_cache.stateBeforeLine(line_idx) else .normal;
+                    if (syntax.tokenizeLine(self.gpa, doc.language, line_slice, st_before, &self.tokens_buf)) |st_after| {
+                        runs = self.tokens_buf.items;
+                        if (tracks_state and doc.syntax_cache.dirty_from == line_idx and draw_len == line_len) {
+                            doc.syntax_cache.recordEndState(self.gpa, line_idx, st_after) catch {};
+                        }
+                    } else |_| {}
+                    // A clipped or failed token pass cannot establish the next line's state.
+                    if (tracks_state and doc.syntax_cache.dirty_from == line_idx) {
+                        doc.ensureSyntaxStateBefore(self.gpa, line_idx + 1) catch {};
+                    }
+                }
 
                 var col_cursor: usize = 0;
-                for (self.tokens_buf.items) |tok| {
+                for (runs) |tok| {
                     const tok_slice = line_slice[tok.start .. tok.start + tok.len];
                     const tok_vis_w = visual_col.visualSpanWidth(tok_slice, col_cursor, doc.tab_size);
                     const tx = code_x + @as(f32, @floatFromInt(col_cursor)) * self.ed_cell_w - doc.scroll_x;
