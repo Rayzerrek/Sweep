@@ -138,6 +138,7 @@ typedef struct {
     void (*pty_exited)(void* ctx, uint32_t token, uint32_t exit_code);
     void (*tick)(void* ctx);
     void (*cursor_wake)(void* ctx);
+    void (*session_wake)(void* ctx);
     bool (*close_requested)(void* ctx);
     void (*dialog_event)(void* ctx, uint32_t ev, uint32_t value, const uint8_t* text, size_t len, const uint8_t* text2, size_t len2, SweepUserSettings settings);
     const char* (*settings_add_shell)(void* ctx, SweepText name, SweepText executable, SweepText args);
@@ -166,6 +167,7 @@ void sweep_window_set_chrome_palette(SweepChromePalette palette);
 void sweep_window_set_fonts(const uint8_t* family_utf8, size_t len, float editor_size, float terminal_size, float* out_ed_w, float* out_ed_h, float* out_term_w, float* out_term_h);
 void sweep_window_schedule_cursor_wake(uint32_t delay_ms);
 void sweep_window_schedule_lsp_wake(uint32_t delay_ms);
+void sweep_window_schedule_session_wake(uint32_t delay_ms);
 void sweep_window_schedule_workspace_index_wake(bool pending);
 void* sweep_window_formatter_target(void);
 void sweep_window_post_formatter_done(void* target, void* job);
@@ -224,6 +226,15 @@ int sweep_read_config(uint8_t** out_bytes, size_t* out_len);
 #define SWEEP_SESSION_MAX_BYTES (1024 * 1024)
 int sweep_read_session(uint8_t** out_bytes, size_t* out_len);
 bool sweep_write_session(const uint8_t* bytes, size_t len);
+// Exclusive per-user checkpoint ownership, released by closing the handle.
+void* sweep_lock_session(void);
+void sweep_unlock_session(void* lock);
+#define SWEEP_RECOVERY_KEY_BYTES 32
+#define SWEEP_RECOVERY_MAX_BYTES (256 * 1024 * 1024)
+int sweep_read_recovery(const uint8_t* key, uint8_t** out_bytes, size_t* out_len);
+bool sweep_write_recovery(const uint8_t* bytes, size_t len, uint8_t* out_key);
+void sweep_remove_recovery(const uint8_t* key);
+void sweep_prune_recovery(const uint8_t* keys, size_t count);
 // Per-user external tool approvals, independent of workspace files and Lua configuration.
 #define SWEEP_WORKSPACE_TRUST_MAX_BYTES (1024 * 1024)
 int sweep_read_workspace_trust(uint8_t** out_bytes, size_t* out_len);
