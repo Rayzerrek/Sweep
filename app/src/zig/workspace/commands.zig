@@ -54,6 +54,8 @@ pub const CommandId = enum(u32) {
     toggle_theme = 56,
     theme_dark = 57,
     theme_light = 58,
+    copy_line_up = 59,
+    format_document = 60,
 };
 
 pub const CommandDef = struct {
@@ -80,7 +82,7 @@ pub const catalog = [_]CommandDef{
     .{ .id = .open_terminal_profile, .label = "Terminal: New Terminal with Profile...", .shortcut = "" },
     .{ .id = .select_default_terminal_profile, .label = "Terminal: Select Default Profile...", .shortcut = "" },
     .{ .id = .split_editor_right, .label = "View: Split Editor Right", .shortcut = "Ctrl+\\" },
-    .{ .id = .split_editor_down, .label = "View: Split Editor Down", .shortcut = "Ctrl+Shift+\\" },
+    .{ .id = .split_editor_down, .label = "View: Split Editor Down", .shortcut = "" },
     .{ .id = .toggle_zoom_pane, .label = "View: Toggle Pane Zoom", .shortcut = "Ctrl+Shift+E" },
     .{ .id = .close_pane, .label = "View: Close Active Pane", .shortcut = "" },
     .{ .id = .next_tab, .label = "View: Next Tab", .shortcut = "Ctrl+Tab" },
@@ -95,7 +97,9 @@ pub const catalog = [_]CommandDef{
     .{ .id = .toggle_line_comment, .label = "Edit: Toggle Line Comment", .shortcut = "Ctrl+/" },
     .{ .id = .move_line_up, .label = "Edit: Move Line Up", .shortcut = "Alt+Up" },
     .{ .id = .move_line_down, .label = "Edit: Move Line Down", .shortcut = "Alt+Down" },
-    .{ .id = .duplicate_line, .label = "Edit: Duplicate Line", .shortcut = "Ctrl+Shift+D" },
+    .{ .id = .duplicate_line, .label = "Edit: Copy Line Down", .shortcut = "Shift+Alt+Down" },
+    .{ .id = .copy_line_up, .label = "Edit: Copy Line Up", .shortcut = "Shift+Alt+Up" },
+    .{ .id = .format_document, .label = "Edit: Format Document", .shortcut = "Shift+Alt+F" },
     .{ .id = .delete_line, .label = "Edit: Delete Line", .shortcut = "Ctrl+Shift+K" },
     .{ .id = .undo, .label = "Edit: Undo", .shortcut = "Ctrl+Z" },
     .{ .id = .redo, .label = "Edit: Redo", .shortcut = "Ctrl+Y" },
@@ -110,7 +114,7 @@ pub const catalog = [_]CommandDef{
     .{ .id = .collapse_folders, .label = "File: Collapse All Folders", .shortcut = "" },
     .{ .id = .trigger_suggest, .label = "LSP: Trigger Suggest", .shortcut = "Ctrl+Space" },
     .{ .id = .trigger_parameter_hints, .label = "LSP: Trigger Parameter Hints", .shortcut = "Ctrl+Shift+Space" },
-    .{ .id = .show_hover, .label = "LSP: Show Hover Documentation", .shortcut = "Ctrl+Shift+I" },
+    .{ .id = .show_hover, .label = "LSP: Show Hover Documentation", .shortcut = "Ctrl+K Ctrl+I" },
     .{ .id = .goto_definition, .label = "LSP: Go to Definition", .shortcut = "F12" },
     .{ .id = .next_problem, .label = "LSP: Next Problem", .shortcut = "F8" },
     .{ .id = .prev_problem, .label = "LSP: Previous Problem", .shortcut = "Shift+F8" },

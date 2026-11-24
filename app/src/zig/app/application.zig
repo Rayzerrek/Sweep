@@ -197,6 +197,8 @@ pub const App = struct {
     config_failed: bool = false,
 
     cursor_visible: bool = true,
+    editor_chord_deadline: ?i64 = null,
+    column_selection: ?ColumnSelection = null,
     active_dialog: ActiveDialog = .none,
 
     scrollbars: scrollbar_mod.ScrollbarManager = .{},
@@ -729,6 +731,8 @@ pub const App = struct {
     }
 
     fn assignDocToFocusedEditorPane(self: *App, doc_id: u32) void {
+        self.editor_chord_deadline = null;
+        self.column_selection = null;
         if (!self.initial_layout_pending) self.dismissCompletion();
         if (self.panes.focusedLeaf()) |leaf| {
             if (leaf.kind == .editor) {
@@ -782,6 +786,7 @@ pub const App = struct {
 
         // Repeated requests for the current snapshot share one subprocess.
         if (self.findSaveJob(doc.id)) |job| {
+            job.save_requested = true;
             if (after != .none) job.after = after;
             job.discarded = false;
             job.repeat_revision = if (saveSnapshotMatches(doc, path, job)) null else doc.table.revision;
@@ -791,13 +796,33 @@ pub const App = struct {
         const bytes = try doc.exportBytes(self.gpa);
         var warning: ?[]const u8 = null;
         if (self.settings.format_on_save and bytes.len != 0 and bytes.len <= formatter.max_bytes and formatter.supports(path)) {
-            self.startFormatJob(doc, path, bytes, after) catch {
+            self.startFormatJob(doc, path, bytes, after, true) catch {
                 warning = "Could not start formatter; saved without formatting.";
             };
             if (warning == null) return; // The job owns bytes.
         }
         defer self.gpa.free(bytes);
         self.finishSave(doc.id, after, self.persistDocument(doc, path, bytes, warning));
+    }
+
+    fn formatDocument(self: *App, doc: *Document) void {
+        const path = doc.path orelse {
+            self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Format Document", "Save the document with a supported file extension first.");
+            return;
+        };
+        if (!formatter.supports(path) or doc.table.totalBytes() > formatter.max_bytes) {
+            self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Format Document", "No compatible formatter, or the document is too large.");
+            return;
+        }
+        if (self.findSaveJob(doc.id) != null or doc.table.totalBytes() == 0) return;
+        const bytes = doc.exportBytes(self.gpa) catch {
+            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Format Document", "Could not read document text.");
+            return;
+        };
+        self.startFormatJob(doc, path, bytes, .none, false) catch {
+            self.gpa.free(bytes);
+            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Format Document", "Could not start formatter.");
+        };
     }
 
     fn findSaveJob(self: *const App, doc_id: u32) ?*format_save.Job {
@@ -808,7 +833,7 @@ pub const App = struct {
         return null;
     }
 
-    fn startFormatJob(self: *App, doc: *const Document, path: []const u8, bytes: []u8, after: format_save.After) !void {
+    fn startFormatJob(self: *App, doc: *const Document, path: []const u8, bytes: []u8, after: format_save.After, save_requested: bool) !void {
         const target = platform.c.sweep_window_formatter_target() orelse return error.NoWindow;
         const job = try self.gpa.create(format_save.Job);
         errdefer self.gpa.destroy(job);
@@ -822,6 +847,7 @@ pub const App = struct {
             .target = target,
             .next = self.save_jobs,
             .after = after,
+            .save_requested = save_requested,
         };
         try job.start();
         self.save_jobs = job;
@@ -852,25 +878,36 @@ pub const App = struct {
             }
             const path = doc.path orelse "";
             if (job.repeat_revision != null or !saveSnapshotMatches(doc, path, job)) {
-                self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Save Canceled", "Document changed during formatting. Save again.");
+                if (job.save_requested) {
+                    self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Save Canceled", "Document changed during formatting. Save again.");
+                } else {
+                    self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Format Canceled", "Document changed during formatting.");
+                }
                 self.finishSave(doc.id, job.after, false);
                 return;
             }
 
             var bytes: []const u8 = job.input;
-            var warning = job.result.warning();
+            var warning = if (job.save_requested) job.result.warning() else job.result.issue();
             if (job.result == .formatted) {
                 const formatted = job.formattedBytes();
                 const changed = doc.applyFormatted(self.gpa, bytes, formatted, platform.tickMs()) catch blk: {
-                    warning = "Could not apply formatter output; saved without formatting.";
+                    warning = if (job.save_requested) "Could not apply formatter output; saved without formatting." else "Could not apply formatter output.";
                     break :blk false;
                 };
                 if (changed) {
                     bytes = formatted;
                     self.afterFormatEdit(doc);
+                    if (!job.save_requested) self.markDocChanged(doc);
                 }
             }
-            self.finishSave(doc.id, job.after, self.persistDocument(doc, path, bytes, warning));
+            if (job.save_requested) {
+                self.finishSave(doc.id, job.after, self.persistDocument(doc, path, bytes, warning));
+            } else {
+                self.updateWindowTitle();
+                if (warning) |message| self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Format Document", message);
+                platform.c.sweep_window_invalidate();
+            }
             return;
         }
     }
@@ -1678,6 +1715,7 @@ pub const App = struct {
     }
 
     fn prepareForModal(self: *App, close_existing_dialog: bool) void {
+        self.editor_chord_deadline = null;
         self.clearPointerPress();
         self.dismissCompletion();
         self.clearHover();
@@ -2308,7 +2346,7 @@ pub const App = struct {
             .{ .action = .ed_toggle_comment, .label = "Toggle Line Comment", .shortcut = "Ctrl+/", .icon = .comment },
             .{ .action = .ed_find, .label = "Find", .shortcut = "Ctrl+F", .icon = .search, .separator_before = true },
             .{ .action = .ed_split_right, .label = "Split Editor Right", .shortcut = "Ctrl+\\", .icon = .split_h, .separator_before = true },
-            .{ .action = .ed_split_down, .label = "Split Editor Down", .shortcut = "Ctrl+Shift+\\", .icon = .split_v },
+            .{ .action = .ed_split_down, .label = "Split Editor Down", .icon = .split_v },
             .{ .action = .ed_command_palette, .label = "Command Palette", .shortcut = "Ctrl+Shift+P", .icon = .command, .separator_before = true },
         };
         self.openMenu(x, y, &items);
@@ -2602,6 +2640,7 @@ pub const App = struct {
                 self.resetCursorBlink();
             },
             .select_next_occurrence => if (doc_opt) |d| {
+                self.rememberCursor(d);
                 _ = d.selectNextOccurrence(self.gpa) catch {};
                 if (self.panes.focusedLeaf()) |leaf| self.ensureCaretVisible(d, leaf);
             },
@@ -2617,10 +2656,16 @@ pub const App = struct {
                 d.moveLinesDown(self.gpa, now) catch {};
                 self.markDocChanged(d);
             },
-            .duplicate_line => if (doc_opt) |d| {
-                d.duplicateLines(self.gpa, now) catch {};
-                self.markDocChanged(d);
+            .duplicate_line, .copy_line_up => if (doc_opt) |d| {
+                const revision = d.table.revision;
+                if (cmd == .copy_line_up) d.duplicateLinesUp(self.gpa, now) catch {} else d.duplicateLines(self.gpa, now) catch {};
+                if (d.table.revision != revision) {
+                    self.markDocChanged(d);
+                    self.updateWindowTitle();
+                }
+                self.revealEditorSelection(d);
             },
+            .format_document => if (doc_opt) |d| self.formatDocument(d),
             .delete_line => if (doc_opt) |d| {
                 d.deleteLines(self.gpa, now) catch {};
                 self.markDocChanged(d);
@@ -4058,6 +4103,210 @@ pub const App = struct {
         self.render();
     }
 
+    fn rememberCursor(self: *App, doc: *Document) void {
+        doc.cursor_undo.remember(self.gpa, doc.table.revision, &doc.cursors) catch {};
+    }
+
+    fn revealEditorSelection(self: *App, doc: *Document) void {
+        if (self.panes.focusedLeaf()) |leaf| self.ensureCaretVisible(doc, leaf);
+        self.resetCursorBlink();
+        platform.c.sweep_window_invalidate();
+    }
+
+    fn selectFindMatches(self: *App, doc: *Document) void {
+        if (doc.search.query.items.len == 0) return;
+        const cursors = &doc.cursors;
+        const head = cursors.primarySelection().head;
+        doc.search.findAll(self.gpa, &doc.table, head) catch return;
+        const matches = doc.search.matches.items;
+        if (matches.len == 0) return;
+        self.rememberCursor(doc);
+        cursors.items.ensureTotalCapacity(self.gpa, matches.len) catch return;
+        cursors.items.clearRetainingCapacity();
+        for (matches) |m| cursors.items.appendAssumeCapacity(.{ .anchor = m.start, .head = m.end });
+        cursors.primary = doc.search.active_match orelse 0;
+        self.revealEditorSelection(doc);
+    }
+
+    fn handleEditorShortcut(self: *App, doc: *Document, vk: u32, ctrl: bool, shift: bool, alt: bool) bool {
+        const now = platform.tickMs();
+        const revision = doc.table.revision;
+        if (self.editor_chord_deadline) |deadline| {
+            // The modifier may be released and pressed again between chord strokes.
+            if (vk == 0x10 or vk == 0x11 or vk == 0x12) return false;
+            self.editor_chord_deadline = null;
+            if (now <= deadline) {
+                if (ctrl and !alt and !shift) switch (vk) {
+                    'C' => doc.setLineComment(self.gpa, now, true) catch {},
+                    'U' => doc.setLineComment(self.gpa, now, false) catch {},
+                    'X' => doc.trimTrailingWhitespace(self.gpa, now) catch {},
+                    'D' => {
+                        self.rememberCursor(doc);
+                        _ = doc.cursors.skipNextOccurrence(self.gpa, &doc.table) catch false;
+                    },
+                    'I' => self.executeCommand(.show_hover),
+                    else => {},
+                };
+                if (doc.table.revision != revision) {
+                    self.markDocChanged(doc);
+                    self.updateWindowTitle();
+                }
+                self.revealEditorSelection(doc);
+                return true;
+            }
+        }
+
+        if (ctrl and !shift and !alt) {
+            switch (vk) {
+                'K' => {
+                    self.editor_chord_deadline = now + 5000;
+                    return true;
+                },
+                'L' => {
+                    self.rememberCursor(doc);
+                    doc.cursors.selectLines(self.gpa, &doc.table) catch {};
+                },
+                'U' => doc.cursor_undo.undo(self.gpa, revision, &doc.cursors) catch {},
+                0x71 => {
+                    self.rememberCursor(doc);
+                    _ = doc.cursors.selectAllWords(self.gpa, &doc.table) catch 0;
+                },
+                0xDB => doc.outdentLines(self.gpa, now) catch {},
+                0xDD => doc.indentLines(self.gpa, now) catch {},
+                0x0D => doc.insertLineBelow(self.gpa, now) catch {},
+                0x26, 0x28 => {
+                    self.scrollEditorShortcut(doc, vk == 0x28, false);
+                    return true;
+                },
+                else => return false,
+            }
+        } else if (ctrl and shift and !alt) {
+            switch (vk) {
+                'K' => doc.deleteLines(self.gpa, now) catch {},
+                'L' => {
+                    self.rememberCursor(doc);
+                    _ = doc.selectAllOccurrences(self.gpa) catch 0;
+                },
+                'Z' => {
+                    self.executeCommand(.redo);
+                    return true;
+                },
+                0x0D => doc.insertLineAbove(self.gpa, now) catch {},
+                0xDC => {
+                    self.rememberCursor(doc);
+                    doc.cursors.jumpToBracket(&doc.table);
+                },
+                else => return false,
+            }
+        } else if (alt and shift and !ctrl) {
+            switch (vk) {
+                'A' => doc.toggleBlockComment(self.gpa, now) catch {},
+                'F' => {
+                    self.executeCommand(.format_document);
+                    return true;
+                },
+                'I' => {
+                    self.rememberCursor(doc);
+                    doc.cursors.insertCursorsAtLineEnds(self.gpa, &doc.table) catch {};
+                },
+                0x26, 0x28 => {
+                    self.executeCommand(if (vk == 0x26) .copy_line_up else .duplicate_line);
+                    return true;
+                },
+                else => return false,
+            }
+        } else if (ctrl and alt and !shift and (vk == 0x26 or vk == 0x28)) {
+            self.rememberCursor(doc);
+            doc.cursors.addCursorVertical(self.gpa, &doc.table, if (vk == 0x26) -1 else 1) catch {};
+        } else if (alt and !ctrl and !shift) {
+            switch (vk) {
+                0x26 => doc.moveLinesUp(self.gpa, now) catch {},
+                0x28 => doc.moveLinesDown(self.gpa, now) catch {},
+                0x21, 0x22 => {
+                    self.scrollEditorShortcut(doc, vk == 0x22, true);
+                    return true;
+                },
+                0x0D => {
+                    if (self.active_dialog != .find_replace) return false;
+                    platform.c.sweep_dialog_close();
+                    self.active_dialog = .none;
+                    self.selectFindMatches(doc);
+                    return true;
+                },
+                else => return false,
+            }
+        } else return false;
+
+        if (doc.table.revision != revision) {
+            self.markDocChanged(doc);
+            self.updateWindowTitle();
+        }
+        self.revealEditorSelection(doc);
+        return true;
+    }
+
+    const ColumnSelection = struct { anchor_line: usize, anchor_col: usize, line: usize, col: usize };
+
+    fn columnSelect(self: *App, doc: *Document, vk: u32) !void {
+        const leaf = self.panes.focusedLeaf().?;
+        const viewport = self.editorViewportRect(leaf);
+        const page: usize = @intFromFloat(@max(1, @floor(viewport.height / self.ed_cell_h) - 1));
+        const primary = doc.cursors.primarySelection();
+        const anchor = doc.table.offsetToLineCol(primary.anchor);
+        const head = doc.table.offsetToLineCol(primary.head);
+        var selection = self.column_selection orelse ColumnSelection{
+            .anchor_line = anchor.line,
+            .anchor_col = visual_col.visualColAtByte(try self.columnSelectionLine(doc, anchor.line), anchor.col, doc.tab_size),
+            .line = head.line,
+            .col = visual_col.visualColAtByte(try self.columnSelectionLine(doc, head.line), head.col, doc.tab_size),
+        };
+        const last_line = doc.table.lineCount() - 1;
+        switch (vk) {
+            0x21 => selection.line -|= page,
+            0x22 => selection.line = @min(last_line, selection.line + page),
+            0x25 => selection.col -|= 1,
+            0x26 => selection.line -|= 1,
+            0x27 => selection.col +|= 1,
+            0x28 => selection.line = @min(last_line, selection.line + 1),
+            else => unreachable,
+        }
+        const first = @min(selection.anchor_line, selection.line);
+        const last = @max(selection.anchor_line, selection.line);
+        const cursors = &doc.cursors;
+        var width: usize = 0;
+        for (first..last + 1) |line| width = @max(width, doc.table.lineRange(line).end - doc.table.lineRange(line).start);
+        try self.line_buf.ensureTotalCapacity(self.gpa, width);
+        try cursors.items.ensureTotalCapacity(self.gpa, last - first + 1);
+        self.rememberCursor(doc);
+        cursors.items.clearRetainingCapacity();
+        for (first..last + 1) |line| {
+            const start = doc.table.lineRange(line).start;
+            const text = try self.columnSelectionLine(doc, line);
+            cursors.items.appendAssumeCapacity(.{
+                .anchor = start + visual_col.byteOffsetAtVisualCol(text, selection.anchor_col, doc.tab_size),
+                .head = start + visual_col.byteOffsetAtVisualCol(text, selection.col, doc.tab_size),
+            });
+        }
+        cursors.primary = selection.line - first;
+        self.column_selection = selection;
+        self.revealEditorSelection(doc);
+    }
+
+    fn columnSelectionLine(self: *App, doc: *const Document, line: usize) ![]const u8 {
+        const range = doc.table.lineRange(line);
+        try self.line_buf.resize(self.gpa, range.end - range.start);
+        _ = doc.table.copyRange(range.start, range.end, self.line_buf.items);
+        return self.line_buf.items;
+    }
+
+    fn scrollEditorShortcut(self: *App, doc: *Document, down: bool, page: bool) void {
+        const viewport = self.editorViewportRect(self.panes.focusedLeaf().?);
+        const step = if (page) @max(self.ed_cell_h, viewport.height - self.ed_cell_h) else self.ed_cell_h;
+        const delta = if (down) step else -step;
+        doc.target_scroll_y = std.math.clamp(doc.target_scroll_y + delta, 0, self.maxScrollY(doc, viewport.height));
+        platform.c.sweep_window_request_animation_frame();
+    }
+
     fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(.c) bool {
         const self: *App = @ptrCast(@alignCast(ctx.?));
         if (!down) return false;
@@ -4065,6 +4314,11 @@ pub const App = struct {
         const ctrl = (mods & platform.c.SWEEP_MOD_CTRL) != 0;
         const shift = (mods & platform.c.SWEEP_MOD_SHIFT) != 0;
         const alt = (mods & platform.c.SWEEP_MOD_ALT) != 0;
+        const column_key = ctrl and shift and alt and switch (vk) {
+            0x21, 0x22, 0x25...0x28 => true,
+            else => false,
+        };
+        if (!column_key and vk != 0x10 and vk != 0x11 and vk != 0x12) self.column_selection = null;
 
         const explicit_completion = self.lsp_enabled and ctrl and !shift and !alt and vk == 0x20;
         if (if (explicit_completion or self.lsp.items.items.len != 0) self.completionEditor() else null) |doc| {
@@ -4132,7 +4386,18 @@ pub const App = struct {
         if (self.sidebar_inline_kind != .none) {
             if (self.handleSidebarInlineKey(vk, ctrl, shift, alt)) return true;
         }
+        if (self.completionEditor()) |doc| {
+            if (self.handleEditorShortcut(doc, vk, ctrl, shift, alt)) return true;
+            if (column_key) {
+                self.columnSelect(doc, vk) catch {};
+                return true;
+            }
+        } else self.editor_chord_deadline = null;
 
+        if (!ctrl and !shift and !alt and vk == 0x70) { // F1
+            self.openCommandPalette();
+            return true;
+        }
         // Global shortcuts
         if (ctrl and shift and !alt) {
             switch (vk) {
@@ -4160,41 +4425,6 @@ pub const App = struct {
                     self.executeCommand(.toggle_zoom_pane);
                     return true;
                 },
-                'K' => {
-                    self.executeCommand(.delete_line);
-                    return true;
-                },
-                'D' => {
-                    self.executeCommand(.duplicate_line);
-                    return true;
-                },
-                'L' => {
-                    if (self.activeEditorDoc()) |d| {
-                        _ = d.selectAllOccurrences(self.gpa) catch {};
-                        self.resetCursorBlink();
-                        platform.c.sweep_window_invalidate();
-                        return true;
-                    }
-                },
-                'Z' => {
-                    self.executeCommand(.redo);
-                    return true;
-                },
-                0x0D => { // Ctrl+Shift+Enter: insert line above
-                    if (self.activeEditorDoc()) |d| {
-                        d.insertLineAbove(self.gpa, platform.tickMs()) catch {};
-                        self.markDocChanged(d);
-                        self.updateWindowTitle();
-                        if (self.panes.focusedLeaf()) |l| self.ensureCaretVisible(d, l);
-                        self.resetCursorBlink();
-                        platform.c.sweep_window_invalidate();
-                        return true;
-                    }
-                },
-                'I' => {
-                    self.executeCommand(.show_hover);
-                    return true;
-                },
                 0x20 => {
                     self.executeCommand(.trigger_parameter_hints);
                     return true;
@@ -4203,10 +4433,6 @@ pub const App = struct {
                     self.executeCommand(.split_terminal);
                     return true;
                 }, // Ctrl+Shift+`
-                0xDC => {
-                    self.executeCommand(.split_editor_down);
-                    return true;
-                }, // Ctrl+Shift+\
                 0x09 => {
                     self.executeCommand(.prev_tab);
                     return true;
@@ -4251,15 +4477,6 @@ pub const App = struct {
                 'H' => {
                     self.executeCommand(.find_replace);
                     return true;
-                },
-                'L' => {
-                    if (self.activeEditorDoc()) |d| {
-                        d.cursors.selectLines(self.gpa, &d.table) catch {};
-                        if (self.panes.focusedLeaf()) |l| self.ensureCaretVisible(d, l);
-                        self.resetCursorBlink();
-                        platform.c.sweep_window_invalidate();
-                        return true;
-                    }
                 },
                 'B' => {
                     self.executeCommand(.toggle_sidebar);
@@ -4310,67 +4527,7 @@ pub const App = struct {
                     self.executeCommand(.prev_tab);
                     return true;
                 },
-                0x0D => { // Ctrl+Enter: insert line below
-                    if (self.activeEditorDoc()) |d| {
-                        d.insertLineBelow(self.gpa, platform.tickMs()) catch {};
-                        self.markDocChanged(d);
-                        self.updateWindowTitle();
-                        if (self.panes.focusedLeaf()) |l| self.ensureCaretVisible(d, l);
-                        self.resetCursorBlink();
-                        platform.c.sweep_window_invalidate();
-                        return true;
-                    }
-                },
-                0x26 => { // Ctrl+Up: scroll line up
-                    if (self.panes.focusedLeaf()) |l| {
-                        if (l.kind == .editor) {
-                            const d = (if (l.active_doc_id) |id| self.findDoc(id) else null) orelse self.activeEditorDoc() orelse return true;
-                            const max_scroll = @max(0.0, @as(f32, @floatFromInt(d.table.lineCount())) * self.ed_cell_h - self.ed_cell_h * 2.0);
-                            d.target_scroll_y = std.math.clamp(d.target_scroll_y - self.ed_cell_h * 2.0, 0.0, max_scroll);
-                            platform.c.sweep_window_request_animation_frame();
-                            return true;
-                        }
-                    }
-                },
-                0x28 => { // Ctrl+Down: scroll line down
-                    if (self.panes.focusedLeaf()) |l| {
-                        if (l.kind == .editor) {
-                            const d = (if (l.active_doc_id) |id| self.findDoc(id) else null) orelse self.activeEditorDoc() orelse return true;
-                            const max_scroll = @max(0.0, @as(f32, @floatFromInt(d.table.lineCount())) * self.ed_cell_h - self.ed_cell_h * 2.0);
-                            d.target_scroll_y = std.math.clamp(d.target_scroll_y + self.ed_cell_h * 2.0, 0.0, max_scroll);
-                            platform.c.sweep_window_request_animation_frame();
-                            return true;
-                        }
-                    }
-                },
                 else => {},
-            }
-        }
-        if (ctrl and alt and !shift) {
-            if (vk == 0x26 or vk == 0x28) {
-                if (self.activeEditorDoc()) |d| {
-                    const delta: isize = if (vk == 0x26) -1 else 1;
-                    d.cursors.addCursorVertical(self.gpa, &d.table, delta) catch {};
-                    if (self.panes.focusedLeaf()) |l| self.ensureCaretVisible(d, l);
-                    self.resetCursorBlink();
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                }
-            }
-        }
-        if (!ctrl and alt and shift) {
-            if (vk == 0x26) {
-                if (self.activeEditorDoc()) |d| {
-                    d.duplicateLinesUp(self.gpa, platform.tickMs()) catch {};
-                    self.updateWindowTitle();
-                    if (self.panes.focusedLeaf()) |l| self.ensureCaretVisible(d, l);
-                    self.resetCursorBlink();
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                }
-            } else if (vk == 0x28) {
-                self.executeCommand(.duplicate_line);
-                return true;
             }
         }
         if (alt and !ctrl and !shift) {
@@ -4381,12 +4538,6 @@ pub const App = struct {
                     return true;
                 },
                 0x26 => {
-                    if (self.panes.focusedLeaf()) |l| {
-                        if (l.kind == .editor) {
-                            self.executeCommand(.move_line_up);
-                            return true;
-                        }
-                    }
                     _ = self.panes.focusDirection(self.gpa, .up) catch {};
                     platform.c.sweep_window_invalidate();
                     return true;
@@ -4397,12 +4548,6 @@ pub const App = struct {
                     return true;
                 },
                 0x28 => {
-                    if (self.panes.focusedLeaf()) |l| {
-                        if (l.kind == .editor) {
-                            self.executeCommand(.move_line_down);
-                            return true;
-                        }
-                    }
                     _ = self.panes.focusDirection(self.gpa, .down) catch {};
                     platform.c.sweep_window_invalidate();
                     return true;
@@ -4421,13 +4566,14 @@ pub const App = struct {
         }
 
         if (!ctrl and !alt and vk == 0x72) { // F3 / Shift+F3 find next/prev
-            if (self.activeEditorDoc()) |d| {
+            if (self.completionEditor()) |d| {
                 if (d.search.query.items.len > 0) {
                     if (d.search.matches.items.len == 0) {
                         d.search.findAll(self.gpa, &d.table, d.cursors.primarySelection().head) catch {};
                     }
                     const match_opt = if (shift) d.search.prevMatch() else d.search.nextMatch();
                     if (match_opt) |mr| {
+                        self.rememberCursor(d);
                         d.cursors.setSingle(self.gpa, .{ .anchor = mr.start, .head = mr.end }) catch {};
                         if (self.panes.focusedLeaf()) |l| self.ensureCaretVisible(d, l);
                         self.resetCursorBlink();
@@ -4526,11 +4672,17 @@ pub const App = struct {
         }
 
         // Editor pane key handling
-        const doc = self.activeEditorDoc() orelse return false;
+        const doc = self.completionEditor() orelse return false;
         const leaf = self.panes.focusedLeaf();
         const now = platform.tickMs();
 
         if (ctrl and !alt) {
+            const moves_cursor = switch (vk) {
+                0x23, 0x24, 0x25, 0x27 => true,
+                else => false,
+            };
+            if (moves_cursor or (!shift and vk == 'A')) self.rememberCursor(doc);
+            if (shift and !moves_cursor) return false;
             switch (vk) {
                 'Z' => {
                     self.executeCommand(.undo);
@@ -4564,6 +4716,7 @@ pub const App = struct {
                     if (doc.cutText(self.gpa, now)) |txt| {
                         defer self.gpa.free(txt);
                         platform.writeClipboard(txt);
+                        self.markDocChanged(doc);
                         self.updateWindowTitle();
                         platform.c.sweep_window_invalidate();
                     } else |_| {}
@@ -4606,12 +4759,14 @@ pub const App = struct {
                 },
                 0x08 => {
                     doc.backspace(self.gpa, true, now) catch {};
+                    self.markDocChanged(doc);
                     self.updateWindowTitle();
                     platform.c.sweep_window_invalidate();
                     return true;
                 },
                 0x2E => {
                     doc.deleteForward(self.gpa, true, now) catch {};
+                    self.markDocChanged(doc);
                     self.updateWindowTitle();
                     platform.c.sweep_window_invalidate();
                     return true;
@@ -4621,6 +4776,10 @@ pub const App = struct {
         }
 
         if (!ctrl and !alt) {
+            switch (vk) {
+                0x1B, 0x21...0x28 => self.rememberCursor(doc),
+                else => {},
+            }
             switch (vk) {
                 0x1B => { // Escape
                     if (self.lsp.sig_help != null or self.lsp.hover_info != null or self.hover_active_offset != null) {
@@ -4740,15 +4899,10 @@ pub const App = struct {
                     platform.c.sweep_window_invalidate();
                     return true;
                 },
-                0x21 => {
-                    doc.cursors.moveVertical(&doc.table, -20, shift);
-                    if (leaf) |l| self.ensureCaretVisible(doc, l);
-                    self.resetCursorBlink();
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                0x22 => {
-                    doc.cursors.moveVertical(&doc.table, 20, shift);
+                0x21, 0x22 => {
+                    const height = if (leaf) |l| self.editorViewportRect(l).height else self.client_h;
+                    const page: isize = @intFromFloat(@max(1, @floor(height / self.ed_cell_h) - 1));
+                    doc.cursors.moveVertical(&doc.table, if (vk == 0x21) -page else page, shift);
                     if (leaf) |l| self.ensureCaretVisible(doc, l);
                     self.resetCursorBlink();
                     platform.c.sweep_window_invalidate();
@@ -5040,6 +5194,8 @@ pub const App = struct {
 
     fn onCancelInput(ctx: ?*anyopaque) callconv(.c) void {
         const self: *App = @ptrCast(@alignCast(ctx.?));
+        self.editor_chord_deadline = null;
+        self.column_selection = null;
         self.dismissCompletion();
         self.clearPointerPress();
         self.context_menu.close();
@@ -5379,6 +5535,8 @@ pub const App = struct {
         }
 
         self.sidebar_focused = false;
+        self.editor_chord_deadline = null;
+        self.column_selection = null;
         if (self.hitTerminalButton(x, y)) |hit| {
             self.terminal_press = hit;
             self.terminal_hover = hit;
@@ -5402,6 +5560,7 @@ pub const App = struct {
             if (leaf.kind == .editor) {
                 const doc = (if (leaf.active_doc_id) |id| self.findDoc(id) else null) orelse self.activeEditorDoc() orelse return;
                 const off = self.editorOffsetAt(doc, leaf, x, y);
+                self.rememberCursor(doc);
                 if (clicks >= 3) {
                     const line_idx = doc.table.offsetToLineCol(off).line;
                     doc.cursors.selectLineAt(self.gpa, &doc.table, line_idx) catch {};
@@ -5990,7 +6149,8 @@ pub const App = struct {
             => {
                 const doc = self.activeEditorDoc() orelse return;
                 if (ev == platform.c.SWEEP_DIALOG_EV_FIND_OPTIONS) {
-                    doc.search.options.case_sensitive = (value != 0);
+                    doc.search.options.case_sensitive = (value & 1) != 0;
+                    doc.search.options.whole_word = (value & 2) != 0;
                 }
                 doc.search.setQuery(self.gpa, t1) catch {};
                 doc.search.findAll(self.gpa, &doc.table, doc.cursors.primarySelection().head) catch {};
@@ -6004,12 +6164,19 @@ pub const App = struct {
                     null;
 
                 if (match_opt) |mr| {
+                    self.rememberCursor(doc);
                     doc.cursors.setSingle(self.gpa, .{ .anchor = mr.start, .head = mr.end }) catch {};
                     if (self.panes.focusedLeaf()) |l| self.ensureCaretVisible(doc, l);
                 }
                 const cur: u32 = if (doc.search.active_match) |idx| @intCast(idx + 1) else 0;
                 platform.c.sweep_dialog_update_match_status(cur, @intCast(doc.search.matches.items.len));
                 platform.c.sweep_window_invalidate();
+            },
+            platform.c.SWEEP_DIALOG_EV_FIND_SELECT_ALL => {
+                self.active_dialog = .none;
+                const doc = self.focusedEditorDocument() orelse return;
+                doc.search.setQuery(self.gpa, t1) catch return;
+                self.selectFindMatches(doc);
             },
             platform.c.SWEEP_DIALOG_EV_REPLACE, platform.c.SWEEP_DIALOG_EV_REPLACE_ALL => {
                 const doc = self.activeEditorDoc() orelse return;

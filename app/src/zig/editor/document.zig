@@ -25,6 +25,7 @@ pub const Document = struct {
     table: PieceTable,
     cursors: CursorSet,
     history: History,
+    cursor_undo: @import("cursor_undo.zig").History = .{},
     syntax_cache: SyntaxCache,
     search: SearchState,
     language: Language,
@@ -117,6 +118,7 @@ pub const Document = struct {
         self.table.deinit(gpa);
         self.cursors.deinit(gpa);
         self.history.deinit(gpa);
+        self.cursor_undo.deinit(gpa);
         self.syntax_cache.deinit(gpa);
         self.search.deinit(gpa);
         if (self.path) |p| gpa.free(p);
@@ -752,73 +754,124 @@ pub const Document = struct {
         self.syntax_cache.invalidateFrom(line_hint);
     }
 
+    const IndentAction = enum { tab, indent, outdent };
+
     pub fn indentOrTab(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
-        if (!self.insert_spaces) {
-            try self.insertText(gpa, "\t", timestamp_ms);
-            return;
-        }
-        var spaces: [16]u8 = undefined;
-        const count = @min(@as(usize, self.tab_size), spaces.len);
-        @memset(spaces[0..count], ' ');
-        try self.insertText(gpa, spaces[0..count], timestamp_ms);
+        try self.editIndentation(gpa, timestamp_ms, .tab);
+    }
+
+    pub fn indentLines(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
+        try self.editIndentation(gpa, timestamp_ms, .indent);
     }
 
     pub fn outdentLines(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
-        const prim = self.cursors.primarySelection();
-        const start_line = self.table.offsetToLineCol(prim.start()).line;
-        const end_line = self.table.offsetToLineCol(prim.end()).line;
+        try self.editIndentation(gpa, timestamp_ms, .outdent);
+    }
 
-        const before_cursors = try self.cursors.cloneSlice(gpa);
-        defer gpa.free(before_cursors);
-        const before_primary = self.cursors.primary;
+    fn editIndentation(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64, action: IndentAction) !void {
+        var edits: std.ArrayList(TextEdit) = .empty;
+        defer edits.deinit(gpa);
+        const tab_size: usize = @max(self.tab_size, 1);
+        const indent_byte: u8 = if (self.insert_spaces) ' ' else '\t';
+        const indent_buffer: [256]u8 = @splat(indent_byte);
+        defer for (edits.items) |edit| {
+            if (edit.text.len > indent_buffer.len) gpa.free(edit.text);
+        };
 
-        var ops: std.ArrayList(EditOp) = .empty;
-        errdefer {
-            for (ops.items) |op| op.deinit(gpa);
-            ops.deinit(gpa);
-        }
-
-        var total_removed: usize = 0;
-        var line = end_line + 1;
-        while (line > start_line) {
-            line -= 1;
+        var next_line: usize = 0;
+        var needs_sort = false;
+        for (self.cursors.items.items) |sel| {
+            const line = self.table.offsetToLineCol(sel.start()).line;
             const range = self.table.lineRange(line);
-            var remove_count: usize = 0;
-            if (self.table.byteAt(range.start) == '\t') {
-                remove_count = 1;
-            } else {
-                while (remove_count < self.tab_size and range.start + remove_count < range.end) {
-                    if (self.table.byteAt(range.start + remove_count) != ' ') break;
-                    remove_count += 1;
-                }
+            if (action == .tab and !tabIndentsLines(sel, range)) {
+                const count = if (self.insert_spaces)
+                    tab_size - (try self.visibleColumn(gpa, range.start, sel.start()) % tab_size)
+                else
+                    1;
+                if (edits.getLastOrNull()) |last| needs_sort = needs_sort or last.end > sel.start();
+                try edits.append(gpa, .{ .start = sel.start(), .end = sel.end(), .text = indent_buffer[0..count] });
+                continue;
             }
-            if (remove_count > 0) {
-                const del = try self.table.copyRangeAlloc(gpa, range.start, range.start + remove_count);
-                errdefer gpa.free(del);
-                try self.table.delete(gpa, range.start, remove_count);
-                try ops.append(gpa, .{
-                    .offset = range.start,
-                    .deleted = del,
-                    .inserted = &.{},
-                });
-                total_removed += remove_count;
-            }
-        }
-        if (ops.items.len == 0) {
-            ops.deinit(gpa);
-            return;
-        }
-        std.mem.reverse(EditOp, ops.items);
 
-        for (self.cursors.items.items) |*sel| {
-            sel.anchor -|= total_removed;
-            sel.head -|= total_removed;
+            const lines = self.selectedLines(sel);
+            for (@max(lines.first, next_line)..lines.last + 1) |line_idx| {
+                const lr = self.table.lineRange(line_idx);
+                if (lr.start == lr.end and (action == .outdent or lines.first != lines.last)) continue;
+                const leading = self.leadingWhitespace(lr, tab_size, indent_byte);
+                if (action == .outdent and leading.end == lr.start) continue;
+                const stops = if (action == .outdent)
+                    (leading.columns - 1) / tab_size
+                else
+                    leading.columns / tab_size + 1;
+                const target_len = stops * (if (self.insert_spaces) tab_size else 1);
+                const keep = @min(target_len, leading.matching_prefix);
+                const insert_len = target_len - keep;
+                const edit_start = lr.start + keep;
+                if (edits.getLastOrNull()) |last| needs_sort = needs_sort or last.end > edit_start;
+                const text = if (insert_len <= indent_buffer.len) indent_buffer[0..insert_len] else blk: {
+                    const big = try gpa.alloc(u8, insert_len);
+                    @memset(big, indent_byte);
+                    break :blk big;
+                };
+                errdefer if (insert_len > indent_buffer.len) gpa.free(text);
+                try edits.append(gpa, .{ .start = edit_start, .end = leading.end, .text = text });
+            }
+            next_line = lines.last + 1;
         }
-        const after_cursors = try self.cursors.cloneSlice(gpa);
-        defer gpa.free(after_cursors);
-        try self.history.record(gpa, ops.items, before_cursors, before_primary, after_cursors, self.cursors.primary, .other, timestamp_ms, start_line);
-        ops.deinit(gpa);
-        try self.invalidateFromOffset(gpa, self.table.lineRange(start_line).start);
+        if (edits.items.len == 0) return;
+        if (needs_sort) {
+            // A literal Tab and a line shift can target the same indentation.
+            // Rebase both cursors against the resulting disjoint edits.
+            std.mem.sort(TextEdit, edits.items, {}, textEditLessThan);
+            var len: usize = 0;
+            for (edits.items) |edit| {
+                if (len != 0 and edit.start < edits.items[len - 1].end) {
+                    if (edit.text.len > indent_buffer.len) gpa.free(edit.text);
+                    continue;
+                }
+                edits.items[len] = edit;
+                len += 1;
+            }
+            edits.items.len = len;
+        }
+
+        var local: [8]Selection = undefined;
+        const count = self.cursors.items.items.len;
+        const after = if (count <= local.len) local[0..count] else try gpa.alloc(Selection, count);
+        defer if (count > local.len) gpa.free(after);
+        var mapper: TextEditMap = .{ .edits = edits.items };
+        for (self.cursors.items.items, after) |sel, *mapped| {
+            const range = self.table.lineRange(self.table.offsetToLineCol(sel.start()).line);
+            if (action == .tab and !tabIndentsLines(sel, range)) {
+                mapped.* = Selection.caret(mapper.offset(sel.end(), .after));
+            } else if (sel.isEmpty()) {
+                if (self.leadingWhitespace(range, tab_size, indent_byte).end == range.end) {
+                    // This cursor goes to the new end of the indentation; another
+                    // selection on this line can still start before that offset.
+                    var line_mapper = mapper;
+                    mapped.* = Selection.caret(line_mapper.offset(range.end, .after));
+                } else {
+                    mapped.* = Selection.caret(mapper.offset(sel.head, .after));
+                }
+            } else {
+                mapped.* = mapper.selection(sel, .before, self.lineEndAffinity(sel));
+            }
+        }
+        try self.commitMappedTextEdits(gpa, edits.items, after, timestamp_ms);
+    }
+
+    fn tabIndentsLines(sel: Selection, line: pt.LineRange) bool {
+        return !sel.isEmpty() and (sel.end() > line.end or (sel.start() == line.start and sel.end() == line.end));
+    }
+
+    fn visibleColumn(self: *const Document, gpa: std.mem.Allocator, start: usize, end: usize) !usize {
+        if (self.table.contiguousSlice(start, end)) |bytes| return visual_col.visualColAtByte(bytes, bytes.len, self.tab_size);
+        var local: [512]u8 = undefined;
+        const len = end - start;
+        const bytes = if (len <= local.len) local[0..len] else try gpa.alloc(u8, len);
+        defer if (len > local.len) gpa.free(bytes);
+        _ = self.table.copyRange(start, end, bytes);
+        return visual_col.visualColAtByte(bytes, len, self.tab_size);
     }
 
     pub fn deleteLines(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
@@ -854,62 +907,59 @@ pub const Document = struct {
     }
 
     pub fn duplicateLines(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
-        const prim = self.cursors.primarySelection();
-        const start_line = self.table.offsetToLineCol(prim.start()).line;
-        const end_line = self.table.offsetToLineCol(prim.end()).line;
-        const r_start = self.table.lineRange(start_line);
-        const r_end = self.table.lineRange(end_line);
-
-        const slice = try self.table.copyRangeAlloc(gpa, r_start.start, r_end.end);
-        defer gpa.free(slice);
-        const eol = self.table.line_ending.bytes();
-        const ins = try gpa.alloc(u8, eol.len + slice.len);
-        errdefer gpa.free(ins);
-        @memcpy(ins[0..eol.len], eol);
-        @memcpy(ins[eol.len..], slice);
-
-        const before_cursors = try self.cursors.cloneSlice(gpa);
-        defer gpa.free(before_cursors);
-        try self.table.insert(gpa, r_end.end, ins);
-        try self.cursors.setSingle(gpa, Selection.caret(r_end.end + ins.len));
-        const after_cursors = try self.cursors.cloneSlice(gpa);
-        defer gpa.free(after_cursors);
-
-        try self.history.record(gpa, &.{.{
-            .offset = r_end.end,
-            .deleted = &.{},
-            .inserted = ins,
-        }}, before_cursors, 0, after_cursors, 0, .other, timestamp_ms, start_line);
-        try self.invalidateFromOffset(gpa, r_end.end);
+        try self.copyLines(gpa, timestamp_ms, true);
     }
 
     pub fn duplicateLinesUp(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
-        const prim = self.cursors.primarySelection();
-        const start_line = self.table.offsetToLineCol(prim.start()).line;
-        const end_line = self.table.offsetToLineCol(prim.end()).line;
-        const r_start = self.table.lineRange(start_line);
-        const r_end = self.table.lineRange(end_line);
+        try self.copyLines(gpa, timestamp_ms, false);
+    }
 
-        const slice = try self.table.copyRangeAlloc(gpa, r_start.start, r_end.end);
-        defer gpa.free(slice);
-        const eol = self.table.line_ending.bytes();
-        const ins = try gpa.alloc(u8, slice.len + eol.len);
-        errdefer gpa.free(ins);
-        @memcpy(ins[0..slice.len], slice);
-        @memcpy(ins[slice.len..], eol);
+    fn copyLines(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64, down: bool) !void {
+        const sels = self.cursors.items.items;
+        if (sels.len == 0) return;
+        var edits: std.ArrayList(TextEdit) = .empty;
+        defer {
+            for (edits.items) |edit| gpa.free(edit.text);
+            edits.deinit(gpa);
+        }
+        var local: [8]Selection = undefined;
+        const after = if (sels.len <= local.len) local[0..sels.len] else try gpa.alloc(Selection, sels.len);
+        defer if (sels.len > local.len) gpa.free(after);
 
-        const before_cursors = try self.cursors.cloneSlice(gpa);
-        defer gpa.free(before_cursors);
-        try self.table.insert(gpa, r_start.start, ins);
-        const after_cursors = try self.cursors.cloneSlice(gpa);
-        defer gpa.free(after_cursors);
+        var inserted_bytes: usize = 0;
+        var inserted_lines: usize = 0;
+        var i: usize = 0;
+        while (i < sels.len) {
+            const group = self.lineGroup(i);
+            const first = self.table.lineRange(group.lines.first);
+            const last = self.table.lineRange(group.lines.last);
+            const len = last.end - first.start;
+            const eol_len = if (last.end_with_eol > last.end)
+                last.end_with_eol - last.end
+            else
+                self.table.line_ending.bytes().len;
+            const text = try gpa.alloc(u8, len + eol_len);
+            errdefer gpa.free(text);
+            const source_dst = if (down) text[0..len] else text[eol_len..];
+            const eol_dst = if (down) text[len..] else text[0..eol_len];
+            _ = self.table.copyRange(first.start, last.end, source_dst);
+            if (last.end_with_eol > last.end) {
+                _ = self.table.copyRange(last.end, last.end_with_eol, eol_dst);
+            } else {
+                @memcpy(eol_dst, self.table.line_ending.bytes());
+            }
+            const at = if (down) first.start else last.end;
+            try edits.append(gpa, .{ .start = at, .end = at, .text = text });
 
-        try self.history.record(gpa, &.{.{
-            .offset = r_start.start,
-            .deleted = &.{},
-            .inserted = ins,
-        }}, before_cursors, 0, after_cursors, 0, .other, timestamp_ms, start_line);
-        try self.invalidateFromOffset(gpa, r_start.start);
+            const shift = inserted_bytes + if (down) text.len else 0;
+            for (sels[i..group.next], after[i..group.next]) |sel, *mapped| {
+                mapped.* = .{ .anchor = sel.anchor + shift, .head = sel.head + shift };
+            }
+            inserted_bytes += text.len;
+            inserted_lines += group.lines.last - group.lines.first + 1;
+            i = group.next;
+        }
+        try self.commitTextEdits(gpa, edits.items, inserted_bytes, inserted_lines, after, self.cursors.primary, timestamp_ms);
     }
 
     pub fn insertLineBelow(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
@@ -1047,75 +1097,171 @@ pub const Document = struct {
         try self.invalidateFromOffset(gpa, cur_start.start);
     }
 
+    const CommentAction = enum { toggle, add, remove };
+
     pub fn toggleLineComment(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
-        const prefix = self.language.lineCommentPrefix() orelse "//";
-        const prim = self.cursors.primarySelection();
-        const start_line = self.table.offsetToLineCol(prim.start()).line;
-        const end_line = self.table.offsetToLineCol(prim.end()).line;
+        try self.editLineComments(gpa, timestamp_ms, .toggle);
+    }
 
-        // Check whether all non-empty lines already start with the comment prefix.
-        var all_commented = true;
-        var any_non_empty = false;
-        for (start_line..end_line + 1) |line_idx| {
-            const range = self.table.lineRange(line_idx);
-            var p = range.start;
-            while (p < range.end and (self.table.byteAt(p) == ' ' or self.table.byteAt(p) == '\t')) : (p += 1) {}
-            if (p == range.end) continue;
-            any_non_empty = true;
-            if (p + prefix.len > range.end) {
-                all_commented = false;
-                break;
-            }
-            var buf: [8]u8 = undefined;
-            _ = self.table.copyRange(p, p + prefix.len, &buf);
-            if (!std.mem.eql(u8, buf[0..prefix.len], prefix)) {
-                all_commented = false;
-                break;
-            }
-        }
-        if (!any_non_empty) all_commented = false;
+    pub fn setLineComment(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64, add: bool) !void {
+        try self.editLineComments(gpa, timestamp_ms, if (add) .add else .remove);
+    }
 
-        const before_cursors = try self.cursors.cloneSlice(gpa);
-        defer gpa.free(before_cursors);
-        var ops: std.ArrayList(EditOp) = .empty;
-        errdefer {
-            for (ops.items) |op| op.deinit(gpa);
-            ops.deinit(gpa);
-        }
-
-        var line = end_line + 1;
-        while (line > start_line) {
-            line -= 1;
-            const range = self.table.lineRange(line);
-            var p = range.start;
-            while (p < range.end and (self.table.byteAt(p) == ' ' or self.table.byteAt(p) == '\t')) : (p += 1) {}
-            if (all_commented) {
-                if (p == range.end) continue;
-                var rem = prefix.len;
-                if (p + rem < range.end and self.table.byteAt(p + rem) == ' ') rem += 1;
-                const del = try self.table.copyRangeAlloc(gpa, p, p + rem);
-                errdefer gpa.free(del);
-                try self.table.delete(gpa, p, rem);
-                try ops.append(gpa, .{ .offset = p, .deleted = del, .inserted = &.{} });
-            } else {
-                const ins_slice = try std.fmt.allocPrint(gpa, "{s} ", .{prefix});
-                errdefer gpa.free(ins_slice);
-                try self.table.insert(gpa, p, ins_slice);
-                try ops.append(gpa, .{ .offset = p, .deleted = &.{}, .inserted = ins_slice });
-            }
-        }
-
-        if (ops.items.len == 0) {
-            ops.deinit(gpa);
+    fn editLineComments(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64, action: CommentAction) !void {
+        const prefix = self.lineCommentPrefix() orelse {
+            try self.editBlockComments(gpa, timestamp_ms, action);
             return;
+        };
+        var comment: [8]u8 = undefined;
+        @memcpy(comment[0..prefix.len], prefix);
+        comment[prefix.len] = ' ';
+        const insertion = comment[0 .. prefix.len + 1];
+        const tab_size: usize = @max(self.tab_size, 1);
+        var edits: std.ArrayList(TextEdit) = .empty;
+        defer edits.deinit(gpa);
+        var i: usize = 0;
+        while (i < self.cursors.items.items.len) {
+            const group = self.lineGroup(i);
+            i = group.next;
+            var min_indent: usize = std.math.maxInt(usize);
+            var min_blank_indent: usize = std.math.maxInt(usize);
+            var all_commented = true;
+            for (group.lines.first..group.lines.last + 1) |line| {
+                const range = self.table.lineRange(line);
+                const leading = self.leadingWhitespace(range, tab_size, ' ');
+                if (leading.end == range.end) {
+                    min_blank_indent = @min(min_blank_indent, leading.columns);
+                    continue;
+                }
+                min_indent = @min(min_indent, leading.columns);
+                if (action == .toggle and !self.matchesAt(leading.end, range.end, prefix)) all_commented = false;
+            }
+            const only_blank = min_indent == std.math.maxInt(usize);
+            const remove = action == .remove or (action == .toggle and !only_blank and all_commented);
+            if (only_blank and action != .toggle) continue;
+            const min_column = if (only_blank) min_blank_indent else min_indent;
+            const target_column = min_column - min_column % tab_size;
+            for (group.lines.first..group.lines.last + 1) |line| {
+                const range = self.table.lineRange(line);
+                const leading = self.leadingWhitespace(range, tab_size, ' ');
+                if (!only_blank and leading.end == range.end) continue;
+                if (remove) {
+                    if (!self.matchesAt(leading.end, range.end, prefix)) continue;
+                    var end = leading.end + prefix.len;
+                    if (end < range.end and self.table.byteAt(end) == ' ') end += 1;
+                    try edits.append(gpa, .{ .start = leading.end, .end = end, .text = "" });
+                } else {
+                    const at = self.indentAtColumn(range.start, leading.end, tab_size, target_column);
+                    try edits.append(gpa, .{ .start = at, .end = at, .text = insertion });
+                }
+            }
         }
-        std.mem.reverse(EditOp, ops.items);
+        try self.applyTrackedTextEdits(gpa, edits.items, timestamp_ms);
+    }
 
-        const after_cursors = try self.cursors.cloneSlice(gpa);
-        defer gpa.free(after_cursors);
-        try self.history.record(gpa, ops.items, before_cursors, self.cursors.primary, after_cursors, self.cursors.primary, .other, timestamp_ms, start_line);
-        ops.deinit(gpa);
-        try self.invalidateFromOffset(gpa, self.table.lineRange(start_line).start);
+    pub fn toggleBlockComment(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
+        try self.editBlockComments(gpa, timestamp_ms, null);
+    }
+
+    fn editBlockComments(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64, line_action: ?CommentAction) !void {
+        const tokens = self.blockCommentTokens() orelse return;
+        var edits: std.ArrayList(TextEdit) = .empty;
+        defer edits.deinit(gpa);
+        const sels = self.cursors.items.items;
+        var i: usize = 0;
+        while (i < sels.len) {
+            const target = if (line_action != null) blk: {
+                const group = self.lineGroup(i);
+                i = group.next;
+                const first = self.table.lineRange(group.lines.first);
+                const last = self.table.lineRange(group.lines.last);
+                break :blk Selection{
+                    .anchor = self.leadingWhitespace(first, @max(self.tab_size, 1), ' ').end,
+                    .head = last.end,
+                };
+            } else blk: {
+                defer i += 1;
+                break :blk sels[i];
+            };
+            const action = line_action orelse .toggle;
+            if (action != .add) {
+                if (self.findBlockComment(target, tokens)) |block| {
+                    // Two selections in the same comment must not remove its delimiters twice.
+                    if (edits.getLastOrNull()) |last| if (block.open_start < last.end) continue;
+                    if (block.open_end == block.close_start) {
+                        try edits.append(gpa, .{ .start = block.open_start, .end = block.close_end, .text = "" });
+                    } else {
+                        try edits.append(gpa, .{ .start = block.open_start, .end = block.open_end, .text = "" });
+                        try edits.append(gpa, .{ .start = block.close_start, .end = block.close_end, .text = "" });
+                    }
+                    continue;
+                }
+            }
+            if (action == .remove) continue;
+            if (edits.getLastOrNull()) |last| if (target.start() < last.end) continue;
+            if (target.isEmpty()) {
+                try edits.append(gpa, .{ .start = target.start(), .end = target.end(), .text = tokens.empty });
+            } else {
+                try edits.append(gpa, .{ .start = target.start(), .end = target.start(), .text = tokens.open });
+                try edits.append(gpa, .{ .start = target.end(), .end = target.end(), .text = tokens.close });
+            }
+        }
+        if (edits.items.len == 0) return;
+
+        var local: [8]Selection = undefined;
+        const after = if (sels.len <= local.len) local[0..sels.len] else try gpa.alloc(Selection, sels.len);
+        defer if (sels.len > local.len) gpa.free(after);
+        var mapper: TextEditMap = .{ .edits = edits.items };
+        for (sels, after) |sel, *mapped| {
+            if (sel.isEmpty()) {
+                const before = mapper.offset(sel.head, .before);
+                const after_token = mapper.offset(sel.head, .after);
+                mapped.* = Selection.caret(if (after_token - before == tokens.empty.len) before + tokens.open.len else after_token);
+            } else {
+                mapped.* = mapper.selection(sel, .after, if (line_action == null) .before else .after);
+            }
+        }
+        try self.commitMappedTextEdits(gpa, edits.items, after, timestamp_ms);
+    }
+
+    const BlockCommentRange = struct { open_start: usize, open_end: usize, close_start: usize, close_end: usize };
+
+    fn findBlockComment(self: *const Document, sel: Selection, tokens: BlockTokens) ?BlockCommentRange {
+        const first = self.table.lineRange(self.table.offsetToLineCol(sel.start()).line);
+        const last = self.table.lineRange(self.table.offsetToLineCol(sel.end()).line);
+        const open_len = tokens.open.len - 1;
+        const close_len = tokens.close.len - 1;
+        const open_token = tokens.open[0..open_len];
+        const close_token = tokens.close[1..];
+        const open_start = self.findToken(first.start, @min(first.end, sel.start() + 2 * open_len), open_token, true) orelse return null;
+        var open_end = open_start + open_len;
+        const search_close = @max(last.start, @max(open_end, sel.end() -| close_len));
+        const close_start = self.findToken(search_close, last.end, close_token, false) orelse return null;
+        if (first.start == last.start) {
+            if (self.findToken(open_end, close_start, close_token, false) != null) return null;
+        } else {
+            if (self.findToken(open_end, first.end, close_token, false) != null or
+                self.findToken(last.start, close_start, close_token, false) != null) return null;
+        }
+        if (open_end < close_start and self.table.byteAt(open_end) == ' ') open_end += 1;
+        return .{
+            .open_start = open_start,
+            .open_end = open_end,
+            .close_start = if (close_start > open_end and self.table.byteAt(close_start - 1) == ' ') close_start - 1 else close_start,
+            .close_end = close_start + close_len,
+        };
+    }
+
+    pub fn trimTrailingWhitespace(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
+        var edits: std.ArrayList(TextEdit) = .empty;
+        defer edits.deinit(gpa);
+        for (0..self.table.lineCount()) |line| {
+            const range = self.table.lineRange(line);
+            var start = range.end;
+            while (start > range.start and isIndentByte(self.table.byteAt(start - 1).?)) start -= 1;
+            if (start < range.end) try edits.append(gpa, .{ .start = start, .end = range.end, .text = "" });
+        }
+        try self.applyTrackedTextEdits(gpa, edits.items, timestamp_ms);
     }
 
     pub fn copyText(self: *const Document, gpa: std.mem.Allocator) ![]u8 {
@@ -1403,12 +1549,211 @@ pub const Document = struct {
         return ok;
     }
 
+    const LineSpan = struct { first: usize, last: usize };
+    const LineGroup = struct { lines: LineSpan, next: usize };
+
+    fn selectedLines(self: *const Document, sel: Selection) LineSpan {
+        const first = self.table.offsetToLineCol(sel.start()).line;
+        const end = self.table.offsetToLineCol(sel.end());
+        // A selection ending in column 1 reaches the preceding line, not this one.
+        return .{ .first = first, .last = if (end.line > first and end.col == 0) end.line - 1 else end.line };
+    }
+
+    fn lineEndAffinity(self: *const Document, sel: Selection) TextEditMap.Affinity {
+        return if (!sel.isEmpty() and self.table.offsetToLineCol(sel.end()).col == 0) .before else .after;
+    }
+
+    fn lineGroup(self: *const Document, start: usize) LineGroup {
+        const sels = self.cursors.items.items;
+        var lines = self.selectedLines(sels[start]);
+        var i = start + 1;
+        while (i < sels.len) : (i += 1) {
+            const next = self.selectedLines(sels[i]);
+            if (next.first > lines.last) break;
+            lines.last = @max(lines.last, next.last);
+        }
+        return .{ .lines = lines, .next = i };
+    }
+
+    fn leadingWhitespace(self: *const Document, line: pt.LineRange, tab_size: usize, indent_byte: u8) struct { end: usize, columns: usize, matching_prefix: usize } {
+        var p = line.start;
+        var columns: usize = 0;
+        var prefix: usize = 0;
+        while (p < line.end) : (p += 1) {
+            const byte = self.table.byteAt(p).?;
+            if (!isIndentByte(byte)) break;
+            if (byte == indent_byte and prefix == p - line.start) prefix += 1;
+            columns = nextIndentColumn(columns, byte, tab_size);
+        }
+        return .{ .end = p, .columns = columns, .matching_prefix = prefix };
+    }
+
+    fn indentAtColumn(self: *const Document, start: usize, end: usize, tab_size: usize, column: usize) usize {
+        var p = start;
+        var current: usize = 0;
+        while (p < end and current < column) : (p += 1) {
+            current = nextIndentColumn(current, self.table.byteAt(p).?, tab_size);
+            if (current > column) break;
+        }
+        return p;
+    }
+
+    fn fileExtension(self: *const Document) []const u8 {
+        const name = self.display_name;
+        const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return "";
+        return name[dot + 1 ..];
+    }
+
+    fn lineCommentPrefix(self: *const Document) ?[]const u8 {
+        const ext = self.fileExtension();
+        if (self.language == .html_css and (std.ascii.eqlIgnoreCase(ext, "scss") or std.ascii.eqlIgnoreCase(ext, "less"))) return "//";
+        if (self.language == .json) return if (std.ascii.eqlIgnoreCase(ext, "toml")) "#" else "//";
+        if (self.language == .shell and (std.ascii.eqlIgnoreCase(ext, "bat") or std.ascii.eqlIgnoreCase(ext, "cmd"))) return "@REM ";
+        return self.language.lineCommentPrefix();
+    }
+
+    const BlockTokens = struct {
+        open: []const u8,
+        close: []const u8,
+        empty: []const u8,
+
+        fn init(comptime open: []const u8, comptime close: []const u8) BlockTokens {
+            return .{ .open = open ++ " ", .close = " " ++ close, .empty = open ++ "  " ++ close };
+        }
+    };
+
+    fn blockCommentTokens(self: *const Document) ?BlockTokens {
+        return switch (self.language) {
+            .c_cpp, .rust, .go, .ts_js, .java, .jsonc, .hlsl => BlockTokens.init("/*", "*/"),
+            .json => if (std.ascii.eqlIgnoreCase(self.fileExtension(), "toml")) null else BlockTokens.init("/*", "*/"),
+            .lua => BlockTokens.init("--[[", "]]"),
+            .markdown => BlockTokens.init("<!--", "-->"),
+            .html_css => blk: {
+                const ext = self.fileExtension();
+                if (std.ascii.eqlIgnoreCase(ext, "css") or std.ascii.eqlIgnoreCase(ext, "scss") or std.ascii.eqlIgnoreCase(ext, "less")) {
+                    break :blk BlockTokens.init("/*", "*/");
+                }
+                break :blk BlockTokens.init("<!--", "-->");
+            },
+            .shell => blk: {
+                const ext = self.fileExtension();
+                break :blk if (std.ascii.eqlIgnoreCase(ext, "ps1") or std.ascii.eqlIgnoreCase(ext, "psm1"))
+                    BlockTokens.init("<#", "#>")
+                else
+                    null;
+            },
+            .plain, .zig, .python => null,
+        };
+    }
+
+    fn matchesAt(self: *const Document, offset: usize, end: usize, token: []const u8) bool {
+        if (offset > end or token.len > end - offset) return false;
+        for (token, 0..) |byte, i| {
+            if (std.ascii.toLower(self.table.byteAt(offset + i).?) != std.ascii.toLower(byte)) return false;
+        }
+        return true;
+    }
+
+    fn findToken(self: *const Document, start: usize, end: usize, token: []const u8, reverse: bool) ?usize {
+        if (start >= end or token.len > end - start) return null;
+        if (self.table.contiguousSlice(start, end)) |bytes| {
+            const found = if (reverse) std.mem.lastIndexOf(u8, bytes, token) else std.mem.indexOf(u8, bytes, token);
+            return if (found) |i| start + i else null;
+        }
+        var i: usize = 0;
+        const last = end - token.len;
+        while (i <= last - start) : (i += 1) {
+            const at = if (reverse) last - i else start + i;
+            if (self.matchesAt(at, end, token)) return at;
+        }
+        return null;
+    }
+
+    fn applyTrackedTextEdits(self: *Document, gpa: std.mem.Allocator, edits: []const TextEdit, timestamp_ms: i64) !void {
+        if (edits.len == 0) return;
+        const sels = self.cursors.items.items;
+        var local: [8]Selection = undefined;
+        const after = if (sels.len <= local.len) local[0..sels.len] else try gpa.alloc(Selection, sels.len);
+        defer if (sels.len > local.len) gpa.free(after);
+        var mapper: TextEditMap = .{ .edits = edits };
+        for (sels, after) |sel, *mapped| mapped.* = mapper.selection(sel, .after, self.lineEndAffinity(sel));
+        try self.commitMappedTextEdits(gpa, edits, after, timestamp_ms);
+    }
+
+    fn commitMappedTextEdits(self: *Document, gpa: std.mem.Allocator, edits: []const TextEdit, after: []Selection, timestamp_ms: i64) !void {
+        var inserted_bytes: usize = 0;
+        var inserted_lines: usize = 0;
+        for (edits) |edit| {
+            inserted_bytes += edit.text.len;
+            inserted_lines += std.mem.count(u8, edit.text, "\n");
+        }
+        var mapped: CursorSet = .{ .items = .fromOwnedSlice(after), .primary = self.cursors.primary };
+        mapped.normalize();
+        try self.commitTextEdits(gpa, edits, inserted_bytes, inserted_lines, mapped.items.items, mapped.primary, timestamp_ms);
+    }
+
     fn baseName(path: []const u8) []const u8 {
         var i = path.len;
         while (i > 0) : (i -= 1) {
             if (path[i - 1] == '/' or path[i - 1] == '\\') return path[i..];
         }
         return path;
+    }
+};
+
+fn isIndentByte(byte: u8) bool {
+    return byte == ' ' or byte == '\t';
+}
+
+fn nextIndentColumn(column: usize, byte: u8, tab_size: usize) usize {
+    return column + if (byte == '\t') tab_size - column % tab_size else 1;
+}
+
+fn textEditLessThan(_: void, a: TextEdit, b: TextEdit) bool {
+    return if (a.start == b.start) a.end > b.end else a.start < b.start;
+}
+
+// Cursor endpoints and edits are both in ascending order in the original text.
+const TextEditMap = struct {
+    const Affinity = enum { before, after };
+
+    edits: []const TextEdit,
+    index: usize = 0,
+    inserted: usize = 0,
+    removed: usize = 0,
+
+    fn offset(self: *TextEditMap, pos: usize, affinity: Affinity) usize {
+        while (self.index < self.edits.len) : (self.index += 1) {
+            const edit = self.edits[self.index];
+            if (pos < edit.start) break;
+            if (pos == edit.start and edit.start == edit.end) {
+                var mapped = self.shifted(pos);
+                if (affinity == .after) {
+                    for (self.edits[self.index..]) |insertion| {
+                        if (insertion.start != pos or insertion.end != pos) break;
+                        mapped += insertion.text.len;
+                    }
+                }
+                return mapped;
+            }
+            if (pos < edit.end) {
+                const within = if (affinity == .after) edit.text.len else @min(pos - edit.start, edit.text.len);
+                return self.shifted(edit.start) + within;
+            }
+            self.inserted += edit.text.len;
+            self.removed += edit.end - edit.start;
+        }
+        return self.shifted(pos);
+    }
+
+    fn shifted(self: *const TextEditMap, pos: usize) usize {
+        return pos - self.removed + self.inserted;
+    }
+
+    fn selection(self: *TextEditMap, sel: Selection, start: Affinity, end: Affinity) Selection {
+        const lo = self.offset(sel.start(), start);
+        const hi = if (sel.isEmpty()) lo else self.offset(sel.end(), end);
+        return if (sel.anchor <= sel.head) .{ .anchor = lo, .head = hi } else .{ .anchor = hi, .head = lo };
     }
 };
 
@@ -1521,6 +1866,126 @@ test "document multi-cursor editing, comment toggle, line move, replaceAll, undo
     const after_rep = try doc.exportBytes(gpa);
     defer gpa.free(after_rep);
     try std.testing.expectEqualStrings("const b = baz;\n// const a = baz;", after_rep);
+}
+
+fn expectDocumentBytes(doc: *const Document, expected: []const u8) !void {
+    const bytes = try doc.exportBytes(std.testing.allocator);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqualStrings(expected, bytes);
+}
+
+test "line indentation uses tab stops and rebases disjoint reversed selections" {
+    const gpa = std.testing.allocator;
+    const before = " a\r\n\tb\r\n\r\nkeep\r\n  z";
+    var doc = try Document.initFromFileBytes(gpa, 1, "main.zig", before);
+    defer doc.deinit(gpa);
+    try doc.cursors.setSingle(gpa, .{ .anchor = 10, .head = 0 });
+    try doc.cursors.addCursor(gpa, Selection.caret(18));
+
+    try doc.indentLines(gpa, 1);
+    try expectDocumentBytes(&doc, "  a\r\n    b\r\n\r\nkeep\r\n    z");
+    try std.testing.expectEqualSlices(Selection, &.{ .{ .anchor = 14, .head = 0 }, Selection.caret(24) }, doc.cursors.items.items);
+    try std.testing.expectEqual(@as(usize, 1), doc.cursors.primary);
+    try std.testing.expect(try doc.undo(gpa));
+    try expectDocumentBytes(&doc, before);
+    try std.testing.expectEqual(Selection.caret(18), doc.cursors.primarySelection());
+    try std.testing.expect(try doc.redo(gpa));
+    try std.testing.expectEqual(Selection.caret(24), doc.cursors.primarySelection());
+
+    try doc.outdentLines(gpa, 2);
+    try expectDocumentBytes(&doc, "a\r\n  b\r\n\r\nkeep\r\n  z");
+    try std.testing.expectEqualSlices(Selection, &.{ .{ .anchor = 10, .head = 0 }, Selection.caret(18) }, doc.cursors.items.items);
+}
+
+test "Tab advances a caret and indents a full-line selection in the same action" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.initFromFileBytes(gpa, 1, "main.zig", "abcd\nx\n  y");
+    defer doc.deinit(gpa);
+    try doc.cursors.setSingle(gpa, Selection.caret(1));
+    try doc.cursors.addCursor(gpa, .{ .anchor = 6, .head = 5 });
+
+    try doc.indentOrTab(gpa, 1);
+    try expectDocumentBytes(&doc, "a bcd\n  x\n  y");
+    try std.testing.expectEqualSlices(Selection, &.{ Selection.caret(2), .{ .anchor = 9, .head = 6 } }, doc.cursors.items.items);
+    try std.testing.expect(try doc.undo(gpa));
+    try expectDocumentBytes(&doc, "abcd\nx\n  y");
+}
+
+test "line comment toggles independently and explicit chords add or remove one prefix" {
+    const gpa = std.testing.allocator;
+    const before = "  aa\r\n    bb\r\n\r\nend\r\n// yes\r\nlast";
+    const toggled = "  // aa\r\n  //   bb\r\n\r\nend\r\nyes\r\nlast";
+    var doc = try Document.initFromFileBytes(gpa, 1, "main.zig", before);
+    defer doc.deinit(gpa);
+    try doc.cursors.setSingle(gpa, .{ .anchor = 16, .head = 2 });
+    try doc.cursors.addCursor(gpa, Selection.caret(24));
+
+    try doc.toggleLineComment(gpa, 1);
+    try expectDocumentBytes(&doc, toggled);
+    try std.testing.expectEqualSlices(Selection, &.{ .{ .anchor = 22, .head = 5 }, Selection.caret(27) }, doc.cursors.items.items);
+    try doc.setLineComment(gpa, 2, true);
+    try expectDocumentBytes(&doc, "  // // aa\r\n  // //   bb\r\n\r\nend\r\n// yes\r\nlast");
+    try doc.setLineComment(gpa, 3, false);
+    try expectDocumentBytes(&doc, toggled);
+    try doc.toggleLineComment(gpa, 4);
+    try expectDocumentBytes(&doc, before);
+    try std.testing.expect(try doc.undo(gpa));
+    try expectDocumentBytes(&doc, toggled);
+}
+
+test "block comment wraps independent selections and places a caret between tokens" {
+    const gpa = std.testing.allocator;
+    const before = "a + b + c";
+    const wrapped = "a + /*  */b + /* c */";
+    var doc = try Document.initFromFileBytes(gpa, 1, "main.css", before);
+    defer doc.deinit(gpa);
+    try doc.cursors.setSingle(gpa, Selection.caret(4));
+    try doc.cursors.addCursor(gpa, .{ .anchor = 9, .head = 8 });
+
+    try doc.toggleBlockComment(gpa, 1);
+    try expectDocumentBytes(&doc, wrapped);
+    try std.testing.expectEqualSlices(Selection, &.{ Selection.caret(7), .{ .anchor = 18, .head = 17 } }, doc.cursors.items.items);
+    try doc.toggleBlockComment(gpa, 2);
+    try expectDocumentBytes(&doc, before);
+    try std.testing.expectEqualSlices(Selection, &.{ Selection.caret(4), .{ .anchor = 9, .head = 8 } }, doc.cursors.items.items);
+    try std.testing.expect(try doc.undo(gpa));
+    try expectDocumentBytes(&doc, wrapped);
+}
+
+test "trim trailing whitespace preserves CRLF and maps all cursor endpoints" {
+    const gpa = std.testing.allocator;
+    const before = "a \t\r\n\t\r\nb  ";
+    var doc = try Document.initFromFileBytes(gpa, 1, null, before);
+    defer doc.deinit(gpa);
+    try doc.cursors.setSingle(gpa, Selection.caret(2));
+    try doc.cursors.addCursor(gpa, .{ .anchor = 11, .head = 8 });
+
+    try doc.trimTrailingWhitespace(gpa, 1);
+    try expectDocumentBytes(&doc, "a\r\n\r\nb");
+    try std.testing.expectEqualSlices(Selection, &.{ Selection.caret(1), .{ .anchor = 6, .head = 5 } }, doc.cursors.items.items);
+    try std.testing.expect(try doc.undo(gpa));
+    try expectDocumentBytes(&doc, before);
+    try std.testing.expectEqual(Selection.caret(2), doc.cursors.items.items[0]);
+}
+
+test "copy lines preserves selection direction and columns on both copies" {
+    const gpa = std.testing.allocator;
+    const before = "ab\r\ncd\r\nef";
+    const after = "ab\r\nab\r\ncd\r\nef\r\nef";
+    var doc = try Document.initFromFileBytes(gpa, 1, null, before);
+    defer doc.deinit(gpa);
+    try doc.cursors.setSingle(gpa, .{ .anchor = 4, .head = 1 });
+    try doc.cursors.addCursor(gpa, Selection.caret(9));
+
+    try doc.duplicateLinesUp(gpa, 1);
+    try expectDocumentBytes(&doc, after);
+    try std.testing.expectEqualSlices(Selection, &.{ .{ .anchor = 4, .head = 1 }, Selection.caret(13) }, doc.cursors.items.items);
+    try std.testing.expect(try doc.undo(gpa));
+    try expectDocumentBytes(&doc, before);
+    try doc.duplicateLines(gpa, 2);
+    try expectDocumentBytes(&doc, after);
+    try std.testing.expectEqualSlices(Selection, &.{ .{ .anchor = 8, .head = 5 }, Selection.caret(17) }, doc.cursors.items.items);
+    try std.testing.expectEqual(@as(usize, 1), doc.cursors.primary);
 }
 
 test "completion applies original ranges and undoes edits as one action" {

@@ -469,7 +469,8 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if (id == idCaseToggle) {
                 state.findCaseSensitive = !state.findCaseSensitive;
                 InvalidateRect(GetDlgItem(hwnd, idCaseToggle), nullptr, FALSE);
-                notifyEvent(SWEEP_DIALOG_EV_FIND_OPTIONS, state.findCaseSensitive ? 1u : 0u, q, r);
+                notifyEvent(SWEEP_DIALOG_EV_FIND_OPTIONS,
+                    (state.findCaseSensitive ? 1u : 0u) | (state.findWholeWord ? 2u : 0u), q, r);
             }
             return 0;
         }
@@ -613,6 +614,32 @@ bool routeDialogMessage(MSG& message) {
         }
     }
     if (!forDialog) return blocking && root == state.owner;
+    if (!blocking && (message.message == WM_SYSKEYDOWN || keydown) &&
+        (GetKeyState(VK_MENU) & 0x8000) != 0 &&
+        (GetKeyState(VK_CONTROL) & 0x8000) == 0 &&
+        (GetKeyState(VK_SHIFT) & 0x8000) == 0) {
+        if (key == 'C' || key == 'W' || key == VK_RETURN) {
+            if ((message.lParam & (1L << 30)) == 0) {
+                wchar_t q[512] = {}, r[512] = {};
+                if (HWND qh = GetDlgItem(state.window, idQuery)) GetWindowTextW(qh, q, ARRAYSIZE(q));
+                if (HWND rh = GetDlgItem(state.window, idReplace)) GetWindowTextW(rh, r, ARRAYSIZE(r));
+                if (key == VK_RETURN) {
+                    closeDialogWindow(true);
+                    notifyEvent(SWEEP_DIALOG_EV_FIND_SELECT_ALL, 0, q, r);
+                } else {
+                    if (key == 'C') {
+                        state.findCaseSensitive = !state.findCaseSensitive;
+                        if (HWND button = GetDlgItem(state.window, idCaseToggle)) InvalidateRect(button, nullptr, FALSE);
+                    } else {
+                        state.findWholeWord = !state.findWholeWord;
+                    }
+                    notifyEvent(SWEEP_DIALOG_EV_FIND_OPTIONS,
+                        (state.findCaseSensitive ? 1u : 0u) | (state.findWholeWord ? 2u : 0u), q, r);
+                }
+            }
+            return true;
+        }
+    }
     if (!keydown) return false;
 
     const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;

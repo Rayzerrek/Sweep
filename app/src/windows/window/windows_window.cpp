@@ -73,6 +73,7 @@ bool gInvalidatePosted = false;
 ULONGLONG gLspWakeDeadline = 0;
 bool gLspOutputDispatching = false;
 bool gSmokeTestMode = false;
+bool gKeyDownHandled = false;
 uint16_t gPendingSurrogate = 0;
 int gHoveredCaptionBtn = -1; // 0=min, 1=max, 2=close
 int gPressedCaptionBtn = -1;
@@ -632,6 +633,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (gCallbacks.cancel_input) gCallbacks.cancel_input(gCallbacks.context);
             RECT wr = {};
             GetWindowRect(hwnd, &wr);
+            gKeyDownHandled = true;
             showWindowSystemMenu(hwnd, wr.left + 12, wr.top + static_cast<int>(gTitlebarHeight * (gDpi / 96.0f)));
             return 0;
         }
@@ -641,6 +643,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const uint32_t vk = static_cast<uint32_t>(wp);
         const uint32_t scan = (static_cast<uint32_t>(lp) >> 16) & 0xFFu;
         if (gCallbacks.key && gCallbacks.key(gCallbacks.context, vk, scan, currentMods(), true)) {
+            gKeyDownHandled = true;
             return 0;
         }
         break;
@@ -877,6 +880,15 @@ extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test)
     MSG msg = {};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (routeDialogMessage(msg)) continue;
+        if (msg.hwnd == mainHwnd && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)) {
+            // Consumed shortcuts (including a rejected second chord stroke) must not type.
+            gKeyDownHandled = false;
+            DispatchMessageW(&msg);
+            if (!gKeyDownHandled || (GetKeyState(VK_RMENU) < 0 && GetKeyState(VK_CONTROL) < 0)) {
+                TranslateMessage(&msg);
+            }
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
