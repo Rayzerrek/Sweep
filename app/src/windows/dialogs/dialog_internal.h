@@ -74,6 +74,7 @@ struct DialogState {
     int hoveredListIndex = -1;
     bool active = false;
     bool ownerDisabled = false;
+    bool backdropPressed = false;
 
     HFONT font = nullptr;
     HFONT boldFont = nullptr;

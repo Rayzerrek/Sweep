@@ -505,6 +505,7 @@ extern "C" bool sweep_open_file_dialog(uint8_t* out_utf8, size_t capacity, size_
     DWORD opts = 0;
     dlg->GetOptions(&opts);
     dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
+    if (HWND owner = sweep_native_window()) SendMessageW(owner, WM_CANCELMODE, 0, 0);
     if (FAILED(dlg->Show(sweep_native_window()))) return false;
     SweepComPtr<IShellItem> item;
     if (FAILED(dlg->GetResult(&item))) return false;
@@ -522,6 +523,7 @@ extern "C" bool sweep_open_folder_dialog(uint8_t* out_utf8, size_t capacity, siz
     DWORD opts = 0;
     dlg->GetOptions(&opts);
     dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST);
+    if (HWND owner = sweep_native_window()) SendMessageW(owner, WM_CANCELMODE, 0, 0);
     if (FAILED(dlg->Show(sweep_native_window()))) return false;
     SweepComPtr<IShellItem> item;
     if (FAILED(dlg->GetResult(&item))) return false;
@@ -545,6 +547,7 @@ extern "C" bool sweep_save_file_dialog(const uint8_t* default_name, size_t defau
             dlg->SetFileName(wdef);
         }
     }
+    if (HWND owner = sweep_native_window()) SendMessageW(owner, WM_CANCELMODE, 0, 0);
     if (FAILED(dlg->Show(sweep_native_window()))) return false;
     SweepComPtr<IShellItem> item;
     if (FAILED(dlg->GetResult(&item))) return false;

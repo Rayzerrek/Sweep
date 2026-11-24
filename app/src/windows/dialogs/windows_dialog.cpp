@@ -119,6 +119,8 @@ void closeDialogWindow(bool restoreFocus) {
     state.previousFocus = nullptr;
     state.lastDialogFocus = nullptr;
     state.hoveredControl = nullptr;
+    state.backdropPressed = false;
+    if (IsWindow(state.backdrop) && GetCapture() == state.backdrop) ReleaseCapture();
     if (state.ownerDisabled && IsWindow(state.owner)) EnableWindow(state.owner, TRUE);
     state.ownerDisabled = false;
     if (IsWindow(dlg)) DestroyWindow(dlg);
@@ -139,6 +141,16 @@ void acceptCurrentDialog() {
         if (HWND rh = GetDlgItem(state.window, idReplace)) GetWindowTextW(rh, r, ARRAYSIZE(r));
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         notifyEvent(shift ? SWEEP_DIALOG_EV_FIND_PREV : SWEEP_DIALOG_EV_FIND_NEXT, 0, q, r);
+        return;
+    }
+    if (state.kind == SWEEP_DIALOG_CONFIRM_CLOSE) {
+        const int targetId = GetDlgItem(state.window, idDiscardClose) ? idSaveClose : idClose;
+        if (HWND btn = GetDlgItem(state.window, targetId)) SendMessageW(btn, BM_CLICK, 0, 0);
+        return;
+    }
+    if (state.kind == SWEEP_DIALOG_SETTINGS) {
+        closeDialogWindow(true);
+        notifyEvent(SWEEP_DIALOG_EV_CANCEL);
         return;
     }
     if (state.kind == SWEEP_DIALOG_QUICK_INPUT) {
@@ -230,9 +242,37 @@ static void computeDialogBounds(RECT& outRect) {
 
 static LRESULT CALLBACK backdropProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
-    if (msg == WM_LBUTTONUP) {
-        closeDialogWindow(true);
-        notifyEvent(SWEEP_DIALOG_EV_CANCEL);
+    if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) {
+        state.backdropPressed = true;
+        SetCapture(hwnd);
+        return 0;
+    }
+    if (msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE) {
+        state.backdropPressed = false;
+        return 0;
+    }
+    if (msg == WM_LBUTTONUP || msg == WM_RBUTTONUP) {
+        const bool wasPressed = state.backdropPressed;
+        state.backdropPressed = false;
+        if (GetCapture() == hwnd) ReleaseCapture();
+        if (wasPressed && state.active) {
+            POINT pt = { static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
+            RECT rc = {};
+            GetClientRect(hwnd, &rc);
+            bool insideDialog = false;
+            if (IsWindow(state.window)) {
+                POINT screenPt = pt;
+                ClientToScreen(hwnd, &screenPt);
+                RECT dlgRc = {};
+                if (GetWindowRect(state.window, &dlgRc) && PtInRect(&dlgRc, screenPt)) {
+                    insideDialog = true;
+                }
+            }
+            if (PtInRect(&rc, pt) && !insideDialog) {
+                closeDialogWindow(true);
+                notifyEvent(SWEEP_DIALOG_EV_CANCEL);
+            }
+        }
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -247,8 +287,45 @@ static void applyWindowDecor(HWND hwnd) {
     DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border, sizeof(border));
 }
 
+static bool normalizeNumericSetting(HWND hwnd, int id, uint32_t& target, int minV, int maxV) {
+    HWND edit = GetDlgItem(hwnd, id);
+    if (!edit) return false;
+    wchar_t buf[16] = {};
+    GetWindowTextW(edit, buf, ARRAYSIZE(buf));
+    int v = _wtoi(buf);
+    if (v < minV) v = minV;
+    if (v > maxV) v = maxV;
+    bool changed = false;
+    if (static_cast<uint32_t>(v) != target) {
+        target = static_cast<uint32_t>(v);
+        changed = true;
+    }
+    wchar_t norm[16] = {};
+    swprintf(norm, ARRAYSIZE(norm), L"%d", v);
+    if (wcscmp(buf, norm) != 0) SetWindowTextW(edit, norm);
+    return changed;
+}
+
 static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_ACTIVATE:
+        if (LOWORD(wp) != WA_INACTIVE && state.active) {
+            const HWND cur = GetFocus();
+            if (!IsChild(hwnd, cur) && IsWindowVisible(state.lastDialogFocus)) {
+                SetFocus(state.lastDialogFocus);
+            }
+        }
+        return 0;
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+        if (state.active) {
+            if (GetActiveWindow() != hwnd) SetActiveWindow(hwnd);
+            const HWND cur = GetFocus();
+            if (!IsChild(hwnd, cur) && IsWindowVisible(state.lastDialogFocus)) {
+                SetFocus(state.lastDialogFocus);
+            }
+        }
+        return 0;
     case WM_SETFOCUS:
         if (state.active && IsWindowVisible(state.lastDialogFocus)) SetFocus(state.lastDialogFocus);
         return 0;
@@ -374,6 +451,14 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (id == idSetEdFontSize && v >= 9 && v <= 32) { state.settings.editor_font_size = static_cast<uint32_t>(v); changed = true; }
                 else if (id == idSetTermFontSize && v >= 9 && v <= 32) { state.settings.terminal_font_size = static_cast<uint32_t>(v); changed = true; }
                 else if (id == idSetTabSize && v >= 2 && v <= 8) { state.settings.tab_size = static_cast<uint32_t>(v); changed = true; }
+            } else if (code == EN_KILLFOCUS && state.active) {
+                if (id == idSetEdFontSize) {
+                    changed = normalizeNumericSetting(hwnd, id, state.settings.editor_font_size, 9, 32);
+                } else if (id == idSetTermFontSize) {
+                    changed = normalizeNumericSetting(hwnd, id, state.settings.terminal_font_size, 9, 32);
+                } else if (id == idSetTabSize) {
+                    changed = normalizeNumericSetting(hwnd, id, state.settings.tab_size, 2, 8);
+                }
             }
             if (changed) notifyEvent(SWEEP_DIALOG_EV_SETTINGS);
             return 0;
@@ -436,6 +521,27 @@ bool routeDialogMessage(MSG& message) {
         }
         return true;
     }
+    if (key == VK_F3 && state.kind == SWEEP_DIALOG_FIND_REPLACE) {
+        if (!repeated) {
+            wchar_t q[512] = {}, r[512] = {};
+            if (HWND qh = GetDlgItem(state.window, idQuery)) GetWindowTextW(qh, q, ARRAYSIZE(q));
+            if (HWND rh = GetDlgItem(state.window, idReplace)) GetWindowTextW(rh, r, ARRAYSIZE(r));
+            notifyEvent(shift ? SWEEP_DIALOG_EV_FIND_PREV : SWEEP_DIALOG_EV_FIND_NEXT, 0, q, r);
+        }
+        return true;
+    }
+    if (key == VK_LEFT || key == VK_RIGHT || key == VK_UP || key == VK_DOWN) {
+        const HWND focused = GetFocus();
+        if (IsChild(state.window, focused) &&
+            (SendMessageW(focused, WM_GETDLGCODE, 0, 0) & DLGC_BUTTON) != 0) {
+            const bool prev = (key == VK_LEFT || key == VK_UP);
+            if (HWND next = GetNextDlgTabItem(state.window, focused, prev)) {
+                state.lastDialogFocus = next;
+                SetFocus(next);
+            }
+            return true;
+        }
+    }
     if (key == VK_RETURN) {
         const HWND focused = GetFocus();
         if (IsChild(state.window, focused) &&
@@ -449,6 +555,7 @@ bool routeDialogMessage(MSG& message) {
     if (key == VK_TAB) {
         const HWND focused = GetFocus();
         if (HWND next = GetNextDlgTabItem(state.window, IsChild(state.window, focused) ? focused : nullptr, shift)) {
+            state.lastDialogFocus = next;
             SetFocus(next);
             if (SendMessageW(next, WM_GETDLGCODE, 0, 0) & DLGC_HASSETSEL) {
                 SendMessageW(next, EM_SETSEL, 0, -1);
@@ -458,14 +565,25 @@ bool routeDialogMessage(MSG& message) {
     }
     if (!blocking && (GetKeyState(VK_CONTROL) & 0x8000) != 0 && (GetKeyState(VK_MENU) & 0x8000) == 0) {
         const uint32_t vk = static_cast<uint32_t>(key);
-        const bool isGlobalShortcut =
-            vk == 'P' || vk == 'O' || vk == 'S' || vk == 'G' ||
-            vk == 'F' || vk == 'H' || vk == 'B' || vk == 'N' || vk == 'W' ||
-            vk == 0xBC || vk == 0xC0 || vk == 0xDC;
-        if (isGlobalShortcut && !(vk == 'F' && !shift)) {
+        if (vk == 'F' && !shift) {
+            if (HWND qh = GetDlgItem(state.window, idQuery)) {
+                state.lastDialogFocus = qh;
+                SetFocus(qh);
+                SendMessageW(qh, EM_SETSEL, 0, -1);
+            }
+            return true;
+        }
+        const bool closesFind =
+            vk == 'P' || vk == 'O' || vk == 'G' || vk == 0xBC;
+        const bool forwardsLive =
+            vk == 'S' || vk == 'H' || vk == 'B' || vk == 'N' || vk == 'W' ||
+            vk == 0xC0 || vk == 0xDC || (vk == 'F' && shift);
+        if (closesFind || forwardsLive) {
             const auto callbacks = state.callbacks;
-            closeDialogWindow(true);
-            notifyEvent(SWEEP_DIALOG_EV_CANCEL);
+            if (closesFind) {
+                closeDialogWindow(true);
+                notifyEvent(SWEEP_DIALOG_EV_CANCEL);
+            }
             if (callbacks.key) {
                 const uint32_t mods = SWEEP_MOD_CTRL | (shift ? SWEEP_MOD_SHIFT : 0u);
                 const uint32_t scan = (static_cast<uint32_t>(message.lParam) >> 16) & 0xFFu;
@@ -488,14 +606,14 @@ void repositionDialogs() {
         dpiChanged = rebuildGdiResources();
         if (!dpiChanged) state.scale = previous;
     }
-    if (IsWindow(state.backdrop)) {
-        const RECT client = ownerClientBounds();
-        SetWindowPos(state.backdrop, nullptr, client.left, client.top, client.right - client.left, client.bottom - client.top,
-                     SWP_NOACTIVATE | SWP_NOZORDER);
-    }
     RECT rc = {};
     computeDialogBounds(rc);
-    SetWindowPos(state.window, nullptr, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOACTIVATE | SWP_NOZORDER);
+    SetWindowPos(state.window, HWND_TOP, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOACTIVATE);
+    if (IsWindow(state.backdrop)) {
+        const RECT client = ownerClientBounds();
+        SetWindowPos(state.backdrop, state.window, client.left, client.top, client.right - client.left, client.bottom - client.top,
+                     SWP_NOACTIVATE);
+    }
     if (dpiChanged) {
         layoutDialogControls();
         RedrawWindow(state.window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
@@ -509,6 +627,21 @@ void destroyDialogs() {
         Gdiplus::GdiplusShutdown(state.gdiplusToken);
         state.gdiplusToken = 0;
     }
+}
+
+bool isOwnedDialogWindow(HWND hwnd) {
+    using namespace sweep::dialog;
+    if (!state.active || !hwnd) return false;
+    return hwnd == state.window || hwnd == state.backdrop ||
+           (IsWindow(state.window) && IsChild(state.window, hwnd));
+}
+
+void activateOwnedDialogIfBlocking() {
+    using namespace sweep::dialog;
+    if (!state.active || !isBlockingModal() || !IsWindow(state.window)) return;
+    SetWindowPos(state.window, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    SetActiveWindow(state.window);
+    if (IsWindowVisible(state.lastDialogFocus)) SetFocus(state.lastDialogFocus);
 }
 
 extern "C" int sweep_dialog_open(SweepDialogRequest req) {
@@ -547,6 +680,7 @@ extern "C" int sweep_dialog_open(SweepDialogRequest req) {
     bwc.lpfnWndProc = backdropProc;
     bwc.hInstance = inst;
     bwc.lpszClassName = L"SweepDialogBackdrop";
+    bwc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
     bwc.hbrBackground = reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
     RegisterClassW(&bwc);
 
@@ -583,12 +717,15 @@ extern "C" int sweep_dialog_open(SweepDialogRequest req) {
 
     applyWindowDecor(state.window);
     state.active = true;
+    state.backdropPressed = false;
+    SendMessageW(state.owner, WM_CANCELMODE, 0, 0);
     if (isBlockingModal()) {
         state.ownerDisabled = IsWindowEnabled(state.owner) != FALSE;
         if (state.ownerDisabled) EnableWindow(state.owner, FALSE);
         if (state.backdrop) ShowWindow(state.backdrop, SW_SHOWNA);
     }
     ShowWindow(state.window, SW_SHOW);
+    SetWindowPos(state.window, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     SetActiveWindow(state.window);
 
     HWND focusCtrl = GetDlgItem(state.window, idQuery);
@@ -599,6 +736,7 @@ extern "C" int sweep_dialog_open(SweepDialogRequest req) {
         focusCtrl = GetDlgItem(state.window, initialId);
     }
     if (focusCtrl) {
+        state.lastDialogFocus = focusCtrl;
         SetFocus(focusCtrl);
         if (GetDlgCtrlID(focusCtrl) == idQuery) SendMessageW(focusCtrl, EM_SETSEL, 0, -1);
     }

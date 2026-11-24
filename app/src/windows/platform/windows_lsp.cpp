@@ -236,6 +236,34 @@ constexpr CandidateSpec kCppCandidates[] = {
     { L"clangd", "clangd", L"--header-insertion-decorators=0" },
 };
 
+constexpr CandidateSpec kRustCandidates[] = {
+    { L"rust-analyzer", "rust-analyzer", nullptr },
+};
+
+constexpr CandidateSpec kGoCandidates[] = {
+    { L"gopls", "gopls", nullptr },
+};
+
+constexpr CandidateSpec kLuaCandidates[] = {
+    { L"lua-language-server", "lua-ls", nullptr },
+};
+
+constexpr CandidateSpec kJsonCandidates[] = {
+    { L"vscode-json-language-server", "json-ls", L"--stdio" },
+    { L"vscode-json-languageserver", "json-ls", L"--stdio" },
+    { L"biome", "biome", L"lsp-proxy" },
+};
+
+constexpr CandidateSpec kHtmlCandidates[] = {
+    { L"vscode-html-language-server", "html-ls", L"--stdio" },
+    { L"vscode-html-languageserver", "html-ls", L"--stdio" },
+};
+
+constexpr CandidateSpec kCssCandidates[] = {
+    { L"vscode-css-language-server", "css-ls", L"--stdio" },
+    { L"vscode-css-languageserver", "css-ls", L"--stdio" },
+};
+
 constexpr struct ServerKindSpec {
     const wchar_t* overrideEnv;
     const CandidateSpec* candidates;
@@ -246,6 +274,12 @@ constexpr struct ServerKindSpec {
     { L"SWEEP_LSP_JAVA", kJavaCandidates, ARRAYSIZE(kJavaCandidates) },
     { L"SWEEP_LSP_ZIG", kZigCandidates, ARRAYSIZE(kZigCandidates) },
     { L"SWEEP_LSP_CPP", kCppCandidates, ARRAYSIZE(kCppCandidates) },
+    { L"SWEEP_LSP_RUST", kRustCandidates, ARRAYSIZE(kRustCandidates) },
+    { L"SWEEP_LSP_GO", kGoCandidates, ARRAYSIZE(kGoCandidates) },
+    { L"SWEEP_LSP_LUA", kLuaCandidates, ARRAYSIZE(kLuaCandidates) },
+    { L"SWEEP_LSP_JSON", kJsonCandidates, ARRAYSIZE(kJsonCandidates) },
+    { L"SWEEP_LSP_HTML", kHtmlCandidates, ARRAYSIZE(kHtmlCandidates) },
+    { L"SWEEP_LSP_CSS", kCssCandidates, ARRAYSIZE(kCssCandidates) },
 };
 
 // Windows Conda/Pixi activation puts these directories before PATH.
@@ -501,6 +535,8 @@ struct LaunchEnvironment {
                     { L"LOCALAPPDATA", L"pnpm" },
                     { L"USERPROFILE", L".bun\\bin" },
                     { L"USERPROFILE", L".local\\bin" },
+                    { L"USERPROFILE", L".cargo\\bin" },
+                    { L"USERPROFILE", L"go\\bin" },
                 };
                 for (const auto& rt : runtimeDirs) {
                     const wchar_t* base = get(rt.key);
@@ -684,7 +720,7 @@ bool resolveWorkspace(const SweepLsp& server, const LaunchEnvironment& env, cons
                 }
             }
         }
-        if (server.kind == 0 || server.kind == 1) {
+        if (server.kind == 0 || server.kind == 1 || server.kind == 8 || server.kind == 9 || server.kind == 10) {
             for (size_t i = 0; i < kindSpec.candidateCount; ++i) {
                 if (findLauncher(root, len, L"node_modules\\.bin", kindSpec.candidates[i].binary, image, cmd)) {
                     *prefix = L'\0';
@@ -755,6 +791,9 @@ bool resolveInstalledCandidate(const LaunchEnvironment& env, uint32_t kind, cons
         { L"ChocolateyInstall", L"bin" },
         { L"CARGO_HOME", L"bin" },
         { L"USERPROFILE", L".cargo\\bin" },
+        { L"GOBIN", L"" },
+        { L"GOPATH", L"bin" },
+        { L"USERPROFILE", L"go\\bin" },
         { L"LOCALAPPDATA", L"nvim-data\\mason\\bin" },
     };
     for (const auto& loc : commonLocations) {
@@ -848,6 +887,40 @@ bool resolveInstalledCandidate(const LaunchEnvironment& env, uint32_t kind, cons
         };
         for (const wchar_t* codeRel : kZlsGs) {
             if (checkEnvLoc(L"APPDATA", codeRel)) return true;
+        }
+    }
+
+    if (kind == 5) {
+        if (const wchar_t* rustupHome = env.get(L"RUSTUP_HOME")) {
+            wchar_t tcDir[kCommandChars];
+            if (joinDirectory(tcDir, rustupHome, wcslen(rustupHome), L"toolchains") &&
+                searchSubdirsDepth(tcDir, L"bin", nullptr, binary, image, cmd, 1)) return true;
+        }
+        if (const wchar_t* userProfile = env.get(L"USERPROFILE")) {
+            wchar_t tcDir[kCommandChars];
+            if (joinDirectory(tcDir, userProfile, wcslen(userProfile), L".rustup\\toolchains") &&
+                searchSubdirsDepth(tcDir, L"bin", nullptr, binary, image, cmd, 1)) return true;
+        }
+        static constexpr const wchar_t* const kRaGs[] = {
+            L"Code\\User\\globalStorage\\rust-lang.rust-analyzer\\server",
+            L"VSCodium\\User\\globalStorage\\rust-lang.rust-analyzer\\server",
+        };
+        for (const wchar_t* codeRel : kRaGs) {
+            if (checkEnvLoc(L"APPDATA", codeRel)) return true;
+        }
+    }
+
+    if (kind == 7) {
+        if (const wchar_t* userProfile = env.get(L"USERPROFILE")) {
+            static constexpr const wchar_t* const kExtRoots[] = {
+                L".vscode\\extensions",
+                L".vscode-insiders\\extensions",
+            };
+            for (const wchar_t* extRel : kExtRoots) {
+                wchar_t extDir[kCommandChars];
+                if (joinDirectory(extDir, userProfile, wcslen(userProfile), extRel) &&
+                    searchSubdirsDepth(extDir, L"server\\bin", L"sumneko.lua-", binary, image, cmd, 1)) return true;
+            }
         }
     }
 

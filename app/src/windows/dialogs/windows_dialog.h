@@ -6,3 +6,5 @@ void initializeDialogs(HWND owner, SweepWindowCallbacks callbacks);
 bool routeDialogMessage(MSG& message);
 void repositionDialogs();
 void destroyDialogs();
+bool isOwnedDialogWindow(HWND hwnd);
+void activateOwnedDialogIfBlocking();

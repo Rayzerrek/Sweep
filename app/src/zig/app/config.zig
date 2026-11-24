@@ -7,6 +7,7 @@ pub const lsp_search_paths_capacity = 4096;
 
 pub const Config = struct {
     editor: Settings = .{},
+    tab_size_set: bool = false,
     restore_session: bool = true,
     lsp_enabled: bool = true,
     workspace_tools: bool = true,
@@ -64,7 +65,7 @@ fn evaluate(source: []const u8) !Config {
         switch (std.meta.stringToEnum(enum { restore_session, lsp, editor }, key) orelse continue) {
             .restore_session => config.restore_session = try readBool(state),
             .lsp => try readLsp(state, &config),
-            .editor => try readEditor(state, &config.editor),
+            .editor => try readEditor(state, &config.editor, &config.tab_size_set),
         }
     }
     return config;
@@ -139,7 +140,7 @@ fn readSearchPaths(state: *State, config: *Config) !void {
     }
 }
 
-fn readEditor(state: *State, editor: *Settings) !void {
+fn readEditor(state: *State, editor: *Settings, tab_size_set: *bool) !void {
     if (lua.lua_type(state, -1) != lua.LUA_TTABLE) return error.InvalidConfigValue;
     var fields = FieldIterator.init(state);
     while (fields.next()) |key| {
@@ -156,7 +157,10 @@ fn readEditor(state: *State, editor: *Settings) !void {
             },
             .editor_font_size => editor.editor_font_size = try readInteger(state, 9, 32),
             .terminal_font_size => editor.terminal_font_size = try readInteger(state, 9, 32),
-            .tab_size => editor.tab_size = try readInteger(state, 2, 8),
+            .tab_size => {
+                editor.tab_size = try readInteger(state, 2, 8);
+                tab_size_set.* = true;
+            },
             .sidebar_width => {
                 if (lua.lua_type(state, -1) != lua.LUA_TNUMBER) return error.InvalidConfigValue;
                 const width = lua.lua_tonumberx(state, -1, null);
@@ -195,7 +199,7 @@ test "Lua overrides application settings and preserves omitted defaults" {
         \\  lsp = { enabled = false, workspace_tools = false },
         \\  editor = {
         \\    font_family = 'JetBrains Mono', editor_font_size = base_size + 1,
-        \\    terminal_font_size = 12, tab_size = 2, sidebar_width = 240.5,
+        \\    terminal_font_size = 12, tab_size = 4, sidebar_width = 240.5,
         \\    show_line_numbers = false, cursor_blink = false,
         \\    format_on_save = false,
         \\  },
@@ -208,7 +212,8 @@ test "Lua overrides application settings and preserves omitted defaults" {
     try std.testing.expectEqualStrings("JetBrains Mono", config.editor.fontFamilySlice());
     try std.testing.expectEqual(@as(u8, 16), config.editor.editor_font_size);
     try std.testing.expectEqual(@as(u8, 12), config.editor.terminal_font_size);
-    try std.testing.expectEqual(@as(u8, 2), config.editor.tab_size);
+    try std.testing.expectEqual(@as(u8, 4), config.editor.tab_size);
+    try std.testing.expect(config.tab_size_set);
     try std.testing.expectEqual(@as(f32, 240.5), config.editor.sidebar_width);
     try std.testing.expect(!config.editor.show_line_numbers and !config.editor.cursor_blink);
     try std.testing.expect(!config.editor.format_on_save);
@@ -222,6 +227,8 @@ test "Lua reads LSP search paths in array order" {
     try std.testing.expectEqualStrings("tools/bin;C:\\tools for Sweep;é/bin", config.lspSearchPaths());
     try std.testing.expect(config.workspace_tools);
     const defaults = try evaluate("return {}");
+    try std.testing.expectEqual(@as(u8, 2), defaults.editor.tab_size);
+    try std.testing.expect(!defaults.tab_size_set);
     try std.testing.expectEqualStrings("", defaults.lspSearchPaths());
     try std.testing.expectError(error.InvalidConfigValue, evaluate("return { lsp = { search_paths = { [2] = 'bin' } } }"));
     try std.testing.expectError(error.InvalidConfigValue, evaluate("return { lsp = { search_paths = { 'one;two' } } }"));

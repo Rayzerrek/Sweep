@@ -219,7 +219,7 @@ bool createDialogControls() {
         complete = complete && makeEdit(idSetEdFontSize, numBuf, L"14", true);
 
         swprintf(numBuf, ARRAYSIZE(numBuf), L"%u", state.settings.tab_size);
-        complete = complete && makeEdit(idSetTabSize, numBuf, L"4", true) &&
+        complete = complete && makeEdit(idSetTabSize, numBuf, L"2", true) &&
             makeButton(idSetInsertSpaces, L"Insert Spaces") &&
             makeButton(idSetLineNumbers, L"Line Numbers") &&
             makeButton(idSetActiveLine, L"Active Line Highlight") &&

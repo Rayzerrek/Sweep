@@ -25,6 +25,7 @@ pub const Action = enum {
     ed_copy,
     ed_paste,
     ed_select_all,
+    ed_goto_definition,
     ed_toggle_comment,
     ed_find,
     ed_split_right,
@@ -59,6 +60,7 @@ pub const Icon = enum {
     reveal,
     comment,
     select_all,
+    definition,
     command,
     terminal,
 };
@@ -382,6 +384,11 @@ fn drawIcon(icon: Icon, cx: f32, cy: f32, col: u32, a: u8) void {
         .select_all => {
             platform.drawRoundedRect(cx - 6.0, cy - 6.0, 12.0, 12.0, 2.0, 1.1, col, a);
             platform.drawRoundedRect(cx - 3.0, cy - 3.0, 6.0, 6.0, 1.0, 0, col, @intCast(@as(u32, a) * 6 / 10));
+        },
+        .definition => {
+            platform.drawLine(cx - 5.0, cy, cx + 4.5, cy, 1.2, true, col, a);
+            platform.drawLine(cx + 1.0, cy - 3.5, cx + 5.0, cy, 1.2, true, col, a);
+            platform.drawLine(cx + 1.0, cy + 3.5, cx + 5.0, cy, 1.2, true, col, a);
         },
         .command => {
             platform.drawLine(cx - 5.0, cy - 3.5, cx - 1.5, cy, 1.2, true, col, a);

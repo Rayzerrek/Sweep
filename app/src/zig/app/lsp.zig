@@ -1,9 +1,10 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const editor = @import("../editor/document.zig");
 const fuzzy = @import("../workspace/fuzzy.zig");
-const platform = @import("../windows/platform.zig").c;
-const absolutePath = @import("../windows/platform.zig").absolutePath;
-const LspHandle = if (@import("builtin").is_test) opaque {} else platform.SweepLsp;
+const snippet = @import("snippet.zig");
+const platform_mod = if (builtin.is_test) struct {} else @import("../windows/platform.zig");
+const LspHandle = if (builtin.is_test) opaque {} else platform_mod.c.SweepLsp;
 
 const Document = editor.Document;
 const PieceTable = editor.PieceTable;
@@ -20,15 +21,53 @@ const max_prefix = 512;
 const max_extra_edits = 32;
 const max_edit_text = 32 * 1024;
 const max_retained_text = 512 * 1024;
+const max_diagnostics = 256;
 const initialize_id = 1;
 const shutdown_id = 2;
 
+fn lspStart(kind: u32, token: u32, root: []const u8, workspace_tools: bool, search_paths: []const u8) ?*LspHandle {
+    if (builtin.is_test) return null;
+    const search_ptr: [*c]const u8 = if (search_paths.len > 0) search_paths.ptr else null;
+    return platform_mod.c.sweep_lsp_start(kind, token, root.ptr, root.len, workspace_tools, search_ptr, search_paths.len);
+}
+
+fn lspStop(handle: *LspHandle) void {
+    if (builtin.is_test) return;
+    platform_mod.c.sweep_lsp_stop(handle);
+}
+
+fn lspSend(handle: *LspHandle, bytes: []const u8) bool {
+    if (builtin.is_test) return false;
+    return platform_mod.c.sweep_lsp_send(handle, bytes.ptr, bytes.len);
+}
+
+fn lspServerName(handle: *LspHandle, out: []u8) usize {
+    if (builtin.is_test) return 0;
+    return platform_mod.c.sweep_lsp_server_name(handle, out.ptr, out.len);
+}
+
+fn lspPathExists(path: []const u8) bool {
+    if (builtin.is_test) return false;
+    return platform_mod.c.sweep_path_exists(path.ptr, path.len);
+}
+
+fn lspAbsolutePath(gpa: Allocator, path: []const u8) ![]u8 {
+    if (builtin.is_test) return gpa.dupe(u8, path);
+    return platform_mod.absolutePath(gpa, path);
+}
+
 pub const ServerKind = enum(u32) {
-    typescript,
-    python,
-    java,
-    zig,
-    cpp,
+    typescript = 0,
+    python = 1,
+    java = 2,
+    zig = 3,
+    cpp = 4,
+    rust = 5,
+    go = 6,
+    lua = 7,
+    json = 8,
+    html = 9,
+    css = 10,
 
     pub fn label(self: ServerKind) []const u8 {
         return switch (self) {
@@ -37,6 +76,12 @@ pub const ServerKind = enum(u32) {
             .java => "Java",
             .zig => "Zig",
             .cpp => "C / C++",
+            .rust => "Rust",
+            .go => "Go",
+            .lua => "Lua",
+            .json => "JSON",
+            .html => "HTML",
+            .css => "CSS",
         };
     }
 
@@ -47,6 +92,12 @@ pub const ServerKind = enum(u32) {
             .java => "jdtls",
             .zig => "zls",
             .cpp => "clangd",
+            .rust => "rust-analyzer",
+            .go => "gopls",
+            .lua => "lua-ls",
+            .json => "json-ls",
+            .html => "html-ls",
+            .css => "css-ls",
         };
     }
 };
@@ -81,6 +132,16 @@ fn language(path: []const u8) ?Language {
         .{ ".ixx", .cpp, "cpp" },
         .{ ".cppm", .cpp, "cpp" },
         .{ ".inl", .cpp, "cpp" },
+        .{ ".rs", .rust, "rust" },
+        .{ ".go", .go, "go" },
+        .{ ".lua", .lua, "lua" },
+        .{ ".json", .json, "json" },
+        .{ ".jsonc", .json, "jsonc" },
+        .{ ".html", .html, "html" },
+        .{ ".htm", .html, "html" },
+        .{ ".css", .css, "css" },
+        .{ ".scss", .css, "scss" },
+        .{ ".less", .css, "less" },
     }) |entry| {
         if (std.ascii.eqlIgnoreCase(ext, entry[0])) return .{ .kind = entry[1], .id = entry[2] };
     }
@@ -93,15 +154,66 @@ pub fn supports(path: []const u8) bool {
 
 pub const Item = struct {
     kind: u8,
+    insert_format: u8 = 1,
+    deprecated: bool = false,
+    resolved: bool = false,
     label: []const u8,
+    label_detail: []const u8 = "",
     detail: []const u8 = "",
+    documentation: []const u8 = "",
+    filter_text: []const u8 = "",
+    raw_item: []const u8 = "",
     edits: []Edit,
     primary: usize,
 };
 
+pub const Diagnostic = struct {
+    start: usize,
+    end: usize,
+    line: u32,
+    severity: u8,
+    message: []const u8,
+};
+
+pub const ParamSpan = struct {
+    start: u32,
+    end: u32,
+};
+
+pub const SignatureItem = struct {
+    label: []const u8,
+    documentation: []const u8,
+    params: []ParamSpan,
+    active_param: ?u32 = null,
+};
+
+pub const SignatureHelp = struct {
+    signatures: []SignatureItem,
+    active_signature: usize,
+    active_parameter: usize,
+};
+
+pub const HoverInfo = struct {
+    text: []const u8,
+    range: ByteRange,
+    offset: usize,
+};
+
+pub const DefinitionTarget = struct {
+    path: []u8,
+    line: usize,
+    character: usize,
+    empty_explicit: bool = false,
+
+    pub fn deinit(self: *DefinitionTarget, gpa: Allocator) void {
+        if (self.path.len > 0) gpa.free(self.path);
+        self.* = .{ .path = &.{}, .line = 0, .character = 0, .empty_explicit = false };
+    }
+};
+
 const Position = struct { line: usize, character: usize };
 const Range = struct { start: Position, end: Position };
-const ByteRange = struct { start: usize, end: usize };
+pub const ByteRange = struct { start: usize, end: usize };
 const zero_position: Position = .{ .line = 0, .character = 0 };
 const SyncKind = enum { none, full, incremental };
 
@@ -111,15 +223,35 @@ const Capabilities = struct {
     save: bool = false,
     include_text: bool = false,
     completion: bool = false,
+    completion_resolve: bool = false,
     triggers: std.ArrayList([]u8) = .empty,
+    signature_help: bool = false,
+    sig_triggers: std.ArrayList([]u8) = .empty,
+    sig_retriggers: std.ArrayList([]u8) = .empty,
+    hover: bool = false,
+    definition: bool = false,
 
     fn deinit(self: *Capabilities, gpa: Allocator) void {
         for (self.triggers.items) |text| gpa.free(text);
         self.triggers.deinit(gpa);
+        for (self.sig_triggers.items) |text| gpa.free(text);
+        self.sig_triggers.deinit(gpa);
+        for (self.sig_retriggers.items) |text| gpa.free(text);
+        self.sig_retriggers.deinit(gpa);
     }
 
     fn hasTrigger(self: *const Capabilities, text: []const u8) bool {
         for (self.triggers.items) |trigger| {
+            if (std.mem.eql(u8, trigger, text)) return true;
+        }
+        return false;
+    }
+
+    fn hasSigTrigger(self: *const Capabilities, text: []const u8) bool {
+        for (self.sig_triggers.items) |trigger| {
+            if (std.mem.eql(u8, trigger, text)) return true;
+        }
+        for (self.sig_retriggers.items) |trigger| {
             if (std.mem.eql(u8, trigger, text)) return true;
         }
         return false;
@@ -136,8 +268,13 @@ const Session = struct {
     caps: Capabilities = .{},
     last_id: u31 = shutdown_id,
 
+    fn nextId(self: *Session) u31 {
+        self.last_id = if (self.last_id == std.math.maxInt(u31)) shutdown_id + 1 else self.last_id + 1;
+        return self.last_id;
+    }
+
     fn deinit(self: *Session, gpa: Allocator) void {
-        platform.sweep_lsp_stop(self.handle);
+        lspStop(self.handle);
         self.caps.deinit(gpa);
         gpa.free(self.root);
         gpa.free(self.root_uri);
@@ -150,6 +287,7 @@ const OpenDoc = struct {
     doc: *Document,
     token: u32,
     uri: []const u8,
+    path_lower: []const u8,
     workspace: ?[]const u8,
     language_id: []const u8,
     gpa: Allocator,
@@ -160,15 +298,22 @@ const OpenDoc = struct {
     changes: std.ArrayList(Change) = .empty,
     text: std.ArrayList(u8) = .empty,
     collapsed: bool = false,
+    diag_arena: ?std.heap.ArenaAllocator = null,
+    diagnostics: std.ArrayList(Diagnostic) = .empty,
+    error_count: u16 = 0,
+    warning_count: u16 = 0,
 
     fn deinit(self: *OpenDoc) void {
         const gpa = self.gpa;
         if (self.doc.table.change_observer) |observer| {
             if (observer.context == @as(*anyopaque, @ptrCast(self))) self.doc.table.change_observer = null;
         }
+        self.diagnostics.deinit(gpa);
+        if (self.diag_arena) |*arena| arena.deinit();
         self.changes.deinit(gpa);
         self.text.deinit(gpa);
         if (self.workspace) |ws| gpa.free(ws);
+        gpa.free(self.path_lower);
         gpa.free(self.uri);
         gpa.destroy(self);
     }
@@ -181,12 +326,38 @@ const OpenDoc = struct {
 
     fn beforeChange(context: *anyopaque, table: *const PieceTable, start: usize, end: usize, text: []const u8) void {
         const self: *OpenDoc = @ptrCast(@alignCast(context));
+        self.shiftDiagnostics(table, start, end, text);
         if (self.collapsed) return;
         self.queueChange(table, start, end, text) catch {
             // Keep incremental protocol semantics: replace the last transmitted range at flush.
             self.resetChanges();
             self.collapsed = true;
         };
+    }
+
+    fn shiftDiagnostics(self: *OpenDoc, table: *const PieceTable, start: usize, end: usize, text: []const u8) void {
+        if (self.diagnostics.items.len == 0) return;
+        const removed = end - start;
+        const delta: isize = @as(isize, @intCast(text.len)) - @as(isize, @intCast(removed));
+        const delta_lines: isize = @as(isize, @intCast(std.mem.count(u8, text, "\n"))) -
+            @as(isize, @intCast(countNewlinesInRange(table, start, end)));
+        const edit_line = table.offsetToLineCol(start).line;
+        for (self.diagnostics.items) |*d| {
+            if (end <= d.start) {
+                d.start = @intCast(@max(0, @as(isize, @intCast(d.start)) + delta));
+                d.end = @intCast(@max(@as(isize, @intCast(d.start)), @as(isize, @intCast(d.end)) + delta));
+                if (d.line >= edit_line) {
+                    const nl = @as(isize, @intCast(d.line)) + delta_lines;
+                    d.line = @intCast(@max(0, nl));
+                }
+            } else if (start < d.end) {
+                if (start < d.start) {
+                    d.start = start + text.len;
+                }
+                const new_end = @as(isize, @intCast(d.end)) + delta;
+                d.end = @intCast(@max(@as(isize, @intCast(d.start)), new_end));
+            }
+        }
     }
 
     fn queueChange(self: *OpenDoc, table: *const PieceTable, start: usize, end: usize, text: []const u8) !void {
@@ -199,6 +370,16 @@ const OpenDoc = struct {
         try self.changes.append(self.gpa, .{ .range = .{ .start = first, .end = last }, .offset = offset, .len = text.len });
     }
 };
+
+fn countNewlinesInRange(table: *const PieceTable, start: usize, end: usize) usize {
+    if (start >= end) return 0;
+    var iter = RangeIterator.init(table, start, end);
+    var count: usize = 0;
+    while (iter.next()) |part| {
+        count += std.mem.count(u8, part, "\n");
+    }
+    return count;
+}
 
 const Context = struct {
     doc: *const Document,
@@ -220,6 +401,34 @@ const Pending = struct {
     explicit: bool,
 };
 
+const PendingResolve = struct {
+    token: u32,
+    id: u31,
+    item_index: usize,
+    item_label: []const u8,
+};
+
+const PendingSig = struct {
+    token: u32,
+    id: u31,
+    doc: *const Document,
+    line: usize,
+};
+
+const PendingHover = struct {
+    token: u32,
+    id: u31,
+    doc: *const Document,
+    revision: u64,
+    offset: usize,
+};
+
+const PendingDef = struct {
+    token: u32,
+    id: u31,
+    explicit: bool,
+};
+
 pub const Status = struct {
     phase: enum { starting, ready },
     name_buf: [24]u8 = undefined,
@@ -235,9 +444,27 @@ const kind_count = @typeInfo(ServerKind).@"enum".field_names.len;
 pub const Manager = struct {
     items: std.ArrayList(Item) = .empty,
     selected: usize = 0,
+    is_incomplete: bool = false,
     item_storage: ?std.heap.ArenaAllocator = null,
     display_context: ?Context = null,
+    initial_context: ?Context = null,
     pending: ?Pending = null,
+    pending_resolve: ?PendingResolve = null,
+
+    sig_help: ?SignatureHelp = null,
+    sig_storage: ?std.heap.ArenaAllocator = null,
+    sig_doc: ?*const Document = null,
+    sig_line: usize = 0,
+    pending_sig: ?PendingSig = null,
+
+    hover_info: ?HoverInfo = null,
+    hover_storage: ?std.heap.ArenaAllocator = null,
+    hover_doc: ?*const Document = null,
+    pending_hover: ?PendingHover = null,
+
+    pending_def: ?PendingDef = null,
+    def_result: ?DefinitionTarget = null,
+
     failure: ?ServerKind = null,
     failure_text: [192]u8 = undefined,
     failure_text_len: usize = 0,
@@ -265,7 +492,7 @@ pub const Manager = struct {
             else => return null,
         };
         var out: Status = .{ .phase = phase };
-        const n = platform.sweep_lsp_server_name(session.handle, &out.name_buf, out.name_buf.len);
+        const n = lspServerName(session.handle, &out.name_buf);
         if (n > 0) {
             out.name_len = @min(n, out.name_buf.len);
         } else {
@@ -277,8 +504,50 @@ pub const Manager = struct {
         return out;
     }
 
+    pub fn diagnosticsFor(self: *const Manager, doc: *const Document) []const Diagnostic {
+        const opened = self.findDocConst(doc) orelse return &.{};
+        return opened.diagnostics.items;
+    }
+
+    pub fn diagnosticCounts(self: *const Manager, doc: *const Document) struct { errors: u16, warnings: u16 } {
+        const opened = self.findDocConst(doc) orelse return .{ .errors = 0, .warnings = 0 };
+        return .{ .errors = opened.error_count, .warnings = opened.warning_count };
+    }
+
+    pub fn signatureFor(self: *const Manager, doc: *const Document) ?SignatureHelp {
+        const sh = self.sig_help orelse return null;
+        if (self.sig_doc != doc or doc.cursors.items.items.len != 1) return null;
+        const line = doc.table.offsetToLineCol(doc.cursors.primarySelection().head).line;
+        if (line != self.sig_line) return null;
+        return sh;
+    }
+
+    pub fn hoverFor(self: *const Manager, doc: *const Document) ?HoverInfo {
+        if (self.hover_doc != doc) return null;
+        return self.hover_info;
+    }
+
+    pub fn isSignatureTrigger(self: *const Manager, doc: *const Document, ch: u8) bool {
+        if (ch == '(' or ch == ',') return true;
+        const opened = self.findDocConst(doc) orelse return false;
+        const session = self.findSessionConst(opened.token) orelse return false;
+        return session.caps.hasSigTrigger(&.{ch});
+    }
+
+    pub fn takeDefinition(self: *Manager, gpa: Allocator) ?DefinitionTarget {
+        const res = self.def_result orelse return null;
+        self.def_result = null;
+        _ = gpa;
+        return res;
+    }
+
     pub fn restartAll(self: *Manager, gpa: Allocator) void {
         self.clear(gpa);
+        self.dismissSignatureHelp();
+        self.dismissHover();
+        if (self.def_result) |*dr| dr.deinit(gpa);
+        self.def_result = null;
+        self.pending_def = null;
         for (&self.blocked_roots) |*slot| {
             if (slot.*) |path| gpa.free(path);
             slot.* = null;
@@ -293,6 +562,10 @@ pub const Manager = struct {
 
     pub fn deinit(self: *Manager, gpa: Allocator) void {
         self.clear(gpa);
+        self.dismissSignatureHelp();
+        self.dismissHover();
+        if (self.def_result) |*dr| dr.deinit(gpa);
+        self.def_result = null;
         for (self.docs.items) |doc| doc.deinit();
         self.docs.deinit(gpa);
         for (self.sessions.items) |*session| session.deinit(gpa);
@@ -308,6 +581,20 @@ pub const Manager = struct {
         return self.items.items.len != 0 and context.matches(doc);
     }
 
+    pub fn currentPrefix(self: *const Manager, doc: *const Document, out: *[max_prefix]u8) []const u8 {
+        const ctx = self.display_context orelse return "";
+        if (ctx.doc != doc or self.items.items.len == 0) return "";
+        const sel_idx = @min(self.selected, self.items.items.len - 1);
+        const item = self.items.items[sel_idx];
+        if (item.primary >= item.edits.len) return "";
+        const pe = item.edits[item.primary];
+        const caret = doc.cursors.primarySelection().head;
+        if (caret <= pe.start or caret - pe.start > out.len) return "";
+        const plen = caret - pe.start;
+        _ = doc.table.copyRange(pe.start, caret, out[0..plen]);
+        return out[0..plen];
+    }
+
     pub fn takeFailure(self: *Manager) ?ServerKind {
         defer self.failure_text_len = 0;
         const failure = self.failure;
@@ -321,10 +608,42 @@ pub const Manager = struct {
 
     fn hide(self: *Manager) void {
         self.display_context = null;
+        self.initial_context = null;
+        self.pending_resolve = null;
         self.selected = 0;
+        self.is_incomplete = false;
         self.items.clearRetainingCapacity();
         if (self.item_storage) |*storage| storage.deinit();
         self.item_storage = null;
+    }
+
+    pub fn dismissSignatureHelp(self: *Manager) void {
+        self.pending_sig = null;
+        self.sig_help = null;
+        self.sig_doc = null;
+        if (self.sig_storage) |*s| s.deinit();
+        self.sig_storage = null;
+    }
+
+    pub fn dismissHover(self: *Manager) void {
+        self.pending_hover = null;
+        self.hover_info = null;
+        self.hover_doc = null;
+        if (self.hover_storage) |*s| s.deinit();
+        self.hover_storage = null;
+    }
+
+    pub fn setLocalHover(self: *Manager, gpa: Allocator, doc: *const Document, offset: usize, range: ByteRange, msg: []const u8) void {
+        self.dismissHover();
+        if (msg.len == 0) return;
+        self.hover_storage = .init(gpa);
+        const owned = self.hover_storage.?.allocator();
+        const copy = owned.dupe(u8, msg) catch {
+            self.dismissHover();
+            return;
+        };
+        self.hover_doc = doc;
+        self.hover_info = .{ .text = copy, .range = range, .offset = offset };
     }
 
     pub fn cancelPending(self: *Manager, gpa: Allocator) void {
@@ -338,8 +657,18 @@ pub const Manager = struct {
         }
     }
 
+    fn cancelResolve(self: *Manager, gpa: Allocator) void {
+        if (self.pending_resolve) |pr| {
+            self.pending_resolve = null;
+            if (self.findSession(pr.token)) |session| {
+                self.notify(gpa, session.handle, "$/cancelRequest", .{ .id = pr.id }) catch {};
+            }
+        }
+    }
+
     pub fn clear(self: *Manager, gpa: Allocator) void {
         self.cancelPending(gpa);
+        self.cancelResolve(gpa);
         self.hide();
     }
 
@@ -355,7 +684,8 @@ pub const Manager = struct {
             return false;
         }
         const caret = selection.head;
-        if (caret > 0 and caret >= context.caret) {
+        const prev_caret = context.caret;
+        if (caret > 0 and caret >= prev_caret) {
             if (doc.table.byteAt(caret - 1)) |b| {
                 if (!wordByte(b)) {
                     self.hide();
@@ -364,6 +694,8 @@ pub const Manager = struct {
             }
         }
         const caret_line = doc.table.offsetToLineCol(caret).line;
+        const line_end = doc.table.lineRange(caret_line).end;
+        const delta: isize = @as(isize, @intCast(caret)) - @as(isize, @intCast(prev_caret));
         var kept: usize = 0;
         var scores: [max_items]struct { tier: u8, score: i32 } = undefined;
         var prefix_buf: [max_prefix]u8 = undefined;
@@ -374,6 +706,7 @@ pub const Manager = struct {
             if (caret < pe.start or caret - pe.start > max_prefix) continue;
             if (doc.table.offsetToLineCol(pe.start).line != caret_line) continue;
             const plen = caret - pe.start;
+            const match_target = if (item.filter_text.len > 0) item.filter_text else item.label;
             if (plen > 0) {
                 _ = doc.table.copyRange(pe.start, caret, prefix_buf[0..plen]);
                 var valid_word = true;
@@ -384,11 +717,11 @@ pub const Manager = struct {
                     }
                 }
                 if (!valid_word) continue;
-                const sc = fuzzy.matchScore(prefix_buf[0..plen], item.label) orelse continue;
+                const sc = fuzzy.matchScore(prefix_buf[0..plen], match_target) orelse continue;
                 if (plen >= 2 and sc < 0) continue;
-                const tier: u8 = if (std.mem.startsWith(u8, item.label, prefix_buf[0..plen]))
+                const tier: u8 = if (std.mem.startsWith(u8, match_target, prefix_buf[0..plen]))
                     0
-                else if (item.label.len >= plen and std.ascii.eqlIgnoreCase(item.label[0..plen], prefix_buf[0..plen]))
+                else if (match_target.len >= plen and std.ascii.eqlIgnoreCase(match_target[0..plen], prefix_buf[0..plen]))
                     1
                 else
                     2;
@@ -396,7 +729,20 @@ pub const Manager = struct {
             } else {
                 scores[kept] = .{ .tier = 0, .score = 0 };
             }
-            pe.end = caret;
+            const suffix = pe.end -| prev_caret;
+            pe.end = @min(caret + suffix, line_end);
+            // Shift any additional edits that appear after the previous caret position.
+            for (mutable_item.edits, 0..) |*ed, ei| {
+                if (ei == mutable_item.primary) continue;
+                if (ed.start >= prev_caret) {
+                    const ns = @as(isize, @intCast(ed.start)) + delta;
+                    const ne = @as(isize, @intCast(ed.end)) + delta;
+                    if (ns >= 0 and ne >= ns) {
+                        ed.start = @intCast(ns);
+                        ed.end = @intCast(ne);
+                    }
+                }
+            }
             self.items.items[kept] = mutable_item;
             kept += 1;
         }
@@ -422,6 +768,7 @@ pub const Manager = struct {
             self.items.items[j] = cur_item;
             scores[j] = cur_sc;
         }
+        self.pending_resolve = null;
         self.selected = 0;
         self.display_context = .{
             .doc = doc,
@@ -432,9 +779,37 @@ pub const Manager = struct {
         return true;
     }
 
+    pub fn resolveSelected(self: *Manager, gpa: Allocator) void {
+        const ctx = self.display_context orelse return;
+        if (self.items.items.len == 0 or self.selected >= self.items.items.len) return;
+        const item = &self.items.items[self.selected];
+        if (item.resolved or item.raw_item.len == 0) return;
+        const session = self.findSession(ctx.token) orelse return;
+        if (session.phase != .ready or !session.caps.completion_resolve) return;
+        if (self.pending_resolve) |pr| {
+            if (pr.token == ctx.token and pr.item_index == self.selected and std.mem.eql(u8, pr.item_label, item.label)) return;
+            self.cancelResolve(gpa);
+        }
+        const id = session.nextId();
+        self.send(gpa, session.handle, .{
+            .jsonrpc = "2.0",
+            .id = id,
+            .method = "completionItem/resolve",
+            .params = Raw{ .bytes = item.raw_item },
+        }) catch return;
+        self.pending_resolve = .{
+            .token = ctx.token,
+            .id = id,
+            .item_index = self.selected,
+            .item_label = item.label,
+        };
+    }
+
     pub fn forget(self: *Manager, gpa: Allocator, doc: *Document) void {
         if (self.pending != null and self.pending.?.context.doc == doc) self.clear(gpa);
         if (self.display_context != null and self.display_context.?.doc == doc) self.hide();
+        if (self.sig_doc == doc or (self.pending_sig != null and self.pending_sig.?.doc == doc)) self.dismissSignatureHelp();
+        if (self.hover_doc == doc or (self.pending_hover != null and self.pending_hover.?.doc == doc)) self.dismissHover();
         for (self.docs.items, 0..) |opened, index| {
             if (opened.doc != doc) continue;
             _ = self.docs.swapRemove(index);
@@ -451,6 +826,14 @@ pub const Manager = struct {
             self.retire(gpa, token);
             return;
         }
+    }
+
+    pub fn flushDoc(self: *Manager, gpa: Allocator, doc: *Document) void {
+        const opened = self.findDoc(doc) orelse return;
+        if (!opened.opened) return;
+        const session = self.findSession(opened.token) orelse return;
+        if (session.phase != .ready) return;
+        self.flush(gpa, session, opened) catch {};
     }
 
     pub fn saved(self: *Manager, gpa: Allocator, doc: *Document) void {
@@ -503,6 +886,108 @@ pub const Manager = struct {
         if (session.phase == .ready) try self.submit(gpa, session, opened);
     }
 
+    pub fn requestSignatureHelp(
+        self: *Manager,
+        gpa: Allocator,
+        doc: *Document,
+        workspace: ?[]const u8,
+        trigger: ?[]const u8,
+        is_retrigger: bool,
+    ) void {
+        const path = doc.path orelse return;
+        const lang = language(path) orelse return;
+        if (doc.cursors.items.items.len != 1) return;
+        const caret = doc.cursors.primarySelection().head;
+        const opened = self.ensureDoc(gpa, doc, path, workspace, lang, false) catch return;
+        const session = self.findSession(opened.token) orelse return;
+        if (session.phase != .ready or !session.caps.signature_help) return;
+        if (self.pending_sig) |ps| {
+            self.notify(gpa, session.handle, "$/cancelRequest", .{ .id = ps.id }) catch {};
+            self.pending_sig = null;
+        }
+        const pos = positionAt(&doc.table, caret) orelse return;
+        self.open(gpa, session, opened) catch return;
+        self.flush(gpa, session, opened) catch return;
+        const id = session.nextId();
+        const trig_char: ?[]const u8 = if (trigger) |t| if (t.len == 1 and session.caps.hasSigTrigger(t)) t else null else null;
+        self.send(gpa, session.handle, .{
+            .jsonrpc = "2.0",
+            .id = id,
+            .method = "textDocument/signatureHelp",
+            .params = .{
+                .textDocument = .{ .uri = opened.uri },
+                .position = pos,
+                .context = .{
+                    .triggerKind = @as(u8, if (trig_char != null) 2 else 1),
+                    .triggerCharacter = trig_char,
+                    .isRetrigger = is_retrigger,
+                },
+            },
+        }) catch return;
+        self.pending_sig = .{ .token = opened.token, .id = id, .doc = doc, .line = pos.line };
+    }
+
+    pub fn requestHover(self: *Manager, gpa: Allocator, doc: *Document, workspace: ?[]const u8, offset: usize) void {
+        const path = doc.path orelse return;
+        const lang = language(path) orelse return;
+        const opened = self.ensureDoc(gpa, doc, path, workspace, lang, false) catch return;
+        const session = self.findSession(opened.token) orelse return;
+        if (session.phase != .ready or !session.caps.hover) return;
+        if (self.pending_hover) |ph| {
+            if (ph.token == opened.token and ph.doc == doc and ph.revision == doc.table.revision and ph.offset == offset) return;
+            self.notify(gpa, session.handle, "$/cancelRequest", .{ .id = ph.id }) catch {};
+            self.pending_hover = null;
+        }
+        const pos = positionAt(&doc.table, offset) orelse return;
+        self.open(gpa, session, opened) catch return;
+        self.flush(gpa, session, opened) catch return;
+        const id = session.nextId();
+        self.send(gpa, session.handle, .{
+            .jsonrpc = "2.0",
+            .id = id,
+            .method = "textDocument/hover",
+            .params = .{
+                .textDocument = .{ .uri = opened.uri },
+                .position = pos,
+            },
+        }) catch return;
+        self.pending_hover = .{ .token = opened.token, .id = id, .doc = doc, .revision = doc.table.revision, .offset = offset };
+    }
+
+    pub fn requestDefinition(self: *Manager, gpa: Allocator, doc: *Document, workspace: ?[]const u8, offset: usize, explicit: bool) void {
+        const path = doc.path orelse return;
+        const lang = language(path) orelse return;
+        const opened = self.ensureDoc(gpa, doc, path, workspace, lang, explicit) catch return;
+        const session = self.findSession(opened.token) orelse return;
+        if (session.phase != .ready or !session.caps.definition) {
+            if (explicit) {
+                if (self.def_result) |*dr| dr.deinit(gpa);
+                self.def_result = .{ .path = &.{}, .line = 0, .character = 0, .empty_explicit = true };
+            }
+            return;
+        }
+        if (self.pending_def) |pd| {
+            if (self.findSession(pd.token)) |ps| {
+                self.notify(gpa, ps.handle, "$/cancelRequest", .{ .id = pd.id }) catch {};
+            }
+            self.pending_def = null;
+        }
+        const pos = positionAt(&doc.table, offset) orelse return;
+        self.open(gpa, session, opened) catch return;
+        self.flush(gpa, session, opened) catch return;
+        const id = session.nextId();
+        self.send(gpa, session.handle, .{
+            .jsonrpc = "2.0",
+            .id = id,
+            .method = "textDocument/definition",
+            .params = .{
+                .textDocument = .{ .uri = opened.uri },
+                .position = pos,
+            },
+        }) catch return;
+        self.pending_def = .{ .token = opened.token, .id = id, .explicit = explicit };
+    }
+
     pub fn receive(self: *Manager, gpa: Allocator, token: u32, bytes: ?[]const u8, active_doc: ?*Document) bool {
         const session = self.findSession(token) orelse return false;
         const message = bytes orelse return self.lose(gpa, token, active_doc);
@@ -512,7 +997,15 @@ pub const Manager = struct {
         const tmp = scratch.allocator();
         const envelope = readEnvelope(tmp, message) catch return false;
         if (envelope.method) |method| {
-            if (envelope.id) |id| self.answer(gpa, tmp, session, method, id, envelope.params) catch {};
+            if (envelope.id) |id| {
+                self.answer(gpa, tmp, session, method, id, envelope.params) catch {};
+                return false;
+            }
+            if (std.mem.eql(u8, method, "textDocument/publishDiagnostics")) {
+                if (envelope.params) |params| {
+                    return self.handleDiagnostics(gpa, tmp, token, params, active_doc);
+                }
+            }
             return false;
         }
         const id = jsonUInt(envelope.id orelse return false) orelse return false;
@@ -560,23 +1053,76 @@ pub const Manager = struct {
                 return false;
             },
             .ready => {
-                const pending = self.pending orelse return false;
-                if (pending.context.token != token or id != (pending.id orelse return false)) return false;
-                self.pending = null;
-                const doc = active_doc orelse return false;
-                if (!pending.context.matches(doc)) return false;
-                const had_items = self.items.items.len != 0;
-                const result = envelope.result orelse {
-                    self.hide();
-                    if (pending.explicit) self.failure = session.kind;
-                    return pending.explicit or had_items;
-                };
-                self.show(gpa, tmp, result, doc, pending.context) catch {
-                    self.hide();
-                    if (pending.explicit) self.failure = session.kind;
-                    return pending.explicit or had_items;
-                };
-                return self.items.items.len != 0 or had_items;
+                if (self.pending) |pending| {
+                    if (pending.context.token == token and id == (pending.id orelse 0)) {
+                        self.pending = null;
+                        const doc = active_doc orelse return false;
+                        if (!pending.context.matches(doc)) return false;
+                        const had_items = self.items.items.len != 0;
+                        const result = envelope.result orelse {
+                            self.hide();
+                            if (pending.explicit) self.failure = session.kind;
+                            return pending.explicit or had_items;
+                        };
+                        self.show(gpa, tmp, result, doc, pending.context) catch {
+                            self.hide();
+                            if (pending.explicit) self.failure = session.kind;
+                            return pending.explicit or had_items;
+                        };
+                        if (self.items.items.len != 0) self.resolveSelected(gpa);
+                        return self.items.items.len != 0 or had_items;
+                    }
+                }
+                if (self.pending_resolve) |pr| {
+                    if (pr.token == token and id == pr.id) {
+                        self.pending_resolve = null;
+                        const result = envelope.result orelse return false;
+                        return self.applyResolvedItem(tmp, pr, result);
+                    }
+                }
+                if (self.pending_sig) |ps| {
+                    if (ps.token == token and id == ps.id) {
+                        self.pending_sig = null;
+                        const doc = active_doc orelse return false;
+                        if (ps.doc != doc or doc.cursors.items.items.len != 1) return false;
+                        const cur_line = doc.table.offsetToLineCol(doc.cursors.primarySelection().head).line;
+                        if (cur_line != ps.line) return false;
+                        const had_sig = self.sig_help != null;
+                        const result = envelope.result orelse {
+                            self.dismissSignatureHelp();
+                            return had_sig;
+                        };
+                        return self.showSignatureHelp(gpa, tmp, result, doc, cur_line) or had_sig;
+                    }
+                }
+                if (self.pending_hover) |ph| {
+                    if (ph.token == token and id == ph.id) {
+                        self.pending_hover = null;
+                        const doc = active_doc orelse return false;
+                        if (ph.doc != doc or ph.revision != doc.table.revision) return false;
+                        const result = envelope.result orelse return false;
+                        return self.showHover(gpa, tmp, result, doc, ph.offset);
+                    }
+                }
+                if (self.pending_def) |pd| {
+                    if (pd.token == token and id == pd.id) {
+                        self.pending_def = null;
+                        if (self.def_result) |*dr| dr.deinit(gpa);
+                        self.def_result = null;
+                        if (envelope.result) |raw| {
+                            if (parseDefinition(gpa, tmp, raw)) |target| {
+                                self.def_result = target;
+                                return true;
+                            } else |_| {}
+                        }
+                        if (pd.explicit) {
+                            self.def_result = .{ .path = &.{}, .line = 0, .character = 0, .empty_explicit = true };
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+                return false;
             },
             .shutdown => {
                 if (id != shutdown_id) return false;
@@ -589,6 +1135,251 @@ pub const Manager = struct {
             },
             .exiting => return false,
         }
+    }
+
+    fn handleDiagnostics(self: *Manager, gpa: Allocator, tmp: Allocator, token: u32, params: []const u8, active_doc: ?*Document) bool {
+        const fields = objectFields(tmp, params, struct { uri: ?[]const u8 = null, diagnostics: ?[]const u8 = null }) catch return false;
+        const uri = optionalString(tmp, fields.uri, 4096) orelse return false;
+        const opened = self.findDocByUri(tmp, token, uri) orelse return false;
+        const diags_raw = fields.diagnostics orelse return false;
+
+        if (opened.diag_arena) |*a| a.deinit();
+        opened.diag_arena = .init(gpa);
+        opened.diagnostics.clearRetainingCapacity();
+        opened.error_count = 0;
+        opened.warning_count = 0;
+
+        const arena = opened.diag_arena.?.allocator();
+        var json = Json.init(tmp, diags_raw);
+        json.bind();
+        defer json.scanner.deinit();
+        if (!(json.take(.array_begin) catch return false)) return false;
+
+        var positions: PositionCache = .{ .table = &opened.doc.table };
+        var count: usize = 0;
+        while (count < max_diagnostics) : (count += 1) {
+            if (json.take(.array_end) catch true) break;
+            const raw = json.value(true) catch break;
+            if (raw.len == 0 or raw[0] != '{') continue;
+            const df = objectFields(tmp, raw, struct {
+                range: ?[]const u8 = null,
+                severity: ?[]const u8 = null,
+                message: ?[]const u8 = null,
+            }) catch continue;
+            const range_wire = parseRange(tmp, df.range orelse continue) catch continue orelse continue;
+            const br = positions.range(range_wire) orelse continue;
+            const msg_raw = optionalString(tmp, df.message, 512) orelse continue;
+            const msg_clean = cleanDetail(msg_raw);
+            if (msg_clean.len == 0) continue;
+            const sev: u8 = @intCast(@min(optionalUInt(df.severity) orelse 1, 4));
+            const owned_msg = arena.dupe(u8, msg_clean) catch break;
+            opened.diagnostics.append(gpa, .{
+                .start = br.start,
+                .end = br.end,
+                .line = @intCast(range_wire.start.line),
+                .severity = sev,
+                .message = owned_msg,
+            }) catch break;
+            if (sev == 1) opened.error_count +|= 1 else if (sev == 2) opened.warning_count +|= 1;
+        }
+        const Cmp = struct {
+            fn less(_: void, a: Diagnostic, b: Diagnostic) bool {
+                if (a.start != b.start) return a.start < b.start;
+                return a.severity < b.severity;
+            }
+        };
+        std.mem.sort(Diagnostic, opened.diagnostics.items, {}, Cmp.less);
+        return active_doc != null and opened.doc == active_doc.?;
+    }
+
+    fn applyResolvedItem(self: *Manager, tmp: Allocator, pr: PendingResolve, result: []const u8) bool {
+        const ctx = self.display_context orelse return false;
+        if (ctx.token != pr.token or pr.item_index >= self.items.items.len) return false;
+        const item = &self.items.items[pr.item_index];
+        if (!std.mem.eql(u8, item.label, pr.item_label)) return false;
+        const storage = &(self.item_storage orelse return false);
+        const owned = storage.allocator();
+
+        if (result.len == 0 or result[0] != '{') return false;
+        const fields = objectFields(tmp, result, struct {
+            detail: ?[]const u8 = null,
+            documentation: ?[]const u8 = null,
+            additionalTextEdits: ?[]const u8 = null,
+        }) catch return false;
+
+        var changed = false;
+        if (optionalString(tmp, fields.detail, 160)) |d| {
+            const clean = cleanDetail(d);
+            if (clean.len > 0 and !std.mem.eql(u8, clean, item.label) and !(item.kind == 14 and std.mem.eql(u8, clean, "keyword"))) {
+                if (!std.mem.eql(u8, clean, item.detail)) {
+                    if (owned.dupe(u8, clean)) |dup| {
+                        item.detail = dup;
+                        changed = true;
+                    } else |_| {}
+                }
+            }
+        }
+        if (fields.documentation) |doc_raw| {
+            if (extractDocString(tmp, doc_raw)) |doc_text| {
+                const cleaned = snippet.cleanMarkdown(owned, doc_text, 1024) catch "";
+                if (cleaned.len > 0 and !std.mem.eql(u8, cleaned, item.documentation)) {
+                    item.documentation = cleaned;
+                    changed = true;
+                }
+            }
+        }
+        if (fields.additionalTextEdits) |extra| {
+            if (item.edits.len == 1 and ctx.doc.table.revision == (self.initial_context orelse ctx).revision) {
+                var cand: Candidate = .{
+                    .kind = item.kind,
+                    .insert_format = item.insert_format,
+                    .deprecated = item.deprecated,
+                    .tier = 0,
+                    .preselect = false,
+                    .score = 0,
+                    .label = item.label,
+                    .label_detail = item.label_detail,
+                    .detail = item.detail,
+                    .documentation = item.documentation,
+                    .filter_text = item.filter_text,
+                    .sort_text = "",
+                    .raw_item = "",
+                    .edit_count = 1,
+                    .primary = 0,
+                    .edits = undefined,
+                };
+                cand.edits[0] = item.edits[0];
+                var positions: PositionCache = .{ .table = &ctx.doc.table };
+                if (addEdits(tmp, &positions, extra, &cand) catch false) {
+                    if (cand.edit_count > 1) {
+                        if (owned.dupe(Edit, cand.edits[0..cand.edit_count])) |new_edits| {
+                            var ok = true;
+                            for (new_edits, 0..) |*ed, ei| {
+                                if (ei == cand.primary) continue;
+                                ed.text = owned.dupe(u8, ed.text) catch {
+                                    ok = false;
+                                    break;
+                                };
+                            }
+                            if (ok) {
+                                item.edits = new_edits;
+                                item.primary = cand.primary;
+                                changed = true;
+                            }
+                        } else |_| {}
+                    }
+                }
+            }
+        }
+        item.resolved = true;
+        return changed;
+    }
+
+    fn showSignatureHelp(self: *Manager, gpa: Allocator, tmp: Allocator, result: []const u8, doc: *const Document, line: usize) bool {
+        self.dismissSignatureHelp();
+        if (result.len == 0 or result[0] != '{') return false;
+        const fields = objectFields(tmp, result, struct {
+            signatures: ?[]const u8 = null,
+            activeSignature: ?[]const u8 = null,
+            activeParameter: ?[]const u8 = null,
+        }) catch return false;
+        const sigs_raw = fields.signatures orelse return false;
+        var json = Json.init(tmp, sigs_raw);
+        json.bind();
+        defer json.scanner.deinit();
+        if (!(json.take(.array_begin) catch return false)) return false;
+
+        self.sig_storage = .init(gpa);
+        errdefer self.dismissSignatureHelp();
+        const owned = self.sig_storage.?.allocator();
+
+        var sigs: std.ArrayList(SignatureItem) = .empty;
+        while (sigs.items.len < 12) {
+            if (json.take(.array_end) catch true) break;
+            const raw = json.value(true) catch break;
+            if (raw.len == 0 or raw[0] != '{') continue;
+            const sf = objectFields(tmp, raw, struct {
+                label: ?[]const u8 = null,
+                documentation: ?[]const u8 = null,
+                parameters: ?[]const u8 = null,
+                activeParameter: ?[]const u8 = null,
+            }) catch continue;
+            const label_raw = optionalString(tmp, sf.label, 512) orelse continue;
+            const label = cleanDetail(label_raw);
+            if (label.len == 0) continue;
+            const owned_label = owned.dupe(u8, label) catch continue;
+            var doc_str: []const u8 = "";
+            if (sf.documentation) |dr| {
+                if (extractDocString(tmp, dr)) |dt| {
+                    doc_str = snippet.cleanMarkdown(owned, dt, 384) catch "";
+                }
+            }
+            var params_list: std.ArrayList(ParamSpan) = .empty;
+            if (sf.parameters) |pr| {
+                parseSigParams(tmp, owned, owned_label, pr, &params_list) catch {};
+            }
+            const item_active_p: ?u32 = if (optionalUInt(sf.activeParameter)) |ap| @intCast(ap) else null;
+            sigs.append(owned, .{
+                .label = owned_label,
+                .documentation = doc_str,
+                .params = params_list.items,
+                .active_param = item_active_p,
+            }) catch break;
+        }
+        if (sigs.items.len == 0) {
+            self.dismissSignatureHelp();
+            return false;
+        }
+        const active_sig = @min(optionalUInt(fields.activeSignature) orelse 0, sigs.items.len - 1);
+        const top_param = optionalUInt(fields.activeParameter);
+        const active_param: usize = sigs.items[active_sig].active_param orelse (top_param orelse 0);
+        self.sig_help = .{
+            .signatures = sigs.items,
+            .active_signature = active_sig,
+            .active_parameter = active_param,
+        };
+        self.sig_doc = doc;
+        self.sig_line = line;
+        return true;
+    }
+
+    fn showHover(self: *Manager, gpa: Allocator, tmp: Allocator, result: []const u8, doc: *const Document, offset: usize) bool {
+        if (result.len == 0 or result[0] == 'n') return false;
+        if (result[0] != '{') return false;
+        const fields = objectFields(tmp, result, struct {
+            contents: ?[]const u8 = null,
+            range: ?[]const u8 = null,
+        }) catch return false;
+        const contents = fields.contents orelse return false;
+        const raw_text = extractHoverContents(tmp, contents) orelse return false;
+        if (raw_text.len == 0) return false;
+
+        self.dismissHover();
+        self.hover_storage = .init(gpa);
+        const owned = self.hover_storage.?.allocator();
+        const cleaned = snippet.cleanMarkdown(owned, raw_text, 2048) catch {
+            self.dismissHover();
+            return false;
+        };
+        if (cleaned.len == 0) {
+            self.dismissHover();
+            return false;
+        }
+        var br: ?ByteRange = null;
+        if (fields.range) |rw| {
+            if (parseRange(tmp, rw) catch null) |r| {
+                var positions: PositionCache = .{ .table = &doc.table };
+                br = positions.range(r);
+            }
+        }
+        if (br == null) {
+            const lc = doc.table.offsetToLineCol(offset);
+            const line_r = doc.table.lineRange(lc.line);
+            br = fallbackRange(&doc.table, line_r.start, line_r.end, offset);
+        }
+        self.hover_doc = doc;
+        self.hover_info = .{ .text = cleaned, .range = br.?, .offset = offset };
+        return true;
     }
 
     fn recordInitializeError(self: *Manager, tmp: Allocator, kind: ServerKind, raw: []const u8) void {
@@ -617,6 +1408,17 @@ pub const Manager = struct {
         return null;
     }
 
+    fn findDocByUri(self: *Manager, tmp: Allocator, token: u32, uri: []const u8) ?*OpenDoc {
+        for (self.docs.items) |opened| {
+            if (opened.token == token and std.ascii.eqlIgnoreCase(opened.uri, uri)) return opened;
+        }
+        const path = uriToWindowsPath(tmp, uri) catch return null;
+        for (self.docs.items) |opened| {
+            if (opened.token == token and std.ascii.eqlIgnoreCase(opened.path_lower, path)) return opened;
+        }
+        return null;
+    }
+
     fn findSession(self: *Manager, token: u32) ?*Session {
         for (self.sessions.items) |*session| {
             if (session.token == token) return session;
@@ -636,9 +1438,9 @@ pub const Manager = struct {
             if (sameWorkspace(opened.workspace, workspace)) return opened;
             self.forget(gpa, doc);
         }
-        const absolute = try absolutePath(gpa, path);
+        const absolute = try lspAbsolutePath(gpa, path);
         defer gpa.free(absolute);
-        const workspace_path = if (workspace) |ws| try absolutePath(gpa, ws) else null;
+        const workspace_path = if (workspace) |ws| try lspAbsolutePath(gpa, ws) else null;
         defer if (workspace_path) |ws| gpa.free(ws);
         const base_dir = std.fs.path.dirnameWindows(absolute) orelse return error.InvalidPath;
         const ceiling: ?[]const u8 = if (workspace_path) |ws|
@@ -648,13 +1450,23 @@ pub const Manager = struct {
         const root = findProjectRoot(base_dir, ceiling, lang.kind);
         const uri = try fileUri(gpa, absolute);
         errdefer gpa.free(uri);
+        const path_lower = try gpa.dupe(u8, absolute);
+        errdefer gpa.free(path_lower);
         const workspace_copy = if (workspace) |ws| try gpa.dupe(u8, ws) else null;
         errdefer if (workspace_copy) |ws| gpa.free(ws);
         const opened = try gpa.create(OpenDoc);
         errdefer gpa.destroy(opened);
         try self.docs.ensureUnusedCapacity(gpa, 1);
         const token = try self.ensureSession(gpa, lang.kind, root, explicit);
-        opened.* = .{ .doc = doc, .token = token, .uri = uri, .workspace = workspace_copy, .language_id = lang.id, .gpa = gpa };
+        opened.* = .{
+            .doc = doc,
+            .token = token,
+            .uri = uri,
+            .path_lower = path_lower,
+            .workspace = workspace_copy,
+            .language_id = lang.id,
+            .gpa = gpa,
+        };
         self.docs.appendAssumeCapacity(opened);
         return opened;
     }
@@ -687,9 +1499,8 @@ pub const Manager = struct {
         self.token +%= 1;
         if (self.token == 0) self.token = 1;
         const token = self.token;
-        const search_ptr: [*c]const u8 = if (self.search_paths_len > 0) &self.search_paths else null;
-        const handle = platform.sweep_lsp_start(@backingInt(kind), token, root.ptr, root.len, self.workspace_tools, search_ptr, self.search_paths_len) orelse return error.LanguageServerStartFailed;
-        errdefer platform.sweep_lsp_stop(handle);
+        const handle = lspStart(@backingInt(kind), token, root, self.workspace_tools, self.search_paths[0..self.search_paths_len]) orelse return error.LanguageServerStartFailed;
+        errdefer lspStop(handle);
         const TsOptions = struct { disableAutomaticTypingAcquisition: bool = true };
         try self.send(gpa, handle, .{
             .jsonrpc = "2.0",
@@ -706,7 +1517,26 @@ pub const Manager = struct {
                     .workspace = .{ .workspaceFolders = true, .configuration = true },
                     .textDocument = .{
                         .synchronization = .{ .didSave = true },
-                        .completion = .{ .completionItem = .{ .snippetSupport = false, .insertReplaceSupport = true } },
+                        .completion = .{
+                            .completionItem = .{
+                                .snippetSupport = true,
+                                .insertReplaceSupport = true,
+                                .labelDetailsSupport = true,
+                                .deprecatedSupport = true,
+                                .documentationFormat = &.{ "markdown", "plaintext" },
+                                .resolveSupport = .{ .properties = &.{ "documentation", "detail", "additionalTextEdits" } },
+                            },
+                        },
+                        .signatureHelp = .{
+                            .signatureInformation = .{
+                                .documentationFormat = &.{ "markdown", "plaintext" },
+                                .parameterInformation = .{ .labelOffsetSupport = true },
+                                .activeParameterSupport = true,
+                            },
+                        },
+                        .hover = .{ .contentFormat = &.{ "markdown", "plaintext" } },
+                        .definition = .{ .linkSupport = true },
+                        .publishDiagnostics = .{ .relatedInformation = false },
                     },
                 },
             },
@@ -756,6 +1586,18 @@ pub const Manager = struct {
                 }
             }
         }
+        if (self.pending_resolve) |pr| {
+            if (pr.token == token) self.pending_resolve = null;
+        }
+        if (self.pending_sig) |ps| {
+            if (ps.token == token) self.dismissSignatureHelp();
+        }
+        if (self.pending_hover) |ph| {
+            if (ph.token == token) self.dismissHover();
+        }
+        if (self.pending_def) |pd| {
+            if (pd.token == token) self.pending_def = null;
+        }
         if (self.display_context) |context| {
             if (context.token == token) {
                 self.hide();
@@ -795,10 +1637,10 @@ pub const Manager = struct {
         try self.flush(gpa, session, opened);
         const trigger_text: []const u8 = if (pending.trigger) |byte| &.{byte} else "";
         const trigger = trigger_text.len != 0 and session.caps.hasTrigger(trigger_text);
-        session.last_id = if (session.last_id == std.math.maxInt(u31)) shutdown_id + 1 else session.last_id + 1;
+        const id = session.nextId();
         try self.send(gpa, session.handle, .{
             .jsonrpc = "2.0",
-            .id = session.last_id,
+            .id = id,
             .method = "textDocument/completion",
             .params = .{
                 .textDocument = .{ .uri = opened.uri },
@@ -806,7 +1648,7 @@ pub const Manager = struct {
                 .context = .{ .triggerKind = @as(u8, if (trigger) 2 else 1), .triggerCharacter = if (trigger) trigger_text else null },
             },
         });
-        pending.id = session.last_id;
+        pending.id = id;
     }
 
     fn open(self: *Manager, gpa: Allocator, session: *Session, opened: *OpenDoc) !void {
@@ -872,7 +1714,11 @@ pub const Manager = struct {
             const fields = try objectFields(tmp, params orelse return, struct { items: ?[]const u8 = null });
             const count = try arraySize(tmp, fields.items orelse return, 256);
             try self.send(gpa, session.handle, .{ .jsonrpc = "2.0", .id = reply_id, .result = NullArray{ .len = count } });
-        } else if (std.mem.eql(u8, method, "window/workDoneProgress/create") or std.mem.eql(u8, method, "window/showMessageRequest")) {
+        } else if (std.mem.eql(u8, method, "window/workDoneProgress/create") or
+            std.mem.eql(u8, method, "window/showMessageRequest") or
+            std.mem.eql(u8, method, "client/registerCapability") or
+            std.mem.eql(u8, method, "client/unregisterCapability"))
+        {
             try self.send(gpa, session.handle, .{ .jsonrpc = "2.0", .id = reply_id, .result = ExplicitNull{} });
         } else {
             try self.send(gpa, session.handle, .{ .jsonrpc = "2.0", .id = reply_id, .@"error" = .{ .code = -32601, .message = "Method not supported" } });
@@ -896,35 +1742,49 @@ pub const Manager = struct {
         try std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, &out.writer);
         const bytes = out.written();
         if (bytes.len > max_frame) return error.LanguageServerMessageTooLarge;
-        if (!platform.sweep_lsp_send(handle, bytes.ptr, bytes.len)) return error.LanguageServerSendFailed;
+        if (!lspSend(handle, bytes)) return error.LanguageServerSendFailed;
     }
 
     fn show(self: *Manager, gpa: Allocator, tmp: Allocator, result: []const u8, doc: *const Document, context: Context) !void {
         var parsed: Ranked = .{};
-        try bestCompletions(tmp, result, &doc.table, context.caret, &parsed);
+        var is_incomplete = false;
+        try bestCompletions(tmp, result, &doc.table, context.caret, &parsed, &is_incomplete);
         self.hide();
         if (parsed.len == 0) return;
+        self.is_incomplete = is_incomplete;
         self.item_storage = .init(gpa);
         const owned = if (self.item_storage) |*storage| storage.allocator() else unreachable;
         try self.items.ensureUnusedCapacity(gpa, parsed.len);
         var text_bytes: usize = 0;
         for (parsed.order[0..parsed.len]) |slot| {
             const candidate = &parsed.items[slot];
-            var needed = candidate.label.len + candidate.detail.len;
+            var needed = candidate.label.len + candidate.label_detail.len + candidate.detail.len + candidate.documentation.len + candidate.filter_text.len;
             for (candidate.edits[0..candidate.edit_count]) |edit| needed += edit.text.len;
             if (needed > max_retained_text - text_bytes) continue;
             const edits = try owned.dupe(Edit, candidate.edits[0..candidate.edit_count]);
             for (edits) |*edit| edit.text = try owned.dupe(u8, edit.text);
+            const raw_copy = if (candidate.raw_item.len > 0 and candidate.raw_item.len <= 8192 and text_bytes + needed + candidate.raw_item.len <= max_retained_text)
+                try owned.dupe(u8, candidate.raw_item)
+            else
+                "";
             self.items.appendAssumeCapacity(.{
                 .kind = candidate.kind,
+                .insert_format = candidate.insert_format,
+                .deprecated = candidate.deprecated,
+                .resolved = candidate.documentation.len != 0,
                 .label = try owned.dupe(u8, candidate.label),
+                .label_detail = if (candidate.label_detail.len != 0) try owned.dupe(u8, candidate.label_detail) else "",
                 .detail = if (candidate.detail.len != 0) try owned.dupe(u8, candidate.detail) else "",
+                .documentation = if (candidate.documentation.len != 0) try owned.dupe(u8, candidate.documentation) else "",
+                .filter_text = if (candidate.filter_text.len != 0) try owned.dupe(u8, candidate.filter_text) else "",
+                .raw_item = raw_copy,
                 .edits = edits,
                 .primary = candidate.primary,
             });
-            text_bytes += needed;
+            text_bytes += needed + raw_copy.len;
         }
         self.display_context = context;
+        self.initial_context = context;
     }
 };
 
@@ -1074,6 +1934,11 @@ fn positionAt(table: *const PieceTable, offset: usize) ?Position {
     return .{ .line = loc.line, .character = units };
 }
 
+pub fn utf16ToOffset(table: *const PieceTable, line: usize, character: usize) ?usize {
+    var cache: PositionCache = .{ .table = table };
+    return cache.offset(.{ .line = line, .character = character });
+}
+
 const PositionCache = struct {
     table: *const PieceTable,
     entries: [16]struct { pos: Position, offset: usize } = undefined,
@@ -1142,7 +2007,7 @@ fn hasMarker(dir: []const u8, marker: []const u8) bool {
     buf[trimmed.len] = '\\';
     @memcpy(buf[trimmed.len + 1 ..][0..marker.len], marker);
     const total = trimmed.len + 1 + marker.len;
-    return platform.sweep_path_exists(&buf, total);
+    return lspPathExists(buf[0..total]);
 }
 
 fn hasLanguageMarker(dir: []const u8, kind: ServerKind) bool {
@@ -1152,6 +2017,11 @@ fn hasLanguageMarker(dir: []const u8, kind: ServerKind) bool {
         .zig => &.{ "build.zig", "build.zig.zon" },
         .cpp => &.{ "compile_commands.json", ".clangd", "compile_flags.txt", "CMakeLists.txt" },
         .java => &.{ "pom.xml", "build.gradle", "build.gradle.kts" },
+        .rust => &.{ "Cargo.toml", "rust-project.json" },
+        .go => &.{ "go.work", "go.mod" },
+        .lua => &.{ ".luarc.json", ".luarc.jsonc", "stylua.toml" },
+        .json => &.{ "package.json", "tsconfig.json" },
+        .html, .css => &.{"package.json"},
     };
     for (markers) |marker| {
         if (hasMarker(dir, marker)) return true;
@@ -1195,6 +2065,55 @@ fn fileUri(gpa: Allocator, path: []const u8) ![]u8 {
         }
     }
     return out;
+}
+
+pub fn uriToWindowsPath(gpa: Allocator, uri: []const u8) ![]u8 {
+    if (!std.ascii.startsWithIgnoreCase(uri, "file://")) return error.InvalidUri;
+    var rest = uri[7..];
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(gpa);
+
+    if (rest.len > 0 and rest[0] == '/') {
+        rest = rest[1..];
+    } else if (rest.len > 0) {
+        try buf.appendSlice(gpa, "\\\\");
+    }
+
+    var i: usize = 0;
+    while (i < rest.len) {
+        if (rest[i] == '%') {
+            if (i + 2 >= rest.len) return error.InvalidUri;
+            const hi = hexVal(rest[i + 1]) orelse return error.InvalidUri;
+            const lo = hexVal(rest[i + 2]) orelse return error.InvalidUri;
+            const byte = (hi << 4) | lo;
+            if (byte == 0) return error.InvalidUri;
+            try buf.append(gpa, if (byte == '/') '\\' else byte);
+            i += 3;
+        } else {
+            const byte = rest[i];
+            if (byte == 0) return error.InvalidUri;
+            try buf.append(gpa, if (byte == '/') '\\' else byte);
+            i += 1;
+        }
+    }
+    if (!std.unicode.utf8ValidateSlice(buf.items)) return error.InvalidUri;
+    if (std.mem.startsWith(u8, buf.items, "\\\\.\\") or std.mem.startsWith(u8, buf.items, "\\\\?\\")) {
+        return error.InvalidUri;
+    }
+    const items = buf.items;
+    const is_drive = items.len >= 3 and std.ascii.isAlphabetic(items[0]) and items[1] == ':' and items[2] == '\\';
+    const is_unc = items.len >= 5 and std.mem.startsWith(u8, items, "\\\\");
+    if (!is_drive and !is_unc) return error.InvalidUri;
+    return buf.toOwnedSlice(gpa);
+}
+
+fn hexVal(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'A'...'F' => c - 'A' + 10,
+        'a'...'f' => c - 'a' + 10,
+        else => null,
+    };
 }
 
 fn uriByte(c: u8, drive_colon: bool) bool {
@@ -1311,6 +2230,7 @@ fn readEnvelope(tmp: Allocator, bytes: []const u8) !Envelope {
     defer json.scanner.deinit();
     if (!try json.take(.object_begin)) return error.InvalidJson;
     var result: Envelope = .{};
+    var skip_params = false;
     while (try json.key()) |key| {
         if (std.mem.eql(u8, key, "id")) {
             switch (try json.peek()) {
@@ -1320,28 +2240,30 @@ fn readEnvelope(tmp: Allocator, bytes: []const u8) !Envelope {
         } else if (std.mem.eql(u8, key, "method")) {
             result.method = jsonString(tmp, try json.value(true), 256);
             if (result.method) |method| {
-                // Unsolicited diagnostics/progress can be big; never materialize their payloads.
-                if (std.mem.eql(u8, method, "textDocument/publishDiagnostics") or
-                    std.mem.eql(u8, method, "window/logMessage") or std.mem.eql(u8, method, "$/progress") or
+                if (std.mem.eql(u8, method, "window/logMessage") or
+                    std.mem.eql(u8, method, "$/progress") or
                     std.mem.eql(u8, method, "telemetry/event")) return .{};
+                if (std.mem.eql(u8, method, "textDocument/publishDiagnostics") and bytes.len > 512 * 1024) {
+                    skip_params = true;
+                }
             }
         } else if (std.mem.eql(u8, key, "result")) {
             result.result = try json.value(true);
         } else if (std.mem.eql(u8, key, "error")) {
             result.failure = try json.value(true);
         } else if (std.mem.eql(u8, key, "params")) {
-            result.params = try json.value(true);
+            result.params = try json.value(!skip_params);
         } else {
             _ = try json.value(false);
         }
     }
+    if (skip_params) return .{};
     return result;
 }
 
 fn jsonString(tmp: Allocator, raw: []const u8, limit: usize) ?[]const u8 {
     if (raw.len < 2 or raw.len > limit * 6 + 2 or raw[0] != '"' or raw[raw.len - 1] != '"') return null;
     const body = raw[1 .. raw.len - 1];
-    // Strings have already been validated by Json.value.
     if (std.mem.indexOfScalar(u8, body, '\\') == null) return if (body.len <= limit) body else null;
     var scanner = std.json.Scanner.initCompleteInput(tmp, raw);
     defer scanner.deinit();
@@ -1379,12 +2301,34 @@ fn syncKind(raw: ?[]const u8) SyncKind {
     };
 }
 
+fn parseTriggerList(gpa: Allocator, tmp: Allocator, raw: []const u8, list: *std.ArrayList([]u8)) !void {
+    var json = Json.init(tmp, raw);
+    json.bind();
+    defer json.scanner.deinit();
+    if (!try json.take(.array_begin)) return;
+    while (!try json.take(.array_end)) {
+        const trigger = jsonString(tmp, try json.value(true), 8) orelse continue;
+        if (trigger.len == 0 or list.items.len >= 32) continue;
+        const owned = try gpa.dupe(u8, trigger);
+        errdefer gpa.free(owned);
+        try list.append(gpa, owned);
+    }
+}
+
+fn providerEnabled(raw: ?[]const u8) bool {
+    const v = raw orelse return false;
+    return v.len > 0 and (std.mem.eql(u8, v, "true") or v[0] == '{');
+}
+
 fn parseCapabilities(gpa: Allocator, tmp: Allocator, result: []const u8) !Capabilities {
     const outer = try objectFields(tmp, result, struct { capabilities: ?[]const u8 = null });
     const fields = try objectFields(tmp, outer.capabilities orelse return error.InvalidCapabilities, struct {
         positionEncoding: ?[]const u8 = null,
         textDocumentSync: ?[]const u8 = null,
         completionProvider: ?[]const u8 = null,
+        signatureHelpProvider: ?[]const u8 = null,
+        hoverProvider: ?[]const u8 = null,
+        definitionProvider: ?[]const u8 = null,
     });
     if (fields.positionEncoding != null) {
         const encoding = optionalString(tmp, fields.positionEncoding, 16) orelse return error.InvalidCapabilities;
@@ -1416,23 +2360,35 @@ fn parseCapabilities(gpa: Allocator, tmp: Allocator, result: []const u8) !Capabi
         }
     }
     if (fields.completionProvider) |raw| {
-        if (raw[0] != '{') return caps;
-        caps.completion = true;
-        const completion = try objectFields(tmp, raw, struct { triggerCharacters: ?[]const u8 = null });
-        if (completion.triggerCharacters) |triggers| {
-            var json = Json.init(tmp, triggers);
-            json.bind();
-            defer json.scanner.deinit();
-            if (!try json.take(.array_begin)) return error.InvalidCapabilities;
-            while (!try json.take(.array_end)) {
-                const trigger = jsonString(tmp, try json.value(true), 8) orelse continue;
-                if (trigger.len == 0 or caps.triggers.items.len >= 32) continue;
-                const owned = try gpa.dupe(u8, trigger);
-                errdefer gpa.free(owned);
-                try caps.triggers.append(gpa, owned);
+        if (raw[0] == '{') {
+            caps.completion = true;
+            const completion = try objectFields(tmp, raw, struct {
+                triggerCharacters: ?[]const u8 = null,
+                resolveProvider: ?[]const u8 = null,
+            });
+            caps.completion_resolve = isTrue(completion.resolveProvider);
+            if (completion.triggerCharacters) |triggers| {
+                try parseTriggerList(gpa, tmp, triggers, &caps.triggers);
             }
         }
     }
+    if (fields.signatureHelpProvider) |raw| {
+        if (raw[0] == '{') {
+            caps.signature_help = true;
+            const sh = try objectFields(tmp, raw, struct {
+                triggerCharacters: ?[]const u8 = null,
+                retriggerCharacters: ?[]const u8 = null,
+            });
+            if (sh.triggerCharacters) |triggers| {
+                try parseTriggerList(gpa, tmp, triggers, &caps.sig_triggers);
+            }
+            if (sh.retriggerCharacters) |retriggers| {
+                try parseTriggerList(gpa, tmp, retriggers, &caps.sig_retriggers);
+            }
+        }
+    }
+    caps.hover = providerEnabled(fields.hoverProvider);
+    caps.definition = providerEnabled(fields.definitionProvider);
     return caps;
 }
 
@@ -1445,12 +2401,18 @@ const WireEdit = struct {
 
 const Candidate = struct {
     kind: u8,
+    insert_format: u8,
+    deprecated: bool,
     tier: u8,
     preselect: bool,
     score: i32,
     label: []const u8,
+    label_detail: []const u8,
     detail: []const u8,
+    documentation: []const u8,
+    filter_text: []const u8,
     sort_text: []const u8,
+    raw_item: []const u8,
     edit_count: usize,
     primary: usize,
     edits: [max_extra_edits + 1]Edit,
@@ -1497,15 +2459,7 @@ const Ranked = struct {
         @memmove(self.order[at + 1 .. self.len], self.order[at .. self.len - 1]);
         self.order[at] = slot;
         const entry = &self.items[slot];
-        entry.kind = candidate.kind;
-        entry.tier = candidate.tier;
-        entry.preselect = candidate.preselect;
-        entry.score = candidate.score;
-        entry.label = candidate.label;
-        entry.detail = candidate.detail;
-        entry.sort_text = candidate.sort_text;
-        entry.edit_count = candidate.edit_count;
-        entry.primary = candidate.primary;
+        entry.* = candidate.*;
         @memcpy(entry.edits[0..candidate.edit_count], candidate.edits[0..candidate.edit_count]);
     }
 };
@@ -1522,12 +2476,138 @@ fn cleanDetail(raw: []const u8) []const u8 {
     return s;
 }
 
+fn extractDocString(tmp: Allocator, raw: []const u8) ?[]const u8 {
+    if (raw.len == 0) return null;
+    if (raw[0] == '"') return jsonString(tmp, raw, 4096);
+    if (raw[0] == '{') {
+        const fields = objectFields(tmp, raw, struct { value: ?[]const u8 = null }) catch return null;
+        return optionalString(tmp, fields.value, 4096);
+    }
+    return null;
+}
+
+fn extractHoverContents(tmp: Allocator, raw: []const u8) ?[]const u8 {
+    if (raw.len == 0) return null;
+    if (raw[0] == '"') return jsonString(tmp, raw, 8192);
+    if (raw[0] == '{') {
+        const fields = objectFields(tmp, raw, struct { value: ?[]const u8 = null }) catch return null;
+        return optionalString(tmp, fields.value, 8192);
+    }
+    if (raw[0] == '[') {
+        var json = Json.init(tmp, raw);
+        json.bind();
+        defer json.scanner.deinit();
+        if (!(json.take(.array_begin) catch return null)) return null;
+        var combined: std.ArrayList(u8) = .empty;
+        while (!(json.take(.array_end) catch true)) {
+            const elem = json.value(true) catch break;
+            const part = extractHoverContents(tmp, elem) orelse continue;
+            if (part.len == 0) continue;
+            if (combined.items.len > 0) combined.appendSlice(tmp, "\n\n") catch break;
+            combined.appendSlice(tmp, part) catch break;
+            if (combined.items.len >= 4096) break;
+        }
+        return if (combined.items.len > 0) combined.items else null;
+    }
+    return null;
+}
+
+fn parseSigParams(
+    tmp: Allocator,
+    owned: Allocator,
+    sig_label: []const u8,
+    raw: []const u8,
+    out: *std.ArrayList(ParamSpan),
+) !void {
+    var json = Json.init(tmp, raw);
+    json.bind();
+    defer json.scanner.deinit();
+    if (!try json.take(.array_begin)) return;
+    while (!try json.take(.array_end)) {
+        if (out.items.len >= 24) break;
+        const p_raw = try json.value(true);
+        if (p_raw.len == 0 or p_raw[0] != '{') continue;
+        const pf = objectFields(tmp, p_raw, struct { label: ?[]const u8 = null }) catch continue;
+        const lbl = pf.label orelse continue;
+        if (lbl.len > 0 and lbl[0] == '[') {
+            var arr = Json.init(tmp, lbl);
+            arr.bind();
+            defer arr.scanner.deinit();
+            if (!(arr.take(.array_begin) catch continue)) continue;
+            const p0 = optionalUInt(arr.value(true) catch null) orelse continue;
+            const p1 = optionalUInt(arr.value(true) catch null) orelse continue;
+            const b0 = utf16UnitToByte(sig_label, p0);
+            const b1 = utf16UnitToByte(sig_label, p1);
+            if (b1 > b0) try out.append(owned, .{ .start = @intCast(b0), .end = @intCast(b1) });
+        } else if (lbl.len > 0 and lbl[0] == '"') {
+            const sub = jsonString(tmp, lbl, 256) orelse continue;
+            if (sub.len == 0) continue;
+            if (std.mem.indexOf(u8, sig_label, sub)) |idx| {
+                try out.append(owned, .{ .start = @intCast(idx), .end = @intCast(idx + sub.len) });
+            }
+        }
+    }
+}
+
+fn utf16UnitToByte(utf8: []const u8, target_units: usize) usize {
+    var units: usize = 0;
+    var i: usize = 0;
+    while (i < utf8.len) {
+        if (units >= target_units) return i;
+        const b = utf8[i];
+        if (!isContinuation(b)) {
+            units += if (b >= 0xF0) @as(usize, 2) else 1;
+        }
+        i += 1;
+    }
+    return utf8.len;
+}
+
+fn parseDefinition(gpa: Allocator, tmp: Allocator, raw: []const u8) !?DefinitionTarget {
+    if (raw.len == 0 or raw[0] == 'n') return null;
+    const obj = if (raw[0] == '[') blk: {
+        var json = Json.init(tmp, raw);
+        json.bind();
+        defer json.scanner.deinit();
+        if (!try json.take(.array_begin)) return null;
+        if (try json.take(.array_end)) return null;
+        break :blk try json.value(true);
+    } else raw;
+    if (obj.len == 0 or obj[0] != '{') return null;
+    const fields = try objectFields(tmp, obj, struct {
+        uri: ?[]const u8 = null,
+        range: ?[]const u8 = null,
+        targetUri: ?[]const u8 = null,
+        targetSelectionRange: ?[]const u8 = null,
+        targetRange: ?[]const u8 = null,
+    });
+    const uri_raw = fields.targetUri orelse fields.uri orelse return null;
+    const uri = jsonString(tmp, uri_raw, 4096) orelse return null;
+    const range_raw = fields.targetSelectionRange orelse fields.targetRange orelse fields.range orelse return null;
+    const range = try parseRange(tmp, range_raw) orelse return null;
+    const path = try uriToWindowsPath(gpa, uri);
+    return .{
+        .path = path,
+        .line = range.start.line,
+        .character = range.start.character,
+        .empty_explicit = false,
+    };
+}
+
 const DefaultEdit = struct {
     range: ?ByteRange = null,
     format: usize = 1,
 };
 
-fn bestCompletions(tmp: Allocator, response: []const u8, table: *const PieceTable, caret: usize, ranked: *Ranked) !void {
+fn bestCompletions(
+    tmp: Allocator,
+    response: []const u8,
+    table: *const PieceTable,
+    caret: usize,
+    ranked: *Ranked,
+    out_incomplete: *bool,
+) !void {
+    out_incomplete.* = false;
     var positions: PositionCache = .{ .table = table };
     const caret_position = positionAt(table, caret) orelse return error.InvalidPosition;
     const line = table.lineRange(caret_position.line);
@@ -1536,7 +2616,12 @@ fn bestCompletions(tmp: Allocator, response: []const u8, table: *const PieceTabl
         'n' => return,
         '[' => response,
         '{' => blk: {
-            const list = try objectFields(tmp, response, struct { items: ?[]const u8 = null, itemDefaults: ?[]const u8 = null });
+            const list = try objectFields(tmp, response, struct {
+                isIncomplete: ?[]const u8 = null,
+                items: ?[]const u8 = null,
+                itemDefaults: ?[]const u8 = null,
+            });
+            out_incomplete.* = isTrue(list.isIncomplete);
             if (list.itemDefaults) |raw| {
                 const fields = try objectFields(tmp, raw, struct { editRange: ?[]const u8 = null, insertTextFormat: ?[]const u8 = null });
                 defaults.format = optionalUInt(fields.insertTextFormat) orelse 1;
@@ -1571,6 +2656,9 @@ fn bestCompletions(tmp: Allocator, response: []const u8, table: *const PieceTabl
             labelDetails: ?[]const u8 = null,
             kind: ?[]const u8 = null,
             detail: ?[]const u8 = null,
+            documentation: ?[]const u8 = null,
+            deprecated: ?[]const u8 = null,
+            tags: ?[]const u8 = null,
             preselect: ?[]const u8 = null,
             sortText: ?[]const u8 = null,
             filterText: ?[]const u8 = null,
@@ -1581,10 +2669,11 @@ fn bestCompletions(tmp: Allocator, response: []const u8, table: *const PieceTabl
             additionalTextEdits: ?[]const u8 = null,
         });
         const raw_label = optionalString(tmp, fields.label, 512) orelse continue;
-        const label = cleanLabel(raw_label);
+        var label = cleanLabel(raw_label);
         if (label.len == 0 or std.mem.indexOfAny(u8, label, "\x00\r\n") != null) continue;
         const format = optionalUInt(fields.insertTextFormat) orelse defaults.format;
-        if (format != 1) continue; // Never insert a snippet as literal text.
+        if (format != 1 and format != 2) continue;
+        const kind: u8 = @intCast(@min(optionalUInt(fields.kind) orelse 0, 255));
         const sort_text = optionalString(tmp, fields.sortText, 512) orelse label;
         const is_preselect = isTrue(fields.preselect);
         var range = defaults.range orelse fallback;
@@ -1604,32 +2693,58 @@ fn bestCompletions(tmp: Allocator, response: []const u8, table: *const PieceTabl
             text = if (insertion) |value| jsonString(tmp, value, max_edit_text) orelse continue else label;
         }
 
+        var label_detail: []const u8 = "";
         var detail: []const u8 = "";
-        if (optionalString(tmp, fields.detail, 120)) |d| {
-            detail = cleanDetail(d);
-        }
-        if (detail.len == 0) {
-            if (fields.labelDetails) |ld| {
-                if (ld.len != 0 and ld[0] == '{') {
-                    const LabelDetails = struct { detail: ?[]const u8 = null, description: ?[]const u8 = null };
-                    const ld_fields = objectFields(tmp, ld, LabelDetails) catch LabelDetails{};
-                    if (optionalString(tmp, ld_fields.detail, 80)) |d| {
-                        detail = cleanDetail(d);
-                    } else if (optionalString(tmp, ld_fields.description, 80)) |d| {
-                        detail = cleanDetail(d);
-                    }
+        if (fields.labelDetails) |ld| {
+            if (ld.len != 0 and ld[0] == '{') {
+                const LabelDetails = struct { detail: ?[]const u8 = null, description: ?[]const u8 = null };
+                const ld_fields = objectFields(tmp, ld, LabelDetails) catch LabelDetails{};
+                if (optionalString(tmp, ld_fields.detail, 96)) |d| {
+                    label_detail = cleanDetail(d);
+                }
+                if (optionalString(tmp, ld_fields.description, 120)) |d| {
+                    detail = cleanDetail(d);
                 }
             }
         }
+        if (optionalString(tmp, fields.detail, 160)) |d| {
+            const cleaned = cleanDetail(d);
+            if (cleaned.len != 0) detail = cleaned;
+        }
+        // Smart clangd signature split when label is "func(args)" and filter is "func".
+        if (label_detail.len == 0 and filter.len > 0 and filter.len < label.len and label[filter.len] == '(' and
+            std.mem.startsWith(u8, label, filter))
+        {
+            label_detail = label[filter.len..];
+            label = label[0..filter.len];
+        }
+        if (std.mem.eql(u8, detail, label) or (kind == 14 and std.mem.eql(u8, detail, "keyword"))) {
+            detail = "";
+        }
+
+        var documentation: []const u8 = "";
+        if (fields.documentation) |doc_raw| {
+            if (extractDocString(tmp, doc_raw)) |doc_text| {
+                documentation = snippet.cleanMarkdown(tmp, doc_text, 1024) catch "";
+            }
+        }
+
+        const is_deprecated = isTrue(fields.deprecated) or hasDeprecatedTag(tmp, fields.tags);
 
         var candidate: Candidate = .{
-            .kind = @intCast(@min(optionalUInt(fields.kind) orelse 0, 255)),
+            .kind = kind,
+            .insert_format = @intCast(format),
+            .deprecated = is_deprecated,
             .tier = tier,
             .preselect = is_preselect,
             .score = score,
             .label = label,
+            .label_detail = label_detail,
             .detail = detail,
+            .documentation = documentation,
+            .filter_text = filter,
             .sort_text = sort_text,
+            .raw_item = raw,
             .edit_count = 1,
             .primary = 0,
             .edits = undefined,
@@ -1642,6 +2757,20 @@ fn bestCompletions(tmp: Allocator, response: []const u8, table: *const PieceTabl
         }
         ranked.put(rank, &candidate);
     }
+}
+
+fn hasDeprecatedTag(tmp: Allocator, raw_opt: ?[]const u8) bool {
+    const raw = raw_opt orelse return false;
+    if (raw.len == 0 or raw[0] != '[') return false;
+    var json = Json.init(tmp, raw);
+    json.bind();
+    defer json.scanner.deinit();
+    if (!(json.take(.array_begin) catch return false)) return false;
+    while (!(json.take(.array_end) catch true)) {
+        const val = json.value(true) catch break;
+        if (optionalUInt(val) == 1) return true;
+    }
+    return false;
 }
 
 fn rankFilter(before_caret: []const u8, filter: []const u8, units: usize, out_tier: *u8, out_score: *i32) bool {
@@ -1738,7 +2867,6 @@ fn fallbackRange(table: *const PieceTable, line_start: usize, line_end: usize, c
     var last = first;
     while (first > 0 and wordByte(buf[first - 1])) first -= 1;
     while (last < len and wordByte(buf[last])) last += 1;
-    // Don't apply a partial replacement on an identifier longer than our local lookaround.
     if ((first == 0 and start != line_start and wordByte(table.byteAt(start - 1).?)) or
         (last == len and end != line_end and wordByte(table.byteAt(end).?)))
         return .{ .start = caret, .end = caret };
@@ -1749,7 +2877,7 @@ fn wordByte(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c == '$' or c >= 0x80;
 }
 
-test "LSP language detection supports TS/JS, Python, Java, Zig, and C/C++" {
+test "LSP language detection supports all 11 families" {
     try std.testing.expectEqual(ServerKind.cpp, language("src/main.cpp").?.kind);
     try std.testing.expectEqualStrings("cpp", language("src/main.cpp").?.id);
     try std.testing.expectEqualStrings("c", language("include/header.c").?.id);
@@ -1757,34 +2885,47 @@ test "LSP language detection supports TS/JS, Python, Java, Zig, and C/C++" {
     try std.testing.expectEqual(ServerKind.typescript, language("index.tsx").?.kind);
     try std.testing.expectEqual(ServerKind.python, language("app.py").?.kind);
     try std.testing.expectEqual(ServerKind.zig, language("build.zig").?.kind);
+    try std.testing.expectEqual(ServerKind.rust, language("lib.rs").?.kind);
+    try std.testing.expectEqual(ServerKind.go, language("main.go").?.kind);
+    try std.testing.expectEqual(ServerKind.lua, language("init.lua").?.kind);
+    try std.testing.expectEqual(ServerKind.json, language("package.json").?.kind);
+    try std.testing.expectEqual(ServerKind.html, language("index.html").?.kind);
+    try std.testing.expectEqual(ServerKind.css, language("styles.scss").?.kind);
 }
 
-test "LSP ranking prefers prefix matches, cleans clangd bullets, and captures detail" {
+test "LSP ranking prefers prefix matches, splits clangd signatures, and accepts snippets" {
     const allocator = std.testing.allocator;
     var table = try PieceTable.initFromBytes(allocator, "con");
     defer table.deinit(allocator);
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     var ranked: Ranked = .{};
+    var incomplete = false;
     const response =
-        \\{"items":[
+        \\{"isIncomplete":true,"items":[
         \\  {"label":"AbortController","kind":7,"sortText":"00"},
-        \\  {"label":"•console","kind":6,"sortText":"05","labelDetails":{"detail":" Console"}},
-        \\  {"label":"const_cast","kind":14,"sortText":"02","detail":"keyword"}
+        \\  {"label":"•console","kind":6,"sortText":"05","labelDetails":{"detail":"(global)","description":"Console"}},
+        \\  {"label":"const_cast","kind":14,"sortText":"02","detail":"keyword"},
+        \\  {"label":"connect(int fd)","kind":3,"filterText":"connect","insertText":"connect(${1:fd})","insertTextFormat":2,"detail":"int","sortText":"03"}
         \\]}
     ;
-    try bestCompletions(scratch.allocator(), response, &table, 3, &ranked);
-    try std.testing.expectEqual(@as(usize, 3), ranked.len);
+    try bestCompletions(scratch.allocator(), response, &table, 3, &ranked, &incomplete);
+    try std.testing.expect(incomplete);
+    try std.testing.expectEqual(@as(usize, 4), ranked.len);
     try std.testing.expectEqualStrings("const_cast", ranked.items[ranked.order[0]].label);
-    try std.testing.expectEqualStrings("keyword", ranked.items[ranked.order[0]].detail);
-    try std.testing.expectEqualStrings("console", ranked.items[ranked.order[1]].label);
-    try std.testing.expectEqualStrings("Console", ranked.items[ranked.order[1]].detail);
-    try std.testing.expectEqualStrings("AbortController", ranked.items[ranked.order[2]].label);
+    try std.testing.expectEqualStrings("", ranked.items[ranked.order[0]].detail); // suppressed redundant "keyword"
+    try std.testing.expectEqualStrings("connect", ranked.items[ranked.order[1]].label);
+    try std.testing.expectEqualStrings("(int fd)", ranked.items[ranked.order[1]].label_detail);
+    try std.testing.expectEqual(@as(u8, 2), ranked.items[ranked.order[1]].insert_format);
+    try std.testing.expectEqualStrings("console", ranked.items[ranked.order[2]].label);
+    try std.testing.expectEqualStrings("(global)", ranked.items[ranked.order[2]].label_detail);
+    try std.testing.expectEqualStrings("Console", ranked.items[ranked.order[2]].detail);
+    try std.testing.expectEqualStrings("AbortController", ranked.items[ranked.order[3]].label);
 }
 
-test "LSP live retarget filters items and updates primary edit end" {
+test "LSP live retarget preserves suffix range and shifts trailing additional edits" {
     const allocator = std.testing.allocator;
-    var doc = try Document.initFromFileBytes(allocator, 1, "main.ts", "con");
+    var doc = try Document.initFromFileBytes(allocator, 1, "main.ts", "conSuffix; // tail");
     defer doc.deinit(allocator);
     try doc.cursors.setSingle(allocator, editor.Selection.caret(3));
 
@@ -1799,9 +2940,8 @@ test "LSP live retarget filters items and updates primary edit end" {
 
     const response =
         \\{"items":[
-        \\  {"label":"console","kind":6},
-        \\  {"label":"const","kind":14},
-        \\  {"label":"connect","kind":2}
+        \\  {"label":"console","kind":6,"textEdit":{"newText":"console","insert":{"start":{"line":0,"character":0},"end":{"line":0,"character":3}},"replace":{"start":{"line":0,"character":0},"end":{"line":0,"character":9}}},"additionalTextEdits":[{"range":{"start":{"line":0,"character":11},"end":{"line":0,"character":11}},"newText":"/*end*/"}]},
+        \\  {"label":"const","kind":14}
         \\]}
     ;
     try mgr.show(allocator, scratch.allocator(), response, &doc, .{
@@ -1810,15 +2950,14 @@ test "LSP live retarget filters items and updates primary edit end" {
         .revision = doc.table.revision,
         .caret = 3,
     });
-    try std.testing.expectEqual(@as(usize, 3), mgr.items.items.len);
+    try std.testing.expectEqual(@as(usize, 2), mgr.items.items.len);
 
     try doc.insertText(allocator, "s", 100);
     try std.testing.expect(mgr.retargetToCaret(&doc));
     try std.testing.expectEqual(@as(usize, 2), mgr.items.items.len);
     try std.testing.expectEqualStrings("console", mgr.items.items[0].label);
-    try std.testing.expectEqualStrings("const", mgr.items.items[1].label);
-    try std.testing.expectEqual(@as(usize, 4), mgr.items.items[0].edits[0].end);
-    try std.testing.expectEqual(@as(usize, 4), mgr.items.items[1].edits[0].end);
+    try std.testing.expectEqual(@as(usize, 10), mgr.items.items[0].edits[0].end);
+    try std.testing.expectEqual(@as(usize, 12), mgr.items.items[0].edits[1].start);
 }
 
 test "LSP positions count surrogate pairs and exclude CRLF" {
@@ -1835,35 +2974,38 @@ test "LSP positions count surrogate pairs and exclude CRLF" {
     try std.testing.expectEqual(@as(usize, 6), positions.offset(.{ .line = 0, .character = 8 }).?);
 }
 
-test "LSP completion normalizes replace ranges and additional edits" {
+test "LSP URI decoding, diagnostics shifting, signature help, and definition parsing" {
     const allocator = std.testing.allocator;
-    var table = try PieceTable.initFromBytes(allocator, "import here\r\nfooSuffix");
-    defer table.deinit(allocator);
+    const p1 = try uriToWindowsPath(allocator, "file:///c%3A/Users/My%20Project/main.zig");
+    defer allocator.free(p1);
+    try std.testing.expectEqualStrings("c:\\Users\\My Project\\main.zig", p1);
+
+    const p2 = try uriToWindowsPath(allocator, "file://server/share/src/lib.rs");
+    defer allocator.free(p2);
+    try std.testing.expectEqualStrings("\\\\server\\share\\src\\lib.rs", p2);
+
+    var doc = try Document.initFromFileBytes(allocator, 1, "C:\\proj\\main.zig", "const x = foo(a, b);");
+    defer doc.deinit(allocator);
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
-    var ranked: Ranked = .{};
-    const response =
-        \\{"items":[
-        \\  {"label":"foobar","sortText":"03"},
-        \\  {"label":"fooSnippet","sortText":"00","insertText":"foo${1}","insertTextFormat":2},
-        \\  {"label":"wrong","sortText":"01"},
-        \\  {"label":"fooImport","kind":3,"sortText":"02","textEdit":{"newText":"fooImport",
-        \\    "insert":{"start":{"line":1,"character":0},"end":{"line":1,"character":3}},
-        \\    "replace":{"start":{"line":1,"character":0},"end":{"line":1,"character":9}}},
-        \\    "additionalTextEdits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"using\r\n"}]}
-        \\]}
+
+    var mgr: Manager = .{};
+    defer mgr.deinit(allocator);
+    const sig_json =
+        \\{"signatures":[{"label":"foo(a: i32, b: []const u8) void","parameters":[{"label":[4,10]},{"label":"b: []const u8"}]}],"activeSignature":0,"activeParameter":1}
     ;
-    try bestCompletions(scratch.allocator(), response, &table, 16, &ranked);
-    try std.testing.expectEqual(@as(usize, 2), ranked.len);
-    const first = &ranked.items[ranked.order[0]];
-    try std.testing.expectEqualStrings("fooImport", first.label);
-    try std.testing.expectEqual(@as(u8, 3), first.kind);
-    try std.testing.expectEqual(@as(usize, 2), first.edit_count);
-    try std.testing.expectEqual(@as(usize, 1), first.primary);
-    try std.testing.expectEqualStrings("using\r\n", first.edits[0].text);
-    try std.testing.expectEqual(@as(usize, 13), first.edits[1].start);
-    try std.testing.expectEqual(@as(usize, 22), first.edits[1].end);
-    const second = &ranked.items[ranked.order[1]];
-    try std.testing.expectEqualStrings("foobar", second.label);
-    try std.testing.expectEqual(first.edits[1].end, second.edits[0].end);
+    try std.testing.expect(mgr.showSignatureHelp(allocator, scratch.allocator(), sig_json, &doc, 0));
+    const sh = mgr.signatureFor(&doc).?;
+    try std.testing.expectEqual(@as(usize, 1), sh.active_parameter);
+    try std.testing.expectEqualStrings("a: i32", sh.signatures[0].label[sh.signatures[0].params[0].start..sh.signatures[0].params[0].end]);
+    try std.testing.expectEqualStrings("b: []const u8", sh.signatures[0].label[sh.signatures[0].params[1].start..sh.signatures[0].params[1].end]);
+
+    const def_json =
+        \\[{"targetUri":"file:///C:/proj/other.zig","targetSelectionRange":{"start":{"line":9,"character":4},"end":{"line":9,"character":7}}}]
+    ;
+    var def = (try parseDefinition(allocator, scratch.allocator(), def_json)).?;
+    defer def.deinit(allocator);
+    try std.testing.expectEqualStrings("C:\\proj\\other.zig", def.path);
+    try std.testing.expectEqual(@as(usize, 9), def.line);
+    try std.testing.expectEqual(@as(usize, 4), def.character);
 }

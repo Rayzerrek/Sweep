@@ -84,6 +84,7 @@ int gHoveredCaptionBtn = -1; // 0=min, 1=max, 2=close
 int gPressedCaptionBtn = -1;
 bool gClientPointerDown = false;
 bool gTrackingLeave = false;
+bool gWindowActive = true;
 uint32_t gActiveCursorKind = SWEEP_CURSOR_ARROW;
 
 struct ToastState {
@@ -148,28 +149,36 @@ void drawCaptionButtons() {
     const float bw = static_cast<float>(captionButtonWidthDip());
     const float bh = gTitlebarHeight;
     const float startX = gClientW - bw * 3.0f;
-    const uint32_t iconColor = gPalette.text_primary;
+    const uint8_t idleAlpha = gWindowActive ? 230 : 120;
 
     for (int i = 0; i < 3; ++i) {
         const float bx = startX + i * bw;
-        if (gHoveredCaptionBtn == i) {
-            const uint32_t bg = gPressedCaptionBtn == i ? gPalette.active_tab_bg : gPalette.inactive_tab_hover_bg;
+        const bool isClose = (i == 2);
+        const bool hovered = (gHoveredCaptionBtn == i);
+        const bool pressed = (gPressedCaptionBtn == i);
+        if (hovered) {
+            const uint32_t bg = isClose
+                ? (pressed ? 0xB12618u : 0xC42B1Cu)
+                : (pressed ? gPalette.active_tab_bg : gPalette.inactive_tab_hover_bg);
             gRenderer.ui.drawSolid(bx, 0.0f, bx + bw, bh, bg, 255);
         }
+        const uint32_t iconColor = (isClose && hovered) ? 0xFFFFFFu : gPalette.text_primary;
+        const uint8_t iconAlpha = (isClose && hovered) ? 255 : idleAlpha;
         const float cx = bx + bw * 0.5f;
         const float cy = bh * 0.5f;
         if (i == 0) {
-            gRenderer.ui.drawLine(cx - 5.0f, cy, cx + 5.0f, cy, 1.1f, false, iconColor, 230);
+            gRenderer.ui.drawLine(cx - 5.0f, cy, cx + 5.0f, cy, 1.1f, false, iconColor, iconAlpha);
         } else if (i == 1) {
             if (IsZoomed(mainHwnd)) {
-                gRenderer.ui.drawRounded(cx - 3.5f, cy - 5.0f, cx + 5.0f, cy + 3.5f, 1.0f, 1.1f, iconColor, 210);
-                gRenderer.ui.drawRounded(cx - 5.0f, cy - 3.5f, cx + 3.5f, cy + 5.0f, 1.0f, 1.1f, iconColor, 230);
+                const uint8_t backAlpha = gWindowActive ? 210 : 110;
+                gRenderer.ui.drawRounded(cx - 3.5f, cy - 5.0f, cx + 5.0f, cy + 3.5f, 1.0f, 1.1f, iconColor, backAlpha);
+                gRenderer.ui.drawRounded(cx - 5.0f, cy - 3.5f, cx + 3.5f, cy + 5.0f, 1.0f, 1.1f, iconColor, iconAlpha);
             } else {
-                gRenderer.ui.drawRounded(cx - 4.5f, cy - 4.5f, cx + 4.5f, cy + 4.5f, 1.0f, 1.1f, iconColor, 230);
+                gRenderer.ui.drawRounded(cx - 4.5f, cy - 4.5f, cx + 4.5f, cy + 4.5f, 1.0f, 1.1f, iconColor, iconAlpha);
             }
         } else {
-            gRenderer.ui.drawLine(cx - 4.5f, cy - 4.5f, cx + 4.5f, cy + 4.5f, 1.2f, true, iconColor, 235);
-            gRenderer.ui.drawLine(cx + 4.5f, cy - 4.5f, cx - 4.5f, cy + 4.5f, 1.2f, true, iconColor, 235);
+            gRenderer.ui.drawLine(cx - 4.5f, cy - 4.5f, cx + 4.5f, cy + 4.5f, 1.2f, true, iconColor, iconAlpha);
+            gRenderer.ui.drawLine(cx + 4.5f, cy - 4.5f, cx - 4.5f, cy + 4.5f, 1.2f, true, iconColor, iconAlpha);
         }
     }
 }
@@ -373,7 +382,12 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_NCACTIVATE:
         return DefWindowProcW(hwnd, msg, wp, -1);
     case WM_ACTIVATE:
-        if (LOWORD(wp) != WA_INACTIVE) break;
+        gWindowActive = (LOWORD(wp) != WA_INACTIVE) || isOwnedDialogWindow(reinterpret_cast<HWND>(lp));
+        sweep_window_invalidate();
+        if (LOWORD(wp) != WA_INACTIVE) {
+            activateOwnedDialogIfBlocking();
+            break;
+        }
         [[fallthrough]];
     case WM_CANCELMODE:
         gPressedCaptionBtn = -1;
@@ -1018,6 +1032,10 @@ extern "C" float sweep_measure_text_ui(const uint8_t* utf8, size_t len, uint32_t
     DWRITE_TEXT_METRICS tm = {};
     if (FAILED(layout->GetMetrics(&tm))) return 0.0f;
     return tm.widthIncludingTrailingWhitespace;
+}
+
+extern "C" float sweep_ui_code_cell_width(void) {
+    return gRenderer.fonts.codeUiCellWidth();
 }
 
 extern "C" void sweep_draw_text_code(float x, float y, float max_w, float h, const uint8_t* utf8, size_t len, uint32_t style_flags, uint32_t rgb, uint8_t alpha, bool use_terminal_font) {

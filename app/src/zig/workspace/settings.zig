@@ -27,12 +27,14 @@ pub const Settings = struct {
     font_family: [128]u8 = initFontFamily("Cascadia Code"),
     editor_font_size: u8 = 14,
     terminal_font_size: u8 = 13,
-    tab_size: u8 = 4,
+    tab_size: u8 = 2,
     insert_spaces: bool = true,
     format_on_save: bool = true,
     show_line_numbers: bool = true,
     highlight_active_line: bool = true,
     cursor_blink: bool = true,
+    auto_closing_brackets: bool = true,
+    auto_indent: bool = true,
     show_sidebar: bool = true,
     sidebar_width: f32 = 232,
 
@@ -67,6 +69,7 @@ test "settings defaults and metrics" {
     var s = Settings{};
     try std.testing.expectEqualStrings("Cascadia Code", s.fontFamilySlice());
     try std.testing.expectEqual(@as(u8, 14), s.editor_font_size);
+    try std.testing.expectEqual(@as(u8, 2), s.tab_size);
     try std.testing.expectEqual(@as(f32, 232), s.metrics().sidebar_width);
     s.show_sidebar = false;
     try std.testing.expectEqual(@as(f32, 0), s.metrics().sidebar_width);
