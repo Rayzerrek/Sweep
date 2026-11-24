@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const workspace_trust = @import("workspace_trust.zig");
 const Allocator = std.mem.Allocator;
 const Dir = std.Io.Dir;
 const paths = std.fs.path;
@@ -17,13 +18,16 @@ pub fn supports(path: []const u8) bool {
 }
 
 /// Pass a short-lived arena: the command and all discovery allocations are
-/// valid until it is reset. `path` must be the absolute Windows target path.
-pub fn resolve(gpa: Allocator, io: std.Io, path: []const u8) !?Command {
+/// valid until it is reset. `path` and `ceiling` must be canonical absolute
+/// Windows paths, and discovery never ascends above `ceiling`.
+pub fn resolve(gpa: Allocator, io: std.Io, path: []const u8, ceiling: []const u8) !?Command {
     if (builtin.os.tag != .windows) return null;
     if (!absolute(path) or std.mem.indexOfScalar(u8, path, 0) != null) return null;
+    if (!absolute(ceiling) or std.mem.indexOfScalar(u8, ceiling, 0) != null) return null;
+    if (!workspace_trust.containsPath(ceiling, path)) return null;
     const kind = fileKind(path) orelse return null;
     const directory = paths.dirnameWindows(path) orelse return null;
-    var search: Search = .{ .gpa = gpa, .io = io };
+    var search: Search = .{ .gpa = gpa, .io = io, .ceiling = ceiling };
 
     const exe = switch (kind) {
         .web => return resolveWeb(&search, directory, path),
@@ -102,6 +106,7 @@ fn absolute(path: []const u8) bool {
 const Search = struct {
     gpa: Allocator,
     io: std.Io,
+    ceiling: []const u8,
     scratch: [Dir.max_path_bytes]u8 = undefined,
 
     fn join(self: *Search, root: []const u8, child: []const u8) ?[]const u8 {
@@ -124,15 +129,33 @@ const Search = struct {
         return false;
     }
 
+    fn parentWithinCeiling(self: *const Search, directory: []const u8) ?[]const u8 {
+        if (workspace_trust.sameFolder(directory, self.ceiling)) return null;
+        const parent = paths.dirnameWindows(directory) orelse return null;
+        if (!workspace_trust.sameFolder(parent, self.ceiling) and !workspace_trust.containsPath(self.ceiling, parent)) {
+            return null;
+        }
+        return parent;
+    }
+
     fn withinRepo(self: *Search, directory: []const u8) ?[]const u8 {
+        // Check the trust boundary before touching the filesystem for .git.
+        const parent = self.parentWithinCeiling(directory) orelse return null;
         const marker = self.join(directory, ".git") orelse return null;
-        Dir.accessAbsolute(self.io, marker, .{}) catch return paths.dirnameWindows(directory);
+        Dir.accessAbsolute(self.io, marker, .{}) catch return parent;
         return null;
     }
 
     fn executable(self: *Search, root: []const u8, child: []const u8) !?[:0]const u8 {
         const path = self.join(root, child) orelse return null;
         if (!self.regularFile(path)) return null;
+        return try self.gpa.dupeSentinel(u8, path, 0);
+    }
+
+    fn projectExecutable(self: *Search, root: []const u8, child: []const u8) !?[:0]const u8 {
+        const path = self.join(root, child) orelse return null;
+        if (!self.regularFile(path)) return null;
+        if (!builtin.is_test and !workspace_trust.containsFile(self.ceiling, path)) return null;
         return try self.gpa.dupeSentinel(u8, path, 0);
     }
 
@@ -188,7 +211,7 @@ const Search = struct {
     fn projectPixi(self: *Search, start: []const u8, comptime name: []const u8) !?[:0]const u8 {
         var current: ?[]const u8 = start;
         while (current) |dir| : (current = self.withinRepo(dir)) {
-            if (try self.pixi(dir, ".pixi\\envs\\default\\", name)) |exe| return exe;
+            if (try self.pixi(dir, ".pixi\\envs\\default\\", name, true)) |exe| return exe;
         }
         return null;
     }
@@ -198,23 +221,29 @@ const Search = struct {
         const env_name = try self.env("PIXI_ENVIRONMENT_NAME") orelse return null;
         if (try self.env("CONDA_PREFIX")) |active| {
             if (absolute(active)) {
-                if (try self.pixi(active, "", name)) |exe| return exe;
+                if (try self.pixi(active, "", name, false)) |exe| return exe;
             }
         }
         if (absolute(prefix) and safeComponent(env_name)) {
             const parent = try paths.join(self.gpa, &.{ prefix, ".pixi", "envs", env_name });
-            if (try self.pixi(parent, "", name)) |exe| return exe;
+            if (try self.pixi(parent, "", name, false)) |exe| return exe;
         }
         return null;
     }
 
-    fn pixi(self: *Search, root: []const u8, comptime prefix: []const u8, comptime name: []const u8) !?[:0]const u8 {
+    fn pixi(self: *Search, root: []const u8, comptime prefix: []const u8, comptime name: []const u8, comptime project_local: bool) !?[:0]const u8 {
         const locations: []const []const u8 = &.{ prefix ++ "Scripts\\" ++ name, prefix ++ "Library\\bin\\" ++ name, prefix ++ "bin\\" ++ name, prefix ++ name };
         for (locations) |location| {
-            if (try self.executable(root, location)) |exe| return exe;
+            const found = if (project_local) try self.projectExecutable(root, location) else try self.executable(root, location);
+            if (found) |exe| return exe;
         }
         if (comptime std.mem.eql(u8, name, "zig.exe")) {
-            if (builtin.cpu.arch == .x86_64) return self.executable(root, prefix ++ "Library\\bin\\x86_64-w64-mingw32-zig.exe");
+            if (builtin.cpu.arch == .x86_64) {
+                return if (project_local)
+                    self.projectExecutable(root, prefix ++ "Library\\bin\\x86_64-w64-mingw32-zig.exe")
+                else
+                    self.executable(root, prefix ++ "Library\\bin\\x86_64-w64-mingw32-zig.exe");
+            }
         }
         return null;
     }
@@ -422,6 +451,7 @@ fn npmScript(search: *Search, dir: []const u8, tool: WebTool) !?[:0]const u8 {
     const tail = std.fmt.bufPrint(search.scratch[prefix.len..], "\\{s}", .{relative}) catch return null;
     const path = search.scratch[0 .. prefix.len + tail.len];
     if (!search.regularFile(path)) return null;
+    if (!builtin.is_test and !workspace_trust.containsFile(search.ceiling, path)) return null;
     return try search.gpa.dupeSentinel(u8, path, 0);
 }
 
@@ -467,9 +497,9 @@ fn resolvePython(search: *Search, directory: []const u8, path: []const u8) !?Com
         inline for (python_tools, 0..) |tool, index| {
             if (local[index] == null) {
                 const exe = @tagName(tool) ++ ".exe";
-                const installed = (try search.executable(dir, ".venv\\Scripts\\" ++ exe)) orelse
-                    (try search.executable(dir, "venv\\Scripts\\" ++ exe)) orelse
-                    (try search.pixi(dir, ".pixi\\envs\\default\\", exe));
+                const installed = (try search.projectExecutable(dir, ".venv\\Scripts\\" ++ exe)) orelse
+                    (try search.projectExecutable(dir, "venv\\Scripts\\" ++ exe)) orelse
+                    (try search.pixi(dir, ".pixi\\envs\\default\\", exe, true));
                 if (installed) |path_exe| local[index] = .{ .exe = path_exe, .directory_len = dir.len };
             }
         }
@@ -649,4 +679,41 @@ test "project bins cannot point outside their package root" {
     try std.testing.expect(!absolute("\\unqualified\\bin"));
     try std.testing.expect(!absolute("C:relative\\bin"));
     try std.testing.expect(absolute("C:\\qualified\\bin"));
+}
+
+test "formatter discovery stops at the trusted folder ceiling" {
+    const search: Search = .{ .gpa = std.testing.allocator, .io = std.testing.io, .ceiling = "C:\\repo\\subdir" };
+    try std.testing.expectEqualStrings("C:\\repo\\subdir", search.parentWithinCeiling("C:\\repo\\subdir\\nested").?);
+    try std.testing.expectEqualStrings("C:\\repo\\subdir\\a", search.parentWithinCeiling("C:\\repo\\subdir\\a\\b").?);
+    try std.testing.expect(search.parentWithinCeiling("C:\\repo\\subdir") == null);
+    try std.testing.expect(search.parentWithinCeiling("C:\\repo\\subdir\\") == null);
+    try std.testing.expect(search.parentWithinCeiling("C:\\repo") == null);
+    try std.testing.expect(search.parentWithinCeiling("C:\\repo\\subdir-other\\nested") == null);
+    try std.testing.expect((try resolve(std.testing.allocator, std.testing.io, "C:\\repo\\index.ts", "C:\\repo\\subdir")) == null);
+}
+
+test "parent formatter config outside the trusted subfolder is ignored" {
+    if (builtin.os.tag != .windows) return;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = ".prettierrc", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data = "[package]\nedition = \"2024\"\n" });
+    try tmp.dir.createDirPath(io, "subdir\\nested");
+    try tmp.dir.writeFile(io, .{ .sub_path = "subdir\\nested\\index.ts", .data = "const x=1;\n" });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const subdir = try paths.join(gpa, &.{ root, "subdir" });
+    const nested = try paths.join(gpa, &.{ subdir, "nested" });
+    const file_path = try paths.join(gpa, &.{ nested, "index.ts" });
+
+    var bounded: Search = .{ .gpa = gpa, .io = io, .ceiling = subdir };
+    try std.testing.expect((try rustEdition(&bounded, nested)) == null);
+    try std.testing.expect((try resolveWeb(&bounded, nested, file_path)) == null);
+
+    var parent_trusted: Search = .{ .gpa = gpa, .io = io, .ceiling = root };
+    try std.testing.expectEqualStrings("2024", (try rustEdition(&parent_trusted, nested)).?);
 }

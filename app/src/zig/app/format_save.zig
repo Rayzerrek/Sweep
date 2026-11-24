@@ -90,7 +90,7 @@ pub const Job = struct {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const gpa = arena.allocator();
-        const command = try formatter.resolve(gpa, io.io(), self.tool_path) orelse return .skipped;
+        const command = try formatter.resolve(gpa, io.io(), self.tool_path, self.tool_folder) orelse return .skipped;
         var args: std.ArrayList([*c]const u8) = .empty;
         try args.ensureTotalCapacity(gpa, command.argv.len);
         for (command.argv) |arg| args.appendAssumeCapacity(arg.ptr);
