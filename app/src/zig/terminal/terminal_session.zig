@@ -59,6 +59,7 @@ pub const TerminalSession = struct {
     cells: std.ArrayList(Cell),
     row_wraps: std.ArrayList(bool) = .empty,
     viewport_revision: u64 = 0,
+    wheel_rows: @import("wheel_rows.zig") = .{},
     graphemes: std.ArrayList(u8),
     snapshot_cols: u16 = 0,
     snapshot_rows: u16 = 0,
@@ -240,7 +241,14 @@ pub const TerminalSession = struct {
         }
     }
 
-    pub fn scrollLines(self: *TerminalSession, delta_rows: c_int) void {
+    pub fn scrollWheel(self: *TerminalSession, delta: i32) bool {
+        const rows = self.wheel_rows.consume(delta);
+        if (rows == 0) return false;
+        self.scrollLines(rows);
+        return true;
+    }
+
+    fn scrollLines(self: *TerminalSession, delta_rows: c_int) void {
         const behav: c.GhosttyTerminalScrollViewport = .{
             .tag = c.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA,
             .value = .{ .delta = delta_rows },

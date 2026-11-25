@@ -71,6 +71,7 @@ float gTitlebarHeight = 42.0f;
 float gCaptionReserved = 120.0f;
 float gCaptionDragStartX = 280.0f;
 bool gAnimScheduled = false;
+bool gAnimTimerArmed = false;
 bool gInRenderFrame = false;
 bool gInvalidatePosted = false;
 ULONGLONG gLspWakeDeadline = 0;
@@ -309,9 +310,22 @@ void updateCursorShape() {
     SetCursor(gCursors[kind] ? gCursors[kind] : LoadCursorW(nullptr, IDC_ARROW));
 }
 
+void armAnimationTimer() {
+    // SetTimer would restart the countdown on every input event.
+    if (!gAnimTimerArmed) gAnimTimerArmed = SetTimer(mainHwnd, kTickTimerId, 16, nullptr) != 0;
+}
+
+void cancelAnimationTimer(HWND hwnd) {
+    if (gAnimTimerArmed) {
+        KillTimer(hwnd, kTickTimerId);
+        gAnimTimerArmed = false;
+    }
+}
+
 void renderCurrentFrame() {
     if (!gRenderer.ready()) return;
     gInvalidatePosted = false;
+    cancelAnimationTimer(mainHwnd);
     gInRenderFrame = true;
     const bool runTick = gAnimScheduled;
     gAnimScheduled = false;
@@ -332,7 +346,7 @@ void renderCurrentFrame() {
     if (wasSoftware != gRenderer.usingSoftware() && gRenderer.usingSoftware()) sweep_window_invalidate();
     if (gAnimScheduled && !gSmokeTestMode && mainHwnd) {
         if (gRenderer.needsFrameTimer() || presentHr == DXGI_STATUS_OCCLUDED || IsIconic(mainHwnd)) {
-            SetTimer(mainHwnd, kTickTimerId, 16, nullptr);
+            armAnimationTimer();
         } else {
             sweep_window_invalidate();
         }
@@ -736,7 +750,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (wp == kTickTimerId) {
-            KillTimer(hwnd, kTickTimerId);
+            cancelAnimationTimer(hwnd);
             if (gAnimScheduled) sweep_window_invalidate();
             return 0;
         }
@@ -785,7 +799,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
-        KillTimer(hwnd, kTickTimerId);
+        cancelAnimationTimer(hwnd);
         KillTimer(hwnd, kCursorTimerId);
         KillTimer(hwnd, kToastTimerId);
         KillTimer(hwnd, kLspWakeTimerId);
@@ -936,7 +950,7 @@ extern "C" void sweep_window_request_animation_frame(void) {
     gAnimScheduled = true;
     if (!gInRenderFrame && mainHwnd) {
         if (gRenderer.needsFrameTimer() || IsIconic(mainHwnd)) {
-            SetTimer(mainHwnd, kTickTimerId, 16, nullptr);
+            armAnimationTimer();
         } else {
             sweep_window_invalidate();
         }

@@ -54,6 +54,14 @@ pub fn expSmooth(current: *f32, target: f32, dt_ms: f32, tau_ms: f32, eps: f32) 
     return true;
 }
 
+/// Queue same-direction wheel input, but reverse from the displayed position,
+/// not from a destination the user hasn't reached yet.
+pub fn wheelTarget(current: f32, target: f32, delta: f32) f32 {
+    const pending = target - current;
+    const reverses = (delta < 0 and pending > 0) or (delta > 0 and pending < 0);
+    return (if (reverses) current else target) + delta;
+}
+
 /// Scales `bounds` uniformly around `(origin_x, origin_y)` for origin-aware popovers and menus.
 pub fn originScaleRect(bounds: Rect, origin_x: f32, origin_y: f32, scale: f32) Rect {
     return .{
@@ -62,6 +70,26 @@ pub fn originScaleRect(bounds: Rect, origin_x: f32, origin_y: f32, scale: f32) R
         .width = bounds.width * scale,
         .height = bounds.height * scale,
     };
+}
+
+test "wheel input queues in the same direction and reverses from what's visible" {
+    try std.testing.expectEqual(@as(f32, 180), wheelTarget(100, 140, 40));
+    try std.testing.expectEqual(@as(f32, 60), wheelTarget(100, 140, -40));
+    try std.testing.expectEqual(@as(f32, 20), wheelTarget(100, 60, -40));
+    try std.testing.expectEqual(@as(f32, 140), wheelTarget(100, 60, 40));
+    try std.testing.expectEqual(@as(f32, 140), wheelTarget(100, 140, 0));
+}
+
+test "scroll smoothing advances equally at different frame rates" {
+    var slow: f32 = 0;
+    var fast: f32 = 0;
+    _ = expSmooth(&slow, 120, 16, 28, 0.35);
+    _ = expSmooth(&fast, 120, 8, 28, 0.35);
+    _ = expSmooth(&fast, 120, 8, 28, 0.35);
+    try std.testing.expectApproxEqAbs(slow, fast, 0.001);
+    for (0..20) |_| _ = expSmooth(&slow, 120, 16, 28, 0.35);
+    try std.testing.expectEqual(@as(f32, 120), slow);
+    try std.testing.expect(!expSmooth(&slow, 120, 16, 28, 0.35));
 }
 
 test "motion curves hit endpoints and remain monotonic" {

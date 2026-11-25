@@ -21,4 +21,5 @@ test {
     _ = @import("workspace/file_tree.zig");
     _ = @import("workspace/pane_tree.zig");
     _ = @import("terminal/web_link.zig");
+    _ = @import("terminal/wheel_rows.zig");
 }

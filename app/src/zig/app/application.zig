@@ -178,12 +178,6 @@ pub const App = struct {
     last_tick_ms_f: f64 = 0,
     pane_focus_last_id: u32 = 0,
     pane_focus_t: f32 = 1.0,
-    caret_vis_x: f32 = 0,
-    caret_vis_y: f32 = 0,
-    caret_vis_doc_id: u32 = 0,
-    caret_vis_line: usize = 0,
-    caret_vis_col: usize = 0,
-    caret_vis_valid: bool = false,
 
     dragging_divider_id: ?u32 = null,
     dragging_sidebar_edge: bool = false,
@@ -370,7 +364,6 @@ pub const App = struct {
         self.lsp.setSearchPaths(cfg.lspSearchPaths());
         self.trust.loaded = smoke_test;
         self.lsp.trust = &self.trust;
-        self.last_tick_ms_f = platform.timeMs();
         const show_sidebar = self.settings.show_sidebar;
         const load_in_background = !smoke_test and (self.restore_session or platform.c.sweep_get_args_count() > 1);
         if (!load_in_background) try self.loadStartupState(show_sidebar, smoke_test);
@@ -1233,7 +1226,6 @@ pub const App = struct {
     fn afterFormatEdit(self: *App, doc: *Document) void {
         if (self.focusedEditorDocument() == doc) {
             self.dismissCompletion();
-            self.caret_vis_valid = false;
             if (self.panes.focusedLeaf()) |pane| self.ensureCaretVisible(doc, pane);
         }
         if (doc.search.query.items.len != 0) {
@@ -1774,46 +1766,35 @@ pub const App = struct {
         }
     }
 
-    fn targetScroll(self: *const App, t: scrollbar_mod.Target) f32 {
-        switch (t) {
-            .none => return 0.0,
-            .sidebar_v => return self.target_sidebar_scroll,
-            .editor_v => |pid| {
-                const leaf = self.panes.findLeaf(pid) orelse return 0.0;
-                const doc = self.docForLeaf(leaf) orelse return 0.0;
-                return doc.target_scroll_y;
-            },
-            .editor_h => |pid| {
-                const leaf = self.panes.findLeaf(pid) orelse return 0.0;
-                const doc = self.docForLeaf(leaf) orelse return 0.0;
-                return doc.target_scroll_x;
-            },
-        }
-    }
+    const ScrollMode = enum { absolute, page, wheel, hold };
 
-    fn setScrollForTarget(self: *App, t: scrollbar_mod.Target, value: f32, immediate: bool) void {
+    fn setScrollForTarget(self: *App, t: scrollbar_mod.Target, value: f32, mode: ScrollMode) void {
         const info = self.scrollInfoFor(t) orelse return;
-        const v = std.math.clamp(value, 0.0, info.m.max_scroll);
-        switch (t) {
-            .none => {},
-            .sidebar_v => {
-                self.target_sidebar_scroll = v;
-                if (immediate) self.sidebar_scroll = v;
-            },
-            .editor_v => |pid| {
+        const offsets: struct { current: *f32, target: *f32 } = switch (t) {
+            .none => return,
+            .sidebar_v => .{ .current = &self.sidebar_scroll, .target = &self.target_sidebar_scroll },
+            .editor_v, .editor_h => |pid| blk: {
                 const leaf = self.panes.findLeaf(pid) orelse return;
                 const doc = self.docForLeaf(leaf) orelse return;
-                doc.target_scroll_y = v;
-                self.scheduleSession();
-                if (immediate) doc.scroll_y = v;
+                break :blk if (t == .editor_v)
+                    .{ .current = &doc.scroll_y, .target = &doc.target_scroll_y }
+                else
+                    .{ .current = &doc.scroll_x, .target = &doc.target_scroll_x };
             },
-            .editor_h => |pid| {
-                const leaf = self.panes.findLeaf(pid) orelse return;
-                const doc = self.docForLeaf(leaf) orelse return;
-                doc.target_scroll_x = v;
-                self.scheduleSession();
-                if (immediate) doc.scroll_x = v;
-            },
+        };
+        const pos = switch (mode) {
+            .absolute => value,
+            .page => offsets.current.* + value,
+            .wheel => motion.wheelTarget(offsets.current.*, offsets.target.*, value),
+            .hold => offsets.current.*,
+        };
+        const v = std.math.clamp(pos, 0, info.m.max_scroll);
+        if (offsets.target.* != v) {
+            offsets.target.* = v;
+            if (t != .sidebar_v) self.scheduleSession();
+        }
+        if (mode == .absolute or mode == .hold or !platform.c.sweep_animations_enabled()) {
+            offsets.current.* = v;
         }
     }
 
@@ -1847,6 +1828,8 @@ pub const App = struct {
         const now = platform.tickMs();
         switch (sb.hit.part) {
             .thumb => {
+                // Stop any wheel animation before capturing a moving thumb.
+                self.setScrollForTarget(sb.target, 0, .hold);
                 self.scrollbars.dragging = sb.target;
                 self.scrollbars.drag_grab_offset = sb.hit.grab_offset;
                 self.scrollbars.notifyScroll(now);
@@ -1854,7 +1837,7 @@ pub const App = struct {
             .track_before, .track_after => {
                 const dir: f32 = if (sb.hit.part == .track_before) -1.0 else 1.0;
                 const page = sb.info.m.viewport_len * 0.85;
-                self.setScrollForTarget(sb.target, self.targetScroll(sb.target) + dir * page, false);
+                self.setScrollForTarget(sb.target, dir * page, .page);
                 self.scrollbars.notifyScroll(now);
             },
             .none => {},
@@ -2337,7 +2320,7 @@ pub const App = struct {
         } else if (row_top + 24.0 > v + view_h) {
             v = row_top + 24.0 - view_h;
         }
-        self.setScrollForTarget(.sidebar_v, v, true);
+        self.setScrollForTarget(.sidebar_v, v, .absolute);
     }
     fn cancelSidebarInline(self: *App) void {
         self.sidebar_inline_kind = .none;
@@ -4138,56 +4121,16 @@ pub const App = struct {
                 max_vis_cols = @max(max_vis_cols, col_cursor);
             }
 
-            // Multi-cursor carets on this line
-            if (focused and self.cursor_visible and doc.cursors.items.items.len > 1) {
+            // Draw carets from the same visible line data as the text, with no input lag.
+            if (focused and self.cursor_visible) {
                 for (doc.cursors.items.items) |sel| {
-                    if (sel.head >= range.start and sel.head <= range.end) {
+                    if (sel.head >= range.start and (sel.head <= range.end or sel.head < range.end_with_eol)) {
                         const col_bytes = @min(sel.head - range.start, line_slice.len);
                         const visual_c = visual_col.visualColAtByte(line_slice, col_bytes, doc.tab_size);
                         const cx = code_x + @as(f32, @floatFromInt(visual_c)) * self.ed_cell_w - doc.scroll_x;
                         platform.drawRoundedRect(cx, ly + 1, 2.0, self.ed_cell_h - 2, 1.0, 0, sp.cursor, 255);
                     }
                 }
-            }
-        }
-
-        // Single-caret glide in document coordinates so scrolling stays locked without lag.
-        if (focused and doc.cursors.items.items.len == 1) {
-            const prim_range = doc.table.lineRange(prim_lc.line);
-            const prim_line_len = prim_range.end - prim_range.start;
-            const prim_bytes = @min(doc.cursors.primarySelection().head - prim_range.start, @min(prim_line_len, 4096));
-            var prim_vis_col: usize = prim_bytes;
-            if (prim_bytes > 0) {
-                self.line_buf.resize(self.gpa, prim_bytes) catch {};
-                if (self.line_buf.items.len >= prim_bytes) {
-                    _ = doc.table.copyRange(prim_range.start, prim_range.start + prim_bytes, self.line_buf.items[0..prim_bytes]);
-                    prim_vis_col = visual_col.visualColAtByte(self.line_buf.items[0..prim_bytes], prim_bytes, doc.tab_size);
-                }
-            }
-            const target_cx = @as(f32, @floatFromInt(prim_vis_col)) * self.ed_cell_w;
-            const target_cy = @as(f32, @floatFromInt(prim_lc.line)) * self.ed_cell_h;
-            const anim_on = platform.c.sweep_animations_enabled();
-            if (!anim_on or !self.caret_vis_valid or self.caret_vis_doc_id != doc.id or
-                @abs(target_cx - self.caret_vis_x) > self.ed_cell_w * 20.0 or
-                @abs(target_cy - self.caret_vis_y) > self.ed_cell_h * 4.0)
-            {
-                self.caret_vis_x = target_cx;
-                self.caret_vis_y = target_cy;
-                self.caret_vis_doc_id = doc.id;
-                self.caret_vis_line = prim_lc.line;
-                self.caret_vis_col = prim_vis_col;
-                self.caret_vis_valid = true;
-            } else {
-                self.caret_vis_line = prim_lc.line;
-                self.caret_vis_col = prim_vis_col;
-                if (@abs(target_cx - self.caret_vis_x) > 0.25 or @abs(target_cy - self.caret_vis_y) > 0.25) {
-                    platform.c.sweep_window_request_animation_frame();
-                }
-            }
-            if (self.cursor_visible) {
-                const cx = code_x + self.caret_vis_x - doc.scroll_x;
-                const cy = content_y + 4.0 + self.caret_vis_y - doc.scroll_y;
-                platform.drawRoundedRect(cx, cy + 1, 2.0, self.ed_cell_h - 2, 1.0, 0, sp.cursor, 255);
             }
         }
 
@@ -4751,9 +4694,10 @@ pub const App = struct {
         const viewport = self.editorViewportRect(self.panes.focusedLeaf().?);
         const step = if (page) @max(self.ed_cell_h, viewport.height - self.ed_cell_h) else self.ed_cell_h;
         const delta = if (down) step else -step;
-        doc.target_scroll_y = std.math.clamp(doc.target_scroll_y + delta, 0, self.maxScrollY(doc, viewport.height));
+        doc.scroll_y = std.math.clamp(doc.scroll_y + delta, 0, self.maxScrollY(doc, viewport.height));
+        doc.target_scroll_y = doc.scroll_y;
         self.scheduleSession();
-        platform.c.sweep_window_request_animation_frame();
+        platform.c.sweep_window_invalidate();
     }
 
     fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(.c) bool {
@@ -5467,7 +5411,7 @@ pub const App = struct {
         }
 
         if (self.settings.show_sidebar and self.sidebarRect().contains(x, y)) {
-            self.setScrollForTarget(.sidebar_v, self.target_sidebar_scroll - notches * 48.0, false);
+            self.setScrollForTarget(.sidebar_v, -notches * 48.0, .wheel);
             self.scrollbars.notifyScroll(now);
             platform.c.sweep_window_request_animation_frame();
             platform.c.sweep_window_invalidate();
@@ -5479,22 +5423,20 @@ pub const App = struct {
                 if (leaf.kind == .terminal) {
                     if (leaf.terminal_id) |tid| {
                         if (self.findTerminal(tid)) |term| {
-                            const rows_delta: c_int = @intFromFloat(-notches * 3.0);
-                            if (rows_delta != 0) term.scrollLines(rows_delta);
-                            platform.c.sweep_window_invalidate();
+                            if (term.scrollWheel(delta_y)) platform.c.sweep_window_invalidate();
                         }
                     }
                     return;
                 }
-                const doc = self.docForLeaf(leaf) orelse return;
+                if (self.docForLeaf(leaf) == null) return;
                 if (delta_x != 0 or (mods & platform.c.SWEEP_MOD_SHIFT) != 0) {
                     const dx = if (delta_x != 0)
                         (@as(f32, @floatFromInt(delta_x)) / 120.0) * self.ed_cell_w * 4.0
                     else
                         -notches * self.ed_cell_w * 4.0;
-                    self.setScrollForTarget(.{ .editor_h = pid }, doc.target_scroll_x + dx, false);
+                    self.setScrollForTarget(.{ .editor_h = pid }, dx, .wheel);
                 } else {
-                    self.setScrollForTarget(.{ .editor_v = pid }, doc.target_scroll_y - notches * self.ed_cell_h * 3.5, false);
+                    self.setScrollForTarget(.{ .editor_v = pid }, -notches * self.ed_cell_h * 3.5, .wheel);
                 }
                 self.scrollbars.notifyScroll(now);
                 platform.c.sweep_window_request_animation_frame();
@@ -6061,7 +6003,7 @@ pub const App = struct {
             if (self.scrollInfoFor(self.scrollbars.dragging)) |info| {
                 const pos = if (info.o == .vertical) y else x;
                 const val = scrollbar_mod.pointerToScroll(info.m, info.o, pos, self.scrollbars.drag_grab_offset);
-                self.setScrollForTarget(self.scrollbars.dragging, val, true);
+                self.setScrollForTarget(self.scrollbars.dragging, val, .absolute);
                 self.scrollbars.notifyScroll(platform.tickMs());
                 platform.c.sweep_window_invalidate();
             }
@@ -6305,7 +6247,6 @@ pub const App = struct {
         const raw_dt = if (self.last_tick_ms_f > 0) now_ms - self.last_tick_ms_f else 16.0;
         const dt_ms: f32 = @floatCast(std.math.clamp(raw_dt, 1.0, 50.0));
         const dt_s: f32 = dt_ms * 0.001;
-        self.last_tick_ms_f = now_ms;
         const anim_on = platform.c.sweep_animations_enabled();
         var any_anim = false;
 
@@ -6359,13 +6300,6 @@ pub const App = struct {
             }
         }
 
-        if (self.caret_vis_valid and anim_on) {
-            const target_cx = @as(f32, @floatFromInt(self.caret_vis_col)) * self.ed_cell_w;
-            const target_cy = @as(f32, @floatFromInt(self.caret_vis_line)) * self.ed_cell_h;
-            if (motion.expSmooth(&self.caret_vis_x, target_cx, dt_ms, 22.0, 0.25)) any_anim = true;
-            if (motion.expSmooth(&self.caret_vis_y, target_cy, dt_ms, 22.0, 0.25)) any_anim = true;
-        }
-
         if (self.pane_focus_t < 1.0) {
             if (!anim_on) {
                 self.pane_focus_t = 1.0;
@@ -6392,6 +6326,8 @@ pub const App = struct {
             }
         }
 
+        // Don't advance a new animation by time spent idle between ticks.
+        self.last_tick_ms_f = if (any_anim) now_ms else 0;
         if (any_anim) platform.c.sweep_window_request_animation_frame();
     }
 
