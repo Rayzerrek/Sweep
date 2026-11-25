@@ -818,6 +818,22 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+bool nextWindowMessage(MSG& msg) {
+    for (;;) {
+        if (HANDLE timer = dialogAnimationTimer(); timer && WaitForSingleObject(timer, 0) == WAIT_OBJECT_0) {
+            advanceDialogAnimation();
+        }
+        if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) return msg.message != WM_QUIT;
+
+        // Wait for input or a palette frame without blocking the UI through a refresh.
+        const HANDLE timer = dialogAnimationTimer();
+        const DWORD result = MsgWaitForMultipleObjectsEx(timer ? 1 : 0, timer ? &timer : nullptr,
+                                                         INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (result == WAIT_FAILED) return GetMessageW(&msg, nullptr, 0, 0) > 0;
+        if (timer && result == WAIT_OBJECT_0) advanceDialogAnimation();
+    }
+}
+
 } // namespace
 
 HWND sweep_native_window() {
@@ -919,7 +935,7 @@ extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test)
     if (gCloseAfterStartup) PostMessageW(mainHwnd, WM_CLOSE, 0, 0);
 
     MSG msg = {};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    while (nextWindowMessage(msg)) {
         if (routeDialogMessage(msg)) continue;
         if (msg.hwnd == mainHwnd && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)) {
             // Consumed shortcuts (including a rejected second chord stroke) must not type.
@@ -1111,10 +1127,6 @@ extern "C" void sweep_draw_text_ui(float x, float y, float max_w, float h, const
 
 extern "C" float sweep_measure_text_ui(const uint8_t* utf8, size_t len, uint32_t style_flags) {
     return gRenderer.fonts.measureUiWidth(style_flags, utf8, len);
-}
-
-extern "C" float sweep_ui_code_cell_width(void) {
-    return gRenderer.fonts.codeUiCellWidth();
 }
 
 extern "C" void sweep_draw_text_code(float x, float y, float max_w, float h, const uint8_t* utf8, size_t len, uint32_t style_flags, uint32_t rgb, uint8_t alpha, bool use_terminal_font) {

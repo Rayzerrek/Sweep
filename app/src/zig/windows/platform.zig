@@ -117,10 +117,6 @@ pub fn measureTextUi(utf8: []const u8, style_flags: u32) f32 {
     return c.sweep_measure_text_ui(utf8.ptr, utf8.len, style_flags);
 }
 
-pub fn uiCodeCellWidth() f32 {
-    return c.sweep_ui_code_cell_width();
-}
-
 pub fn drawTextUi(x: f32, y: f32, max_w: f32, h: f32, utf8: []const u8, style_flags: u32, rgb: u32, alpha: u8) void {
     if (utf8.len == 0) return;
     c.sweep_draw_text_ui(x, y, max_w, h, utf8.ptr, utf8.len, style_flags, rgb, alpha);

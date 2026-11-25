@@ -6,6 +6,8 @@
 
 namespace sweep::dialog {
 
+static HANDLE listFrameTimer = nullptr;
+
 static void setDarkScrollTheme(HWND ctrl) {
     SetWindowTheme(ctrl, state.palette.is_dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
 }
@@ -79,11 +81,10 @@ void resetListScrollState() {
     state.listScrollHoverT = 0.0f;
     state.listScrollActivityT = 0.0f;
     state.listScrollGrabOffset = 0.0f;
-    state.listScrollLastTickMs = 0;
-    state.listScrollLastActivityMs = 0;
+    state.listScrollLastTickMs = 0.0;
+    state.listScrollLastActivityMs = 0.0;
     state.listScrollHovered = false;
     state.listScrollDragging = false;
-    state.listScrollTimerActive = false;
 }
 
 static float clampFloat(float v, float lo, float hi) {
@@ -106,25 +107,74 @@ static void clampListScroll(HWND list) {
     state.listTargetScrollY = clampFloat(state.listTargetScrollY, 0.0f, m.maxScroll);
 }
 
-static void ensureListScrollTimer(HWND list) {
-    if (!list || state.listScrollTimerActive) return;
-    if (SetTimer(list, timerIdListScroll, 16, nullptr) != 0) {
-        state.listScrollTimerActive = true;
-    }
-}
-
 static void stopListScrollTimer(HWND list) {
     if (!list || !state.listScrollTimerActive) return;
-    KillTimer(list, timerIdListScroll);
+    if (listFrameTimer) {
+        CloseHandle(listFrameTimer);
+        listFrameTimer = nullptr;
+    } else {
+        KillTimer(list, timerIdListScroll);
+    }
     state.listScrollTimerActive = false;
 }
 
+static float scrollbarHoverTarget() {
+    return (state.listScrollHovered || state.listScrollDragging) ? 1.0f : 0.0f;
+}
+
+static void finishListScroll(HWND list) {
+    state.listScrollY = state.listTargetScrollY;
+    state.listScrollHoverT = scrollbarHoverTarget();
+    state.listScrollActivityT = 0.0f;
+    stopListScrollTimer(list);
+}
+
+static LONG listFrameIntervalMs(HWND list) {
+    MONITORINFOEXW monitor = {};
+    monitor.cbSize = sizeof(monitor);
+    DEVMODEW mode = {};
+    mode.dmSize = sizeof(mode);
+    if (GetMonitorInfoW(MonitorFromWindow(list, MONITOR_DEFAULTTONEAREST), &monitor) &&
+        EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1) {
+        // Round down so the timer doesn't consistently undersample the display.
+        return static_cast<LONG>((mode.dmDisplayFrequency <= 1000) ? 1000 / mode.dmDisplayFrequency : 1);
+    }
+    return 16;
+}
+
+static bool startListFrameTimer(HWND list) {
+    listFrameTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                           TIMER_MODIFY_STATE | SYNCHRONIZE);
+    if (!listFrameTimer) return false;
+    const LONG interval = listFrameIntervalMs(list);
+    LARGE_INTEGER due = {};
+    due.QuadPart = -1;
+    if (SetWaitableTimer(listFrameTimer, &due, interval, nullptr, nullptr, FALSE)) return true;
+    CloseHandle(listFrameTimer);
+    listFrameTimer = nullptr;
+    return false;
+}
+
+static void ensureListScrollTimer(HWND list) {
+    if (!sweep_animations_enabled()) {
+        finishListScroll(list);
+    } else if (!state.listScrollTimerActive) {
+        state.listScrollLastTickMs = sweep_time_ms();
+        state.listScrollTimerActive = startListFrameTimer(list) || SetTimer(list, timerIdListScroll, 16, nullptr) != 0;
+        if (!state.listScrollTimerActive) finishListScroll(list);
+    }
+}
+
 static void notifyListScrollActivity(HWND list) {
-    const ULONGLONG now = GetTickCount64();
     state.listScrollActivityT = 1.0f;
-    state.listScrollLastActivityMs = now;
-    state.listScrollLastTickMs = now;
+    state.listScrollLastActivityMs = sweep_time_ms();
     ensureListScrollTimer(list);
+}
+
+static float approach(float value, float target, float dt, float timeConstant, float epsilon) {
+    // Use elapsed time so wheel events and uneven timer ticks don't change the easing.
+    const float remaining = (value - target) * expf(-dt / timeConstant);
+    return fabsf(remaining) <= epsilon ? target : target + remaining;
 }
 
 static void ensureListItemVisible(HWND list, int index) {
@@ -146,9 +196,6 @@ static void ensureListItemVisible(HWND list, int index) {
     nextScroll = clampFloat(nextScroll, 0.0f, m.maxScroll);
     state.listScrollY = nextScroll;
     state.listTargetScrollY = nextScroll;
-    if (m.scrollable) {
-        notifyListScrollActivity(list);
-    }
 }
 
 static int listItemAtDip(HWND list, float xDip, float yDip) {
@@ -158,9 +205,44 @@ static int listItemAtDip(HWND list, float xDip, float yDip) {
     if (xDip >= vw || yDip >= vh) return -1;
     const ListScrollMetrics m = computeListScrollMetrics(vw, vh, state.listScrollY, state.listScrollHoverT);
     if (m.scrollable && xDip >= m.hitX) return -1;
-    const int idx = static_cast<int>(floorf((yDip + state.listScrollY) / listRowHeightDip));
+    const int idx = listRowAtPixel(px(yDip) + px(state.listScrollY));
     if (idx < 0 || static_cast<size_t>(idx) >= state.visibleCount) return -1;
     return idx;
+}
+
+static void advanceListScroll(HWND list) {
+    if (!state.listScrollTimerActive) return;
+    const float prevY = state.listScrollY;
+    const float prevHover = state.listScrollHoverT;
+    const float prevActivity = state.listScrollActivityT;
+    if (!sweep_animations_enabled()) {
+        finishListScroll(list);
+    } else {
+        const double now = sweep_time_ms();
+        const float dt = fmaxf(0.0f, static_cast<float>(now - state.listScrollLastTickMs));
+        state.listScrollLastTickMs = now;
+
+        const float targetHover = scrollbarHoverTarget();
+        state.listScrollHoverT = approach(prevHover, targetHover, dt, 22.0f, 0.01f);
+        state.listScrollY = approach(prevY, state.listTargetScrollY, dt, 48.0f, 0.35f);
+
+        if (state.listScrollDragging) {
+            state.listScrollLastActivityMs = now;
+        } else if (prevActivity > 0.0f) {
+            const float t = clampFloat(static_cast<float>((now - state.listScrollLastActivityMs - 500.0) / 900.0), 0.0f, 1.0f);
+            state.listScrollActivityT = 1.0f - t * t * (3.0f - 2.0f * t);
+        }
+
+        if (state.listScrollHoverT == targetHover && state.listScrollY == state.listTargetScrollY &&
+            state.listScrollActivityT == 0.0f && !state.listScrollDragging) {
+            stopListScrollTimer(list);
+        }
+    }
+    if (prevY != state.listScrollY || prevHover != state.listScrollHoverT || prevActivity != state.listScrollActivityT) {
+        InvalidateRect(list, nullptr, FALSE);
+        // Don't queue a second, low-priority message after the frame timer has fired.
+        UpdateWindow(list);
+    }
 }
 
 static LRESULT CALLBACK customListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -201,7 +283,6 @@ static LRESULT CALLBACK customListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         bool redraw = false;
         if (state.listScrollHovered != overSb) {
             state.listScrollHovered = overSb;
-            state.listScrollLastTickMs = GetTickCount64();
             ensureListScrollTimer(hwnd);
             redraw = true;
         }
@@ -221,7 +302,6 @@ static LRESULT CALLBACK customListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         }
         if (state.listScrollHovered) {
             state.listScrollHovered = false;
-            state.listScrollLastTickMs = GetTickCount64();
             ensureListScrollTimer(hwnd);
             redraw = true;
         }
@@ -239,6 +319,7 @@ static LRESULT CALLBACK customListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         if (m.scrollable && xDip >= m.hitX) {
             if (yDip >= m.thumbY && yDip <= m.thumbY + m.thumbH) {
                 state.listScrollDragging = true;
+                state.listTargetScrollY = state.listScrollY;
                 state.listScrollGrabOffset = yDip - m.thumbY;
                 SetCapture(hwnd);
                 notifyListScrollActivity(hwnd);
@@ -253,6 +334,7 @@ static LRESULT CALLBACK customListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
 
         const int idx = listItemAtDip(hwnd, xDip, yDip);
         if (idx >= 0) {
+            state.listTargetScrollY = state.listScrollY;
             state.pressedListIndex = idx;
             state.selectedListIndex = idx;
             SetCapture(hwnd);
@@ -277,7 +359,6 @@ static LRESULT CALLBACK customListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             const float curYDip = static_cast<float>(pt.y) * inv;
             state.listScrollHovered = m.scrollable && curXDip >= m.hitX && curXDip <= m.hitX + m.hitW &&
                 curYDip >= 0.0f && curYDip <= vh;
-            state.listScrollLastTickMs = GetTickCount64();
             ensureListScrollTimer(hwnd);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -311,7 +392,6 @@ static LRESULT CALLBACK customListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         if (state.listScrollDragging || state.pressedListIndex >= 0) {
             state.listScrollDragging = false;
             state.pressedListIndex = -1;
-            state.listScrollLastTickMs = GetTickCount64();
             ensureListScrollTimer(hwnd);
             InvalidateRect(hwnd, nullptr, FALSE);
         }
@@ -321,8 +401,12 @@ static LRESULT CALLBACK customListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         float vw = 0.0f, vh = 0.0f;
         listViewportDip(hwnd, vw, vh);
         const ListScrollMetrics m = computeListScrollMetrics(vw, vh, state.listScrollY, state.listScrollHoverT);
-        if (m.scrollable) {
-            state.listTargetScrollY = clampFloat(state.listTargetScrollY - notches * (listRowHeightDip * 2.5f), 0.0f, m.maxScroll);
+        if (m.scrollable && !state.listScrollDragging && state.pressedListIndex < 0) {
+            const float delta = -notches * (listRowHeightDip * 2.5f);
+            if (delta * (state.listTargetScrollY - state.listScrollY) < 0.0f) {
+                state.listTargetScrollY = state.listScrollY;
+            }
+            state.listTargetScrollY = clampFloat(state.listTargetScrollY + delta, 0.0f, m.maxScroll);
             state.hoveredListIndex = -1;
             notifyListScrollActivity(hwnd);
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -331,47 +415,13 @@ static LRESULT CALLBACK customListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
     }
     case WM_TIMER:
         if (wp == timerIdListScroll) {
-            const ULONGLONG now = GetTickCount64();
-            float dt = (state.listScrollLastTickMs == 0 || now <= state.listScrollLastTickMs)
-                ? 16.0f
-                : static_cast<float>(now - state.listScrollLastTickMs);
-            if (dt < 1.0f) dt = 1.0f;
-            if (dt > 48.0f) dt = 48.0f;
-            state.listScrollLastTickMs = now;
-
-            const float targetHover = (state.listScrollHovered || state.listScrollDragging) ? 1.0f : 0.0f;
-            if (state.listScrollHoverT < targetHover) {
-                state.listScrollHoverT = fminf(targetHover, state.listScrollHoverT + dt / 110.0f);
-            } else if (state.listScrollHoverT > targetHover) {
-                state.listScrollHoverT = fmaxf(targetHover, state.listScrollHoverT - dt / 110.0f);
-            }
-
-            if (state.listScrollDragging) {
-                state.listScrollActivityT = 1.0f;
-                state.listScrollLastActivityMs = now;
-            } else if (now > state.listScrollLastActivityMs && (now - state.listScrollLastActivityMs) > 500) {
-                state.listScrollActivityT = fmaxf(0.0f, state.listScrollActivityT - dt / 900.0f);
-            }
-
-            if (fabsf(state.listTargetScrollY - state.listScrollY) > 0.35f) {
-                state.listScrollY += (state.listTargetScrollY - state.listScrollY) * fminf(1.0f, dt / 55.0f);
-            } else {
-                state.listScrollY = state.listTargetScrollY;
-            }
-
-            const bool stillAnimating = (state.listScrollHoverT != targetHover) ||
-                (state.listScrollActivityT > 0.001f) ||
-                state.listScrollDragging ||
-                (state.listScrollY != state.listTargetScrollY);
-            if (!stillAnimating) {
-                stopListScrollTimer(hwnd);
-            }
-            InvalidateRect(hwnd, nullptr, FALSE);
+            if (!listFrameTimer) advanceListScroll(hwnd);
             return 0;
         }
         break;
     case WM_DESTROY:
         stopListScrollTimer(hwnd);
+        releaseListPaintBuffer();
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -606,9 +656,21 @@ void layoutDialogControls() {
         }
     };
 
-    if (state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN) {
-        place(idQuery, px(38), px(18), w - px(58), px(24));
-        place(idList, px(12), px(54), w - px(24), h - px(96));
+    if (isPickerDialog()) {
+        const RECT frame = pickerQueryFrame(w);
+        int editHeight = px(20);
+        if (HDC dc = GetDC(state.window)) {
+            HGDIOBJ oldFont = SelectObject(dc, state.font);
+            TEXTMETRICW metrics = {};
+            if (GetTextMetricsW(dc, &metrics)) editHeight = metrics.tmHeight + px(2);
+            if (oldFont) SelectObject(dc, oldFont);
+            ReleaseDC(state.window, dc);
+        }
+        const int inset = px(7);
+        place(idQuery, frame.left + inset, (frame.top + frame.bottom - editHeight) / 2,
+              frame.right - frame.left - 2 * inset, editHeight);
+        const int listTop = frame.bottom + px(4);
+        place(idList, px(12), listTop, w - px(24), h - px(42) - listTop);
     } else if (state.kind == SWEEP_DIALOG_QUICK_INPUT) {
         place(idTitle, px(20), px(14), w - px(40), px(20));
         place(idQuery, px(20), px(46), w - px(40), px(26));
@@ -712,9 +774,20 @@ bool navigateListFromEdit(HWND list, WPARAM key) {
     else sel = sel + 8 < count ? sel + 8 : count - 1;
     state.hoveredListIndex = -1;
     state.selectedListIndex = sel;
+    state.listTargetScrollY = state.listScrollY;
     ensureListItemVisible(list, sel);
     InvalidateRect(list, nullptr, FALSE);
     return true;
 }
 
 } // namespace sweep::dialog
+
+HANDLE dialogAnimationTimer() {
+    return sweep::dialog::listFrameTimer;
+}
+
+void advanceDialogAnimation() {
+    using namespace sweep::dialog;
+    if (!state.window) return;
+    if (HWND list = GetDlgItem(state.window, idList)) advanceListScroll(list);
+}

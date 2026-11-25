@@ -18,7 +18,6 @@ public:
     IDWriteTextFormat* editorFont(uint32_t styleFlags) const { return editorFonts[styleFlags & 3].Get(); }
     IDWriteTextFormat* terminalFont(uint32_t styleFlags) const { return terminalFonts[styleFlags & 3].Get(); }
     IDWriteTextFormat* uiFont(uint32_t styleFlags) const;
-    float codeUiCellWidth() const { return uiCodeCellW; }
     IDWriteTypography* codeTypography() const { return typography.Get(); }
 
     HRESULT measureText(IDWriteTextFormat* fmt, const uint8_t* utf8, size_t len, bool ligatures,
@@ -53,9 +52,7 @@ private:
     wchar_t codeFamily[128] = {};
     float codeEdSize = 0.0f;
     float codeTermSize = 0.0f;
-    float uiCodeCellW = 7.2f;
 
     HRESULT buildMonoSet(const wchar_t* family, float size, SweepComPtr<IDWriteTextFormat> (&out)[4], float& cellW, float& cellH);
     HRESULT buildUiFonts();
-    HRESULT buildUiCodeFonts(const wchar_t* family);
 };

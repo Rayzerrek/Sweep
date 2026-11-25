@@ -46,16 +46,9 @@ void FontManager::shutdown() {
 
 HRESULT FontManager::buildUiFonts() {
     if (!dwrite || !systemFonts) return E_UNEXPECTED;
-    const wchar_t* uiFamily = L"Segoe UI";
-    UINT32 idx = 0;
-    BOOL exists = FALSE;
-    if (SUCCEEDED(systemFonts->FindFamilyName(L"Segoe UI Variable Text", &idx, &exists)) && exists) {
-        uiFamily = L"Segoe UI Variable Text";
-    }
-
     auto make = [&](DWRITE_FONT_WEIGHT weight, float size, SweepComPtr<IDWriteTextFormat>& dst) -> HRESULT {
         SweepComPtr<IDWriteTextFormat> fmt;
-        HRESULT r = dwrite->CreateTextFormat(uiFamily, systemFonts.Get(), weight, DWRITE_FONT_STYLE_NORMAL,
+        HRESULT r = dwrite->CreateTextFormat(L"Segoe UI", systemFonts.Get(), weight, DWRITE_FONT_STYLE_NORMAL,
                                              DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", &fmt);
         if (SUCCEEDED(r)) r = fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         if (SUCCEEDED(r)) {
@@ -75,65 +68,8 @@ HRESULT FontManager::buildUiFonts() {
     if (SUCCEEDED(hr)) hr = make(DWRITE_FONT_WEIGHT_NORMAL, 11.5f, uiSmall);
     if (SUCCEEDED(hr)) hr = make(DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.5f, uiSmallBold);
     if (SUCCEEDED(hr)) hr = make(DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0f, uiTitle);
-    return hr;
-}
-
-HRESULT FontManager::buildUiCodeFonts(const wchar_t* family) {
-    if (!dwrite || !systemFonts || !family) return E_INVALIDARG;
-
-    UINT32 familyIndex = 0;
-    BOOL exists = FALSE;
-    HRESULT hr = systemFonts->FindFamilyName(family, &familyIndex, &exists);
-    if (FAILED(hr)) return hr;
-    if (!exists) {
-        const wchar_t* fallbacks[] = { L"Cascadia Code", L"Cascadia Mono", L"Consolas", L"Courier New" };
-        for (const wchar_t* fb : fallbacks) {
-            hr = systemFonts->FindFamilyName(fb, &familyIndex, &exists);
-            if (FAILED(hr)) return hr;
-            if (exists) {
-                family = fb;
-                break;
-            }
-        }
-        if (!exists) return DWRITE_E_NOFONT;
-    }
-
-    auto makeCode = [&](DWRITE_FONT_WEIGHT weight, SweepComPtr<IDWriteTextFormat>& dst) -> HRESULT {
-        SweepComPtr<IDWriteTextFormat> fmt;
-        HRESULT r = dwrite->CreateTextFormat(family, systemFonts.Get(), weight, DWRITE_FONT_STYLE_NORMAL,
-                                             DWRITE_FONT_STRETCH_NORMAL, 12.0f, L"en-us", &fmt);
-        if (SUCCEEDED(r)) r = fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        if (SUCCEEDED(r)) {
-            SweepComPtr<IDWriteInlineObject> ellipsis;
-            if (SUCCEEDED(dwrite->CreateEllipsisTrimmingSign(fmt.Get(), &ellipsis))) {
-                DWRITE_TRIMMING trimming = {};
-                trimming.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
-                fmt->SetTrimming(&trimming, ellipsis.Get());
-            }
-            dst = fmt;
-        }
-        return r;
-    };
-
-    SweepComPtr<IDWriteTextFormat> normal;
-    SweepComPtr<IDWriteTextFormat> bold;
-    hr = makeCode(DWRITE_FONT_WEIGHT_NORMAL, normal);
-    if (SUCCEEDED(hr)) hr = makeCode(DWRITE_FONT_WEIGHT_SEMI_BOLD, bold);
-    if (SUCCEEDED(hr)) {
-        SweepComPtr<IDWriteTextLayout> measure;
-        hr = dwrite->CreateTextLayout(L"M", 1, normal.Get(), 200.0f, 200.0f, &measure);
-        if (SUCCEEDED(hr)) {
-            DWRITE_TEXT_METRICS tm = {};
-            hr = measure->GetMetrics(&tm);
-            if (SUCCEEDED(hr) && isfinite(tm.width) && tm.width > 0.0f) {
-                uiCodeCellW = tm.width;
-            }
-        }
-    }
-    if (SUCCEEDED(hr)) {
-        uiCode = normal;
-        uiCodeBold = bold;
-    }
+    if (SUCCEEDED(hr)) hr = make(DWRITE_FONT_WEIGHT_NORMAL, 12.0f, uiCode);
+    if (SUCCEEDED(hr)) hr = make(DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0f, uiCodeBold);
     return hr;
 }
 
@@ -212,7 +148,7 @@ HRESULT FontManager::buildMonoSet(const wchar_t* family, float size, SweepComPtr
 HRESULT FontManager::setCodeFonts(const wchar_t* family, float editorSize, float terminalSize,
                                     float& outEdW, float& outEdH, float& outTermW, float& outTermH) {
     if (!family) return E_INVALIDARG;
-    if (editorFonts[0] && terminalFonts[0] && uiCode &&
+    if (editorFonts[0] && terminalFonts[0] &&
         codeEdSize == editorSize && codeTermSize == terminalSize &&
         wcscmp(codeFamily, family) == 0) {
         return S_OK;
@@ -221,12 +157,10 @@ HRESULT FontManager::setCodeFonts(const wchar_t* family, float editorSize, float
     if (FAILED(hr)) return hr;
     hr = buildMonoSet(family, terminalSize, terminalFonts, outTermW, outTermH);
     if (FAILED(hr)) return hr;
-    (void)buildUiCodeFonts(family);
     wcsncpy(codeFamily, family, ARRAYSIZE(codeFamily) - 1);
     codeFamily[ARRAYSIZE(codeFamily) - 1] = 0;
     codeEdSize = editorSize;
     codeTermSize = terminalSize;
-    memset(widthCache, 0, sizeof(widthCache));
     return S_OK;
 }
 

@@ -368,8 +368,7 @@ fn drawHighlightedCodeLabel(
         }
         break :blk true;
     };
-    const cell_w = platform.uiCodeCellWidth();
-    if (!is_ascii or prefix.len == 0 or cell_w <= 0.1 or label.len > 64) {
+    if (!is_ascii or prefix.len == 0 or label.len > 64) {
         platform.drawTextUi(x, y, max_w, h, label, 2, primary_rgb, alpha);
         return @min(platform.measureTextUi(label, 2), max_w);
     }
@@ -395,14 +394,15 @@ fn drawHighlightedCodeLabel(
         var j = i + 1;
         while (j < label.len and match_mask[j] == matched) : (j += 1) {}
         const seg = label[i..j];
-        const seg_w = @as(f32, @floatFromInt(seg.len)) * cell_w;
+        const style: u32 = if (matched) 3 else 2;
+        const seg_w = platform.measureTextUi(seg, style);
         const avail = max_w - (cur_x - x);
         if (avail <= 2.0) break;
-        platform.drawTextUi(cur_x, y, @min(seg_w + 4.0, avail), h, seg, if (matched) 3 else 2, if (matched) primary_rgb else dim_rgb, alpha);
+        platform.drawTextUi(cur_x, y, @min(seg_w + 4.0, avail), h, seg, style, if (matched) primary_rgb else dim_rgb, alpha);
         cur_x += seg_w;
         i = j;
     }
-    return @min(@as(f32, @floatFromInt(label.len)) * cell_w, max_w);
+    return @min(cur_x - x, max_w);
 }
 
 fn drawDocCard(db: Rect, item: lsp_mod.Item, bg: u32, border: u32, cp: theme.ChromePalette, alpha: u8) void {
@@ -564,11 +564,9 @@ pub fn drawSignatureHelp(
         const before = sig.label[0..ps];
         const active = sig.label[ps..pe];
         const after = sig.label[pe..];
-        const cell_w = platform.uiCodeCellWidth();
-        const is_ascii = isAsciiSlice(sig.label);
-        if (is_ascii and cell_w > 0.1 and ps < pe) {
-            const bw = @as(f32, @floatFromInt(before.len)) * cell_w;
-            const aw = @as(f32, @floatFromInt(active.len)) * cell_w;
+        if (isAsciiSlice(sig.label) and ps < pe) {
+            const bw = platform.measureTextUi(before, 2);
+            const aw = platform.measureTextUi(active, 3);
             if (before.len > 0) platform.drawTextUi(tx, y + 6.0, @min(bw + 4.0, max_sig_w), 18.0, before, 2, cp.text_muted, 240);
             if (bw < max_sig_w) {
                 const ax = tx + bw;

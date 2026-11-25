@@ -109,8 +109,8 @@ struct DialogState {
     float listScrollHoverT = 0.0f;
     float listScrollActivityT = 0.0f;
     float listScrollGrabOffset = 0.0f;
-    ULONGLONG listScrollLastTickMs = 0;
-    ULONGLONG listScrollLastActivityMs = 0;
+    double listScrollLastTickMs = 0.0;
+    double listScrollLastActivityMs = 0.0;
     bool listScrollHovered = false;
     bool listScrollDragging = false;
     bool listScrollTimerActive = false;
@@ -134,6 +134,20 @@ extern DialogState state;
 
 inline int px(float dip) {
     return static_cast<int>(dip * state.scale + 0.5f);
+}
+
+inline bool isPickerDialog() {
+    return state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN;
+}
+
+inline RECT pickerQueryFrame(LONG width) {
+    return { px(8), px(8), width - px(8), px(40) };
+}
+
+inline int listRowAtPixel(int contentY) {
+    int idx = static_cast<int>(static_cast<float>(contentY) / (state.scale * listRowHeightDip));
+    if (px(static_cast<float>(idx + 1) * listRowHeightDip) <= contentY) ++idx;
+    return idx;
 }
 
 inline COLORREF toColorRef(uint32_t rgb) {
@@ -161,6 +175,7 @@ void paintComboControl(HDC dc, HWND combo);
 void drawOwnerItem(const DRAWITEMSTRUCT& dis);
 ListScrollMetrics computeListScrollMetrics(float viewportW, float viewportH, float scrollDip, float hoverT);
 void paintDialogList(HDC dc, HWND list);
+void releaseListPaintBuffer();
 void resetListScrollState();
 
 } // namespace sweep::dialog

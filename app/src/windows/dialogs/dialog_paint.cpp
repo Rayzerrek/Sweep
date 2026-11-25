@@ -72,6 +72,10 @@ static void fillRoundedRect(HDC dc, RECT rc, COLORREF fill, COLORREF border, flo
 
 RECT editFrame(HWND edit) {
     RECT rc = {};
+    if (isPickerDialog() && GetDlgCtrlID(edit) == idQuery) {
+        GetClientRect(state.window, &rc);
+        return pickerQueryFrame(rc.right);
+    }
     GetWindowRect(edit, &rc);
     MapWindowPoints(nullptr, state.window, reinterpret_cast<POINT*>(&rc), 2);
     InflateRect(&rc, px(6), px(4));
@@ -80,7 +84,10 @@ RECT editFrame(HWND edit) {
 
 static void drawEditFrame(HDC dc, int id) {
     if (HWND edit = GetDlgItem(state.window, id); edit && IsWindowVisible(edit)) {
-        const COLORREF border = GetFocus() == edit ? focusBorder() : toColorRef(state.palette.border);
+        COLORREF border = toColorRef(state.palette.border);
+        if (GetFocus() == edit) {
+            border = isPickerDialog() ? blendColor(border, toColorRef(state.palette.text_primary), 0.18f) : focusBorder();
+        }
         fillRoundedRect(dc, editFrame(edit), fieldBg(), border, static_cast<float>(px(5)));
     }
 }
@@ -96,31 +103,8 @@ void paintDialogBackground(HDC dc, RECT client) {
 
     SetBkMode(dc, TRANSPARENT);
 
-    if (state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN) {
+    if (isPickerDialog()) {
         drawEditFrame(dc, idQuery);
-        if (HWND edit = GetDlgItem(state.window, idQuery)) {
-            const RECT frame = editFrame(edit);
-            const int cy = (frame.top + frame.bottom) / 2;
-            const int penW = px(1.3f) > 1 ? px(1.3f) : 1;
-            HPEN pen = CreatePen(PS_SOLID, penW, muted);
-            HGDIOBJ oldPen = SelectObject(dc, pen);
-            HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-            if (state.kind == SWEEP_DIALOG_COMMAND_PALETTE) {
-                const int x = frame.left + px(12.0f);
-                const POINT chevron[] = {
-                    { x, cy - px(3.5f) }, { x + px(4.0f), cy }, { x, cy + px(3.5f) },
-                };
-                Polyline(dc, chevron, ARRAYSIZE(chevron));
-            } else {
-                const int cx = frame.left + px(14.0f);
-                Ellipse(dc, cx - px(4.0f), cy - px(4.5f), cx + px(3.5f), cy + px(3.0f));
-                MoveToEx(dc, cx + px(2.5f), cy + px(2.0f), nullptr);
-                LineTo(dc, cx + px(5.5f), cy + px(5.0f));
-            }
-            SelectObject(dc, oldBrush);
-            SelectObject(dc, oldPen);
-            DeleteObject(pen);
-        }
         if (state.visibleCount == 0) {
             RECT emptyRc = { px(20), px(64), client.right - px(20), px(110) };
             HGDIOBJ old = SelectObject(dc, state.font);
@@ -266,7 +250,7 @@ static void drawListItemRow(HDC dc, int idx, const RECT& itemRect) {
             label.right = detail.left - px(14);
         }
     }
-    SelectObject(dc, selected ? state.boldFont : state.font);
+    SelectObject(dc, state.font);
     SetTextColor(dc, toColorRef(state.palette.text_primary));
     DrawTextW(dc, item.label, -1, &label, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
     SelectObject(dc, old);
@@ -340,20 +324,38 @@ static void paintListScrollbar(HDC dc, const ListScrollMetrics& m) {
     fillRoundedRect(dc, th, thumbFill, thumbFill, static_cast<float>(th.right - th.left) * 0.5f);
 }
 
+static HDC listPaintDc = nullptr;
+static HBITMAP listPaintBitmap = nullptr;
+static SIZE listPaintSize = {};
+
+void releaseListPaintBuffer() {
+    if (listPaintDc) DeleteDC(listPaintDc);
+    if (listPaintBitmap) DeleteObject(listPaintBitmap);
+    listPaintDc = nullptr;
+    listPaintBitmap = nullptr;
+    listPaintSize = {};
+}
+
+static HDC listPaintBuffer(HDC dc, LONG width, LONG height) {
+    if (listPaintDc && listPaintSize.cx == width && listPaintSize.cy == height) return listPaintDc;
+
+    releaseListPaintBuffer();
+    listPaintDc = CreateCompatibleDC(dc);
+    listPaintBitmap = listPaintDc ? CreateCompatibleBitmap(dc, width, height) : nullptr;
+    if (!listPaintBitmap || !SelectObject(listPaintDc, listPaintBitmap)) {
+        releaseListPaintBuffer();
+        return dc;
+    }
+    listPaintSize = { width, height };
+    return listPaintDc;
+}
+
 void paintDialogList(HDC dc, HWND list) {
     RECT rc = {};
     GetClientRect(list, &rc);
     if (rc.right <= 0 || rc.bottom <= 0) return;
 
-    HDC memDc = CreateCompatibleDC(dc);
-    HBITMAP memBmp = memDc ? CreateCompatibleBitmap(dc, rc.right, rc.bottom) : nullptr;
-    HGDIOBJ oldBmp = nullptr;
-    HDC targetDc = dc;
-    if (memDc && memBmp) {
-        oldBmp = SelectObject(memDc, memBmp);
-        targetDc = memDc;
-    }
-
+    HDC targetDc = listPaintBuffer(dc, rc.right, rc.bottom);
     FillRect(targetDc, &rc, state.bgBrush);
 
     const float viewportW = static_cast<float>(rc.right) / state.scale;
@@ -362,27 +364,23 @@ void paintDialogList(HDC dc, HWND list) {
     const LONG rowRight = m.scrollable ? (rc.right - px(12.0f)) : rc.right;
 
     if (state.visibleCount > 0) {
-        int first = static_cast<int>(floorf(state.listScrollY / listRowHeightDip));
-        if (first < 0) first = 0;
-        int last = static_cast<int>(floorf((state.listScrollY + viewportH) / listRowHeightDip));
+        // Round the translation once so rows keep their height at fractional DPI.
+        const int scrollPx = px(state.listScrollY);
+        const int first = listRowAtPixel(scrollPx);
+        int last = listRowAtPixel(scrollPx + rc.bottom - 1);
         const int maxIdx = static_cast<int>(state.visibleCount) - 1;
         if (last > maxIdx) last = maxIdx;
         for (int i = first; i <= last; ++i) {
-            const float topDip = static_cast<float>(i) * listRowHeightDip - state.listScrollY;
-            const float bottomDip = static_cast<float>(i + 1) * listRowHeightDip - state.listScrollY;
-            RECT rowRc = { 0, px(topDip), rowRight, px(bottomDip) };
+            const int top = px(static_cast<float>(i) * listRowHeightDip) - scrollPx;
+            const int bottom = px(static_cast<float>(i + 1) * listRowHeightDip) - scrollPx;
+            RECT rowRc = { 0, top, rowRight, bottom };
             drawListItemRow(targetDc, i, rowRc);
         }
     }
 
     paintListScrollbar(targetDc, m);
 
-    if (targetDc == memDc) {
-        BitBlt(dc, 0, 0, rc.right, rc.bottom, memDc, 0, 0, SRCCOPY);
-        SelectObject(memDc, oldBmp);
-    }
-    if (memBmp) DeleteObject(memBmp);
-    if (memDc) DeleteDC(memDc);
+    if (targetDc != dc) BitBlt(dc, 0, 0, rc.right, rc.bottom, targetDc, 0, 0, SRCCOPY);
 }
 
 static void drawButtonItem(const DRAWITEMSTRUCT& dis) {
