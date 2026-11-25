@@ -90,11 +90,14 @@ const SidebarActionKind = enum {
     open_folder,
     header_new_file,
     header_new_folder,
+    header_refresh,
     header_close_folder,
     row_delete,
     row_rename,
     row_new_file,
 };
+
+const sidebar_header_actions = [_]SidebarActionKind{ .header_new_file, .header_new_folder, .header_refresh, .header_close_folder };
 
 const SidebarActionHit = struct {
     kind: SidebarActionKind,
@@ -164,7 +167,7 @@ pub const App = struct {
     hovered_sidebar_row: ?usize = null,
     selected_sidebar_node: ?usize = null,
     sidebar_focused: bool = false,
-    hovered_sidebar_action: ?u8 = null, // 0–2 header; 3–5 row actions
+    hovered_sidebar_action: ?SidebarActionKind = null,
     pressed_sidebar_btn: ?SidebarActionHit = null,
     middle_pressed_tab_doc: ?u32 = null,
 
@@ -197,8 +200,12 @@ pub const App = struct {
     session_max_deadline: i64 = 0,
     obsolete_recovery: std.ArrayList(Document.RecoveryKey) = .empty,
     startup_thread: ?std.Thread = null,
-    startup_index: ?*file_index.StartupJob = null,
-    pending_quick_query: std.ArrayList(u8) = .empty,
+    workspace_index: ?*file_index.ScanJob = null,
+    workspace_index_initial: bool = false,
+    workspace_index_manual: bool = false,
+    workspace_index_pending: enum { none, automatic, manual } = .none,
+    workspace_index_deferred: bool = false,
+    quick_open_query: std.ArrayList(u8) = .empty,
     startup_failed: bool = false,
     recovery_prune_pending: bool = true,
     startup_open_error: ?[]const u8 = null,
@@ -280,8 +287,8 @@ pub const App = struct {
     }
 
     pub fn deinit(self: *App) void {
-        if (self.startup_index) |job| job.cancel();
-        self.pending_quick_query.deinit(self.gpa);
+        if (self.workspace_index) |job| job.cancel();
+        self.quick_open_query.deinit(self.gpa);
         while (self.save_jobs) |job| {
             self.save_jobs = job.next;
             job.thread.join();
@@ -399,6 +406,7 @@ pub const App = struct {
             .settings_add_shell = onSettingsAddShell,
             .await_startup_state = if (load_in_background) onAwaitStartupState else null,
             .workspace_index_wake = onWorkspaceIndexWake,
+            .workspace_changed = onWorkspaceChanged,
         };
 
         self.syncPlatformThemeAndMetrics();
@@ -893,29 +901,35 @@ pub const App = struct {
 
     fn openFolder(self: *App, dir_path: []const u8) !void {
         if (!self.initial_layout_pending) self.stopWorkspaceTools(null);
-        self.cancelStartupIndex();
         try self.tree.setRoot(self.gpa, dir_path);
-        self.scheduleSession();
-        if (self.initial_layout_pending) {
-            self.startup_index = file_index.StartupJob.start(self.gpa, dir_path) catch null;
-        }
-        if (self.startup_index == null) {
-            try file_index.scan(&self.tree, self.gpa, dir_path);
-            try self.tree.rebuildVisible(self.gpa);
-        }
+        self.cancelWorkspaceIndex();
+        if (self.sidebar_inline_kind != .none) self.cancelSidebarInline();
+        self.context_menu.close();
+        self.pressed_sidebar_btn = null;
+        self.last_toggled_dir_idx = null;
+        self.hovered_sidebar_row = null;
+        self.hovered_sidebar_action = null;
         self.selected_sidebar_node = null;
         self.sidebar_scroll = 0;
         self.target_sidebar_scroll = 0;
+        self.scheduleSession();
+        self.workspace_index_initial = true;
         if (!self.initial_layout_pending) {
             self.startSidebarToggle(true);
             platform.c.sweep_window_invalidate();
+            if (self.watchWorkspace()) return;
         }
+        errdefer self.workspace_index_initial = false;
+        self.workspace_index = try file_index.ScanJob.start(self.gpa, self.tree.root_path.?, self.workspaceIndexTarget());
     }
 
     fn closeFolder(self: *App) void {
         if (self.tree.root_path == null) return;
-        self.cancelStartupIndex();
+        _ = platform.c.sweep_window_watch_workspace(null, 0, null);
+        self.cancelWorkspaceIndex();
         self.cancelSidebarInline();
+        self.context_menu.close();
+        self.pressed_sidebar_btn = null;
         self.stopWorkspaceTools(null);
         self.tree.clear(self.gpa);
         self.scheduleSession();
@@ -930,65 +944,114 @@ pub const App = struct {
 
     fn refreshFileTree(self: *App, extra_expand_rel: ?[]const u8) !void {
         const root = self.tree.root_path orelse return;
-        const from_startup = self.startup_index != null;
-        self.cancelStartupIndex();
-        const root_copy = try self.gpa.dupe(u8, root);
-        defer self.gpa.free(root_copy);
+        var next: FileTree = .init();
+        defer next.deinit(self.gpa);
+        try next.setRoot(self.gpa, root);
+        try file_index.scan(&next, self.gpa, root);
+        try self.installFileTree(&next, extra_expand_rel);
+        self.cancelWorkspaceIndex();
+    }
 
-        var expanded_map = std.StringHashMap(void).init(self.gpa);
-        defer {
-            var it = expanded_map.keyIterator();
-            while (it.next()) |k| self.gpa.free(k.*);
-            expanded_map.deinit();
-        }
-        for (self.tree.nodes.items) |n| {
-            if (n.is_dir and n.expanded) {
-                const key = try self.gpa.dupe(u8, n.rel_path);
-                expanded_map.put(key, {}) catch self.gpa.free(key);
-            }
-        }
-        if (extra_expand_rel) |rel| {
-            const key = try self.gpa.dupe(u8, rel);
-            expanded_map.put(key, {}) catch self.gpa.free(key);
-        }
-
-        try self.tree.setRoot(self.gpa, root_copy);
-        try file_index.scan(&self.tree, self.gpa, root_copy);
-        for (self.tree.nodes.items) |*n| {
-            if (n.is_dir) {
-                n.expanded = expanded_map.contains(n.rel_path) or (from_startup and n.depth == 0);
-            }
-        }
-        try self.tree.rebuildVisible(self.gpa);
-        self.selected_sidebar_node = null;
+    fn installFileTree(self: *App, next: *FileTree, extra_expand_rel: ?[]const u8) !void {
+        self.selected_sidebar_node = try next.inheritView(self.gpa, &self.tree, self.selected_sidebar_node, extra_expand_rel);
+        std.mem.swap(FileTree, &self.tree, next);
+        self.hovered_sidebar_row = null;
+        self.hovered_sidebar_action = null;
+        self.last_toggled_dir_idx = null;
+        const scroll_max = self.sidebarScrollMetrics(0).max_scroll;
+        self.sidebar_scroll = @min(self.sidebar_scroll, scroll_max);
+        self.target_sidebar_scroll = @min(self.target_sidebar_scroll, scroll_max);
+        if (self.active_dialog == .quick_open) self.updateQuickOpenItems(self.quick_open_query.items);
         platform.c.sweep_window_invalidate();
     }
 
-    fn cancelStartupIndex(self: *App) void {
-        const job = self.startup_index orelse return;
-        self.startup_index = null;
-        job.cancel();
+    fn workspaceIndexTarget(self: *const App) ?*anyopaque {
+        return if (self.initial_layout_pending) null else platform.c.sweep_window_workspace_index_target();
+    }
+
+    fn watchWorkspace(self: *App) bool {
+        const root = self.tree.root_path orelse return false;
+        return platform.c.sweep_window_watch_workspace(root.ptr, root.len, file_index.changeAffectsIndex);
+    }
+
+    fn cancelWorkspaceIndex(self: *App) void {
+        if (self.workspace_index) |job| job.cancel();
+        self.workspace_index = null;
+        self.workspace_index_initial = false;
+        self.workspace_index_manual = false;
+        self.workspace_index_pending = .none;
+        self.workspace_index_deferred = false;
         if (!self.initial_layout_pending) platform.c.sweep_window_schedule_workspace_index_wake(false);
+    }
+
+    fn onWorkspaceChanged(ctx: ?*anyopaque, rescan: bool) callconv(.c) void {
+        const self: *App = @ptrCast(@alignCast(ctx.?));
+        if (rescan or (self.workspace_index_initial and self.workspace_index == null)) self.requestWorkspaceRefresh(false);
+    }
+
+    fn requestWorkspaceRefresh(self: *App, manual: bool) void {
+        const root = self.tree.root_path orelse return;
+        if (self.workspace_index != null) {
+            if (manual or self.workspace_index_pending == .none) self.workspace_index_pending = if (manual) .manual else .automatic;
+            return;
+        }
+        self.workspace_index = file_index.ScanJob.start(self.gpa, root, self.workspaceIndexTarget()) catch {
+            if (manual or self.workspace_index_initial) self.reportWorkspaceIndexError();
+            if (self.workspace_index_initial) {
+                self.workspace_index_initial = false;
+                platform.c.sweep_window_invalidate();
+            }
+            return;
+        };
+        self.workspace_index_manual = manual;
+    }
+
+    fn reportWorkspaceIndexError(self: *App) void {
+        self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Workspace Index", "Could not index the workspace.");
+    }
+
+    fn sidebarUsesTreeIndices(self: *const App) bool {
+        return self.sidebar_inline_kind != .none or self.pressed_sidebar_btn != null or self.scrollbars.dragging == .sidebar_v or
+            (self.context_menu.is_open and self.context_menu.target_node_idx != null);
+    }
+
+    fn resumeWorkspaceIndex(self: *App) void {
+        if (!self.workspace_index_deferred or self.sidebarUsesTreeIndices()) return;
+        self.workspace_index_deferred = false;
+        if (self.workspaceIndexTarget()) |target| platform.c.sweep_window_post_workspace_index_done(target);
     }
 
     fn onWorkspaceIndexWake(ctx: ?*anyopaque) callconv(.c) void {
         const self: *App = @ptrCast(@alignCast(ctx.?));
-        const job = self.startup_index orelse return;
+        const job = self.workspace_index orelse return;
         if (!job.ready()) return;
-        self.startup_index = null;
         platform.c.sweep_window_schedule_workspace_index_wake(false);
-        defer job.release();
-        if (job.take()) |tree| {
-            self.tree.deinit(self.gpa);
-            self.tree = tree;
-            if (self.active_dialog == .quick_open) {
-                self.updateQuickOpenItems(self.pending_quick_query.items);
-                self.pending_quick_query.clearRetainingCapacity();
-            }
-        } else {
-            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Workspace Index", "Could not index the workspace.");
+        if (self.sidebarUsesTreeIndices()) {
+            self.workspace_index_deferred = true;
+            return;
         }
-        platform.c.sweep_window_invalidate();
+
+        self.workspace_index = null;
+        const initial = self.workspace_index_initial;
+        const report_error = initial or self.workspace_index_manual;
+        const pending = self.workspace_index_pending;
+        self.workspace_index_initial = false;
+        self.workspace_index_manual = false;
+        self.workspace_index_pending = .none;
+        self.workspace_index_deferred = false;
+        defer job.release();
+
+        if (job.take()) |tree| {
+            var next = tree;
+            defer next.deinit(self.gpa);
+            if (!self.tree.sameStructure(&next)) self.installFileTree(&next, null) catch {
+                if (report_error) self.reportWorkspaceIndexError();
+            };
+        } else if (report_error) {
+            self.reportWorkspaceIndexError();
+        }
+        if (initial) platform.c.sweep_window_invalidate();
+        if (pending != .none) self.requestWorkspaceRefresh(pending == .manual);
     }
 
     fn findDoc(self: *const App, doc_id: u32) ?*Document {
@@ -2065,6 +2128,7 @@ pub const App = struct {
     }
 
     fn prepareForModal(self: *App, close_existing_dialog: bool) void {
+        defer self.resumeWorkspaceIndex();
         self.editor_chord_deadline = null;
         self.clearPointerPress();
         self.dismissCompletion();
@@ -2105,7 +2169,7 @@ pub const App = struct {
     }
 
     fn openQuickOpen(self: *App) void {
-        self.pending_quick_query.clearRetainingCapacity();
+        self.quick_open_query.clearRetainingCapacity();
         self.filterQuickOpenItems("") catch return;
         self.openDialog(.quick_open, .{
             .kind = platform.c.SWEEP_DIALOG_QUICK_OPEN,
@@ -3787,7 +3851,7 @@ pub const App = struct {
     }
 
     fn sidebarHeaderActionX(width: f32, action: u8) f32 {
-        return width - 74.0 + 22.0 * @as(f32, @floatFromInt(action));
+        return width - 96.0 + 22.0 * @as(f32, @floatFromInt(action));
     }
 
     fn renderSidebar(self: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette, m: settings_mod.UiMetrics) void {
@@ -3806,7 +3870,7 @@ pub const App = struct {
             const btn_x = slide_x + 14.0;
             const btn_y = sr.y + 16.0;
             const btn_w = full_w - 28.0;
-            const bg = if (self.hovered_sidebar_action == 0) cp.active_tab_bg else cp.inactive_tab_hover_bg;
+            const bg = if (self.hovered_sidebar_action == .open_folder) cp.active_tab_bg else cp.inactive_tab_hover_bg;
             platform.drawRoundedRect(btn_x, btn_y, btn_w, 28, 6, 0, bg, 220);
             platform.drawRoundedRect(btn_x, btn_y, btn_w, 28, 6, 1.0, cp.border, 160);
             platform.drawTextUi(btn_x + 12, btn_y + 5, btn_w - 24, 18, "Open Folder...", 1, cp.text_primary, 240);
@@ -3814,32 +3878,38 @@ pub const App = struct {
         }
 
         const root_label = baseName(self.tree.root_path.?);
-        platform.drawTextUi(slide_x + 12, sr.y + 8, full_w - 88, 18, root_label, 1, cp.text_muted, 235);
+        platform.drawTextUi(slide_x + 12, sr.y + 8, full_w - 110, 18, root_label, 1, cp.text_muted, 235);
 
         const act_y = sr.y + 6.0;
-        for (0..3) |i| {
-            const id: u8 = @intCast(i);
-            const x = sidebarHeaderActionX(sr.width, id);
-            if (self.hovered_sidebar_action == id) {
-                const pressed = id == 2 and (if (self.pressed_sidebar_btn) |hit| hit.kind == .header_close_folder else false);
+        for (sidebar_header_actions, 0..) |kind, i| {
+            const x = sidebarHeaderActionX(sr.width, @intCast(i));
+            if (self.hovered_sidebar_action == kind) {
+                const pressed = if (self.pressed_sidebar_btn) |hit| hit.kind == kind else false;
                 platform.drawRoundedRect(x, act_y, 20, 20, 4, 0, cp.inactive_tab_hover_bg, if (pressed) 255 else 235);
             }
-            const ic = if (self.hovered_sidebar_action == id) cp.text_primary else cp.text_muted;
+            const ic = if (self.hovered_sidebar_action == kind) cp.text_primary else cp.text_muted;
             const cx = x + 10.0;
             const cy = act_y + 10.0;
-            if (id == 0) {
+            if (kind == .header_new_file) {
                 platform.drawLine(cx - 4, cy, cx + 4, cy, 1.2, true, ic, 230);
                 platform.drawLine(cx, cy - 4, cx, cy + 4, 1.2, true, ic, 230);
-            } else if (id == 1) {
+            } else if (kind == .header_new_folder) {
                 platform.drawRoundedRect(cx - 5.5, cy - 3.5, 11, 8, 1.5, 1.1, ic, 225);
                 platform.drawLine(cx - 5.0, cy - 5.0, cx - 1.0, cy - 5.0, 1.2, true, ic, 225);
+            } else if (kind == .header_refresh) {
+                const points = [_][2]f32{ .{ 4.5, 0.5 }, .{ 3.2, 3.6 }, .{ 0, 4.8 }, .{ -3.4, 3.4 }, .{ -4.8, 0 }, .{ -3.4, -3.4 }, .{ 0, -4.8 }, .{ 3.4, -3.4 }, .{ 4.5, -1.7 } };
+                for (points[0 .. points.len - 1], points[1..]) |a, b| {
+                    platform.drawLine(cx + a[0], cy + a[1], cx + b[0], cy + b[1], 1.2, true, ic, 230);
+                }
+                platform.drawLine(cx + 4.5, cy - 1.7, cx + 4.5, cy - 5.2, 1.2, true, ic, 230);
+                platform.drawLine(cx + 4.5, cy - 1.7, cx + 1.0, cy - 1.7, 1.2, true, ic, 230);
             } else {
                 platform.drawLine(cx - 3, cy - 3, cx + 3, cy + 3, 1.2, true, ic, 230);
                 platform.drawLine(cx - 3, cy + 3, cx + 3, cy - 3, 1.2, true, ic, 230);
             }
         }
 
-        if (self.startup_index != null and self.sidebar_inline_kind == .none) {
+        if (self.workspace_index_initial and self.sidebar_inline_kind == .none) {
             platform.drawTextUi(slide_x + 12, sr.y + 39, full_w - 24, 18, "Indexing files…", 0, cp.text_muted, 235);
             return;
         }
@@ -3920,25 +3990,25 @@ pub const App = struct {
                 const ay = ry + 3.0;
 
                 if (node.is_dir) {
-                    if (self.hovered_sidebar_action == 3) {
+                    if (self.hovered_sidebar_action == .row_new_file) {
                         platform.drawRoundedRect(rx_new, ay, 18, 18, 4, 0, cp.active_tab_bg, 235);
                     }
-                    const ic3 = if (self.hovered_sidebar_action == 3) cp.text_primary else cp.text_muted;
+                    const ic3 = if (self.hovered_sidebar_action == .row_new_file) cp.text_primary else cp.text_muted;
                     platform.drawLine(rx_new + 5, ay + 9, rx_new + 13, ay + 9, 1.1, true, ic3, 225);
                     platform.drawLine(rx_new + 9, ay + 5, rx_new + 9, ay + 13, 1.1, true, ic3, 225);
                 }
 
-                if (self.hovered_sidebar_action == 4) {
+                if (self.hovered_sidebar_action == .row_rename) {
                     platform.drawRoundedRect(rx_ren, ay, 18, 18, 4, 0, cp.active_tab_bg, 235);
                 }
-                const ic4 = if (self.hovered_sidebar_action == 4) cp.text_primary else cp.text_muted;
+                const ic4 = if (self.hovered_sidebar_action == .row_rename) cp.text_primary else cp.text_muted;
                 platform.drawLine(rx_ren + 5, ay + 13, rx_ren + 12.5, ay + 5.5, 1.2, true, ic4, 225);
                 platform.drawLine(rx_ren + 5, ay + 13, rx_ren + 8, ay + 13, 1.1, true, ic4, 200);
 
-                if (self.hovered_sidebar_action == 5) {
+                if (self.hovered_sidebar_action == .row_delete) {
                     platform.drawRoundedRect(rx_del, ay, 18, 18, 4, 0, cp.active_tab_bg, 235);
                 }
-                const ic5 = if (self.hovered_sidebar_action == 5) cp.text_primary else cp.text_muted;
+                const ic5 = if (self.hovered_sidebar_action == .row_delete) cp.text_primary else cp.text_muted;
                 platform.drawLine(rx_del + 5.5, ay + 5.5, rx_del + 12.5, ay + 12.5, 1.1, true, ic5, 225);
                 platform.drawLine(rx_del + 12.5, ay + 5.5, rx_del + 5.5, ay + 12.5, 1.1, true, ic5, 225);
             }
@@ -4357,9 +4427,16 @@ pub const App = struct {
             const btn = hit.button.bounds(pane.bounds) orelse return;
             const info = hit.button.tooltip();
             self.drawPointerTooltip(btn, info.label, info.shortcut, cp);
-        } else if (self.hovered_sidebar_action == 2 and self.tree.root_path != null and self.pressed_sidebar_btn == null) {
+        } else if (self.hovered_sidebar_action) |kind| {
+            if (self.pressed_sidebar_btn != null) return;
+            const label = switch (kind) {
+                .header_refresh => "Refresh File Tree",
+                .header_close_folder => "Close Folder",
+                else => return,
+            };
             const sidebar = self.sidebarRect();
-            self.drawPointerTooltip(.{ .x = sidebarHeaderActionX(sidebar.width, 2), .y = sidebar.y + 6, .width = 20, .height = 20 }, "Close Folder", "", cp);
+            const i = std.mem.indexOfScalar(SidebarActionKind, &sidebar_header_actions, kind).?;
+            self.drawPointerTooltip(.{ .x = sidebarHeaderActionX(sidebar.width, @intCast(i)), .y = sidebar.y + 6, .width = 20, .height = 20 }, label, "", cp);
         }
     }
 
@@ -4463,7 +4540,9 @@ pub const App = struct {
 
     fn finishInitialLayout(self: *App) void {
         self.initial_layout_pending = false;
-        if (self.startup_index) |job| {
+        // Cold startup starts the scan early; the watch's first wake covers that gap.
+        _ = self.watchWorkspace();
+        if (self.workspace_index) |job| {
             if (job.ready()) onWorkspaceIndexWake(self) else platform.c.sweep_window_schedule_workspace_index_wake(true);
         }
         self.layoutWorkspace();
@@ -4710,6 +4789,7 @@ pub const App = struct {
     fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(.c) bool {
         const self: *App = @ptrCast(@alignCast(ctx.?));
         if (!down) return false;
+        defer self.resumeWorkspaceIndex();
 
         const ctrl = (mods & platform.c.SWEEP_MOD_CTRL) != 0;
         const shift = (mods & platform.c.SWEEP_MOD_SHIFT) != 0;
@@ -5500,7 +5580,7 @@ pub const App = struct {
         }
         if (y < m.titlebar_height + 32.0) {
             if (y < m.titlebar_height + 6.0 or y >= m.titlebar_height + 26.0) return null;
-            for ([_]SidebarActionKind{ .header_new_file, .header_new_folder, .header_close_folder }, 0..) |kind, i| {
+            for (sidebar_header_actions, 0..) |kind, i| {
                 const hx = sidebarHeaderActionX(sb_w, @intCast(i));
                 if (x >= hx and x < hx + 20.0) return .{ .kind = kind };
             }
@@ -5534,6 +5614,7 @@ pub const App = struct {
             .open_folder => self.executeCommand(.open_folder),
             .header_new_file => self.beginSidebarNewFile(.{ .selection = self.selected_sidebar_node }),
             .header_new_folder => self.beginSidebarNewFolder(.{ .selection = self.selected_sidebar_node }),
+            .header_refresh => self.requestWorkspaceRefresh(true),
             .header_close_folder => self.closeFolder(),
             .row_delete => if (hit.node_idx) |idx| {
                 if (idx < self.tree.nodes.items.len) {
@@ -5592,6 +5673,7 @@ pub const App = struct {
 
     fn onCancelInput(ctx: ?*anyopaque) callconv(.c) void {
         const self: *App = @ptrCast(@alignCast(ctx.?));
+        defer self.resumeWorkspaceIndex();
         self.editor_chord_deadline = null;
         self.column_selection = null;
         self.dismissCompletion();
@@ -5720,6 +5802,7 @@ pub const App = struct {
 
     fn onMouseButton(ctx: ?*anyopaque, btn: u32, down: bool, clicks: u32, x: f32, y: f32, mods: u32) callconv(.c) void {
         const self: *App = @ptrCast(@alignCast(ctx.?));
+        defer self.resumeWorkspaceIndex();
         if (btn == 0) {
             if (!down and self.completion_pressed != null) {
                 const pressed = self.completion_pressed.?;
@@ -6071,24 +6154,17 @@ pub const App = struct {
         }
 
         var new_sb_row: ?usize = null;
-        var new_sb_action: ?u8 = null;
+        var new_sb_action: ?SidebarActionKind = null;
         const sb_w = self.effectiveSidebarWidth();
         if (sb_w > 10.0 and self.sidebarRect().contains(x, y)) {
             const full_w = @max(m.sidebar_width, 140.0);
             const slide_x = sb_w - full_w;
             if (self.tree.root_path == null) {
                 if (y >= m.titlebar_height + 16.0 and y <= m.titlebar_height + 44.0) {
-                    new_sb_action = 0;
+                    new_sb_action = .open_folder;
                 }
             } else if (y < m.titlebar_height + 32.0) {
-                if (self.hitSidebarAction(x, y)) |hit| {
-                    new_sb_action = switch (hit.kind) {
-                        .header_new_file => 0,
-                        .header_new_folder => 1,
-                        .header_close_folder => 2,
-                        else => null,
-                    };
-                }
+                if (self.hitSidebarAction(x, y)) |hit| new_sb_action = hit.kind;
             } else {
                 const rel_y = y - (m.titlebar_height + 34.0) + self.sidebar_scroll;
                 if (rel_y >= 0) {
@@ -6105,7 +6181,7 @@ pub const App = struct {
                             const rx_del = slide_x + full_w - 26.0;
                             const rx_ren = rx_del - 20.0;
                             const rx_new = rx_ren - 20.0;
-                            if (x >= rx_del and x < rx_del + 18.0) new_sb_action = 5 else if (x >= rx_ren and x < rx_ren + 18.0) new_sb_action = 4 else if (node.is_dir and x >= rx_new and x < rx_new + 18.0) new_sb_action = 3;
+                            if (x >= rx_del and x < rx_del + 18.0) new_sb_action = .row_delete else if (x >= rx_ren and x < rx_ren + 18.0) new_sb_action = .row_rename else if (node.is_dir and x >= rx_new and x < rx_new + 18.0) new_sb_action = .row_new_file;
                         }
                     }
                 }
@@ -6393,6 +6469,7 @@ pub const App = struct {
         us: platform.UserSettings,
     ) callconv(.c) void {
         const self: *App = @ptrCast(@alignCast(ctx.?));
+        defer self.resumeWorkspaceIndex();
         const t1 = if (text_ptr != null and len > 0) text_ptr[0..len] else "";
         const t2 = if (text2_ptr != null and len2 > 0) text2_ptr[0..len2] else "";
 
@@ -6416,10 +6493,8 @@ pub const App = struct {
                         0,
                     );
                 } else if (self.active_dialog == .quick_open) {
-                    if (self.startup_index != null) {
-                        self.pending_quick_query.clearRetainingCapacity();
-                        self.pending_quick_query.appendSlice(self.gpa, t1) catch {};
-                    }
+                    self.quick_open_query.clearRetainingCapacity();
+                    self.quick_open_query.appendSlice(self.gpa, t1) catch {};
                     self.updateQuickOpenItems(t1);
                 } else if (self.active_dialog == .find_replace) {
                     self.search_query.clearRetainingCapacity();

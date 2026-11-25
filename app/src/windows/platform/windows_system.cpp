@@ -635,7 +635,7 @@ extern "C" bool sweep_list_dir(const uint8_t* dir_utf8, size_t dir_len, SweepDir
 
     WIN32_FIND_DATAW fd = {};
     HANDLE h = FindFirstFileExW(pattern, FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-    if (h == INVALID_HANDLE_VALUE) return false;
+    if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
 
     size_t cap = 32;
     size_t count = 0;
@@ -687,11 +687,12 @@ extern "C" bool sweep_list_dir(const uint8_t* dir_utf8, size_t dir_len, SweepDir
         count++;
     } while (FindNextFileW(h, &fd));
 
+    const DWORD endError = GetLastError();
     FindClose(h);
-    if (count == 0) {
+    if (endError != ERROR_NO_MORE_FILES || count == 0) {
         free(slab);
         free(list);
-        return true;
+        return endError == ERROR_NO_MORE_FILES;
     }
     for (size_t i = 0; i < count; ++i) {
         list[i].name = slab + reinterpret_cast<uintptr_t>(list[i].name);

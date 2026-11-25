@@ -17,6 +17,9 @@ pub const TreeNode = struct {
 };
 
 pub const FileTree = struct {
+    pub const max_depth = 8;
+    const ignored_dirs = .{ ".git", ".zig-cache", "zig-out", "node_modules", ".pixi", "target", ".vs", "__pycache__" };
+
     root_path: ?[]u8,
     nodes: std.ArrayList(TreeNode),
     visible_indices: std.ArrayList(usize),
@@ -53,8 +56,9 @@ pub const FileTree = struct {
     }
 
     pub fn setRoot(self: *FileTree, gpa: std.mem.Allocator, root: []const u8) !void {
+        const copy = try gpa.dupe(u8, root);
         self.clear(gpa);
-        self.root_path = try gpa.dupe(u8, root);
+        self.root_path = copy;
     }
 
     pub fn addNode(
@@ -142,15 +146,57 @@ pub const FileTree = struct {
         }
     }
 
+    pub fn sameStructure(self: *const FileTree, other: *const FileTree) bool {
+        if (self.nodes.items.len != other.nodes.items.len) return false;
+        for (self.nodes.items, other.nodes.items) |a, b| {
+            if (a.is_dir != b.is_dir or !std.mem.eql(u8, a.rel_path, b.rel_path)) return false;
+        }
+        return true;
+    }
+
+    pub fn inheritView(self: *FileTree, gpa: std.mem.Allocator, previous: *const FileTree, selection: ?usize, extra_expand_rel: ?[]const u8) !?usize {
+        var dirs: std.StringHashMapUnmanaged(bool) = .empty;
+        defer dirs.deinit(gpa);
+        for (previous.nodes.items) |node| {
+            if (node.is_dir) try dirs.put(gpa, node.rel_path, node.expanded);
+        }
+        const selected = if (selection) |idx| previous.nodes.items[idx] else null;
+        var next_selection: ?usize = null;
+        for (self.nodes.items, 0..) |*node, idx| {
+            if (selected) |old| {
+                if (node.is_dir == old.is_dir and std.mem.eql(u8, node.rel_path, old.rel_path)) next_selection = idx;
+            }
+            if (!node.is_dir) continue;
+            node.expanded = dirs.get(node.rel_path) orelse node.expanded;
+            if (extra_expand_rel) |rel| {
+                if (std.mem.eql(u8, rel, node.rel_path)) node.expanded = true;
+            }
+        }
+        try self.rebuildVisible(gpa);
+        return next_selection;
+    }
+
     pub fn shouldSkipDir(name: []const u8) bool {
-        return std.mem.eql(u8, name, ".git") or
-            std.mem.eql(u8, name, ".zig-cache") or
-            std.mem.eql(u8, name, "zig-out") or
-            std.mem.eql(u8, name, "node_modules") or
-            std.mem.eql(u8, name, ".pixi") or
-            std.mem.eql(u8, name, "target") or
-            std.mem.eql(u8, name, ".vs") or
-            std.mem.eql(u8, name, "__pycache__");
+        inline for (ignored_dirs) |dir| {
+            if (std.mem.eql(u8, name, dir)) return true;
+        }
+        return false;
+    }
+
+    pub fn changeAffectsIndex(relative_path: []const u16) bool {
+        var start: usize = 0;
+        var depth: usize = 0;
+        for (relative_path, 0..) |c, i| {
+            if (c != '\\') continue;
+            depth += 1;
+            if (depth > max_depth) return false;
+            inline for (ignored_dirs) |dir| {
+                if (std.mem.eql(u16, relative_path[start..i], std.unicode.utf8ToUtf16LeStringLiteral(dir))) return false;
+            }
+            start = i + 1;
+        }
+        // The notification does not distinguish files from directories in the final component.
+        return true;
     }
 };
 
@@ -205,4 +251,44 @@ test "file tree create target resolution and ancestor expansion" {
     try std.testing.expect(tree.nodes.items[src_idx].expanded);
     try std.testing.expect(tree.nodes.items[sub_idx].expanded);
     try std.testing.expectEqual(@as(usize, 4), tree.visible_indices.items.len);
+}
+
+test "refreshed file tree inherits live view state by path" {
+    const gpa = std.testing.allocator;
+    var previous: FileTree = .init();
+    defer previous.deinit(gpa);
+    var next: FileTree = .init();
+    defer next.deinit(gpa);
+
+    const src = try previous.addNode(gpa, "src", "C:\\proj\\src", "src", true, 0, null);
+    previous.nodes.items[src].expanded = false;
+    const nested = try previous.addNode(gpa, "nested", "C:\\proj\\src\\nested", "src\\nested", true, 1, src);
+    previous.nodes.items[nested].expanded = true;
+    const selected = try previous.addNode(gpa, "file", "C:\\proj\\file", "file", false, 0, null);
+    const removed = try previous.addNode(gpa, "removed", "C:\\proj\\removed", "removed", false, 0, null);
+
+    const added = try next.addNode(gpa, "added", "C:\\proj\\added", "added", true, 0, null);
+    const next_src = try next.addNode(gpa, "src", "C:\\proj\\src", "src", true, 0, null);
+    const next_nested = try next.addNode(gpa, "nested", "C:\\proj\\src\\nested", "src\\nested", true, 1, next_src);
+    const child = try next.addNode(gpa, "child", "C:\\proj\\src\\nested\\child", "src\\nested\\child", false, 2, next_nested);
+    const next_selected = try next.addNode(gpa, "file", "C:\\proj\\file", "file", false, 0, null);
+
+    try std.testing.expect(!previous.sameStructure(&next));
+    try std.testing.expectEqual(@as(?usize, next_selected), try next.inheritView(gpa, &previous, selected, null));
+    try std.testing.expect(next.nodes.items[added].expanded);
+    try std.testing.expect(!next.nodes.items[next_src].expanded);
+    try std.testing.expect(next.nodes.items[next_nested].expanded);
+    try std.testing.expectEqualSlices(usize, &.{ added, next_src, next_selected }, next.visible_indices.items);
+    try std.testing.expectEqual(@as(?usize, null), try next.inheritView(gpa, &previous, removed, "src"));
+    try std.testing.expectEqualSlices(usize, &.{ added, next_src, next_nested, child, next_selected }, next.visible_indices.items);
+}
+
+test "workspace notifications filter ignored ancestors and out-of-depth entries" {
+    const wide = std.unicode.utf8ToUtf16LeStringLiteral;
+    try std.testing.expect(FileTree.changeAffectsIndex(wide("nowy folder\\żółć.txt")));
+    try std.testing.expect(FileTree.changeAffectsIndex(wide(".git"))); // May be a file (e.g. a Git worktree).
+    try std.testing.expect(!FileTree.changeAffectsIndex(wide("src\\node_modules\\pkg\\index.js")));
+    try std.testing.expect(!FileTree.changeAffectsIndex(wide(".git\\objects\\pack")));
+    try std.testing.expect(FileTree.changeAffectsIndex(wide("1\\2\\3\\4\\5\\6\\7\\8\\file")));
+    try std.testing.expect(!FileTree.changeAffectsIndex(wide("1\\2\\3\\4\\5\\6\\7\\8\\9\\file")));
 }

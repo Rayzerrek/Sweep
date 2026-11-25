@@ -121,6 +121,8 @@ typedef enum {
     SWEEP_MOD_ALT = 1 << 2
 } SweepModifiers;
 
+typedef bool (*SweepWorkspacePathFilter)(const uint16_t* relative_path, size_t len);
+
 typedef struct {
     void* context;
     void (*resize)(void* ctx, float width, float height, float dpi, float code_cell_w, float code_cell_h, float term_cell_w, float term_cell_h);
@@ -149,6 +151,8 @@ typedef struct {
     // Optional; joins workspace loading before the first App callback.
     bool (*await_startup_state)(void* ctx);
     void (*workspace_index_wake)(void* ctx);
+    // Called when the watcher arms, batches a change, or fails to arm (rescan = false).
+    void (*workspace_changed)(void* ctx, bool rescan);
 } SweepWindowCallbacks;
 
 typedef struct {
@@ -169,6 +173,9 @@ void sweep_window_schedule_cursor_wake(uint32_t delay_ms);
 void sweep_window_schedule_lsp_wake(uint32_t delay_ms);
 void sweep_window_schedule_session_wake(uint32_t delay_ms);
 void sweep_window_schedule_workspace_index_wake(bool pending);
+bool sweep_window_watch_workspace(const uint8_t* path, size_t len, SweepWorkspacePathFilter filter);
+void* sweep_window_workspace_index_target(void);
+void sweep_window_post_workspace_index_done(void* target);
 void* sweep_window_formatter_target(void);
 void sweep_window_post_formatter_done(void* target, void* job);
 void sweep_window_toast(uint32_t kind, const uint8_t* title, size_t title_len, const uint8_t* msg, size_t msg_len);

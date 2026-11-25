@@ -40,6 +40,8 @@
 
 bool sweep_lsp_drain_output_internal(const SweepWindowCallbacks& callbacks);
 void sweep_lsp_detach_window_internal(HWND hwnd);
+HANDLE sweep_start_workspace_watch_internal(HWND window, UINT message, WPARAM generation,
+                                            const uint8_t* path, size_t len, SweepWorkspacePathFilter filter);
 
 namespace {
 
@@ -52,9 +54,13 @@ constexpr UINT_PTR kGraphicsStartupTimerId = 6;
 constexpr UINT_PTR kSessionWakeTimerId = 7;
 constexpr UINT kLspOutputMessage = WM_APP + 3;
 constexpr UINT kFormatterDoneMessage = WM_APP + 4;
+constexpr UINT kWorkspaceChangedMessage = WM_APP + 6;
+constexpr UINT kWorkspaceIndexDoneMessage = WM_APP + 7;
 constexpr UINT_PTR kWorkspaceIndexTimerId = 8;
 
 HWND mainHwnd = nullptr;
+HANDLE gWorkspaceWatchStop = nullptr;
+WPARAM gWorkspaceWatchGeneration = 0;
 SweepWindowCallbacks gCallbacks = {};
 WindowsRenderer gRenderer;
 SweepChromePalette gPalette = {
@@ -788,6 +794,13 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         break;
+    case kWorkspaceChangedMessage:
+        if (wp == gWorkspaceWatchGeneration && gCallbacks.workspace_changed)
+            gCallbacks.workspace_changed(gCallbacks.context, lp != 0);
+        return 0;
+    case kWorkspaceIndexDoneMessage:
+        if (gCallbacks.workspace_index_wake) gCallbacks.workspace_index_wake(gCallbacks.context);
+        return 0;
     case WM_CLOSE:
         if (!gStartupComplete) {
             gCloseAfterStartup = true;
@@ -811,6 +824,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         destroyDialogs();
         sweep_pty_drain_closed();
         KillTimer(hwnd, kWorkspaceIndexTimerId);
+        sweep_window_watch_workspace(nullptr, 0, nullptr);
         gRenderer.shutdown();
         PostQuitMessage(0);
         return 0;
@@ -1043,6 +1057,26 @@ extern "C" void sweep_window_schedule_session_wake(uint32_t delay_ms) {
     if (!mainHwnd) return;
     if (delay_ms) SetTimer(mainHwnd, kSessionWakeTimerId, delay_ms, nullptr);
     else KillTimer(mainHwnd, kSessionWakeTimerId);
+}
+
+extern "C" bool sweep_window_watch_workspace(const uint8_t* path, size_t len, SweepWorkspacePathFilter filter) {
+    ++gWorkspaceWatchGeneration;
+    if (gWorkspaceWatchStop) {
+        SetEvent(gWorkspaceWatchStop);
+        CloseHandle(gWorkspaceWatchStop);
+        gWorkspaceWatchStop = nullptr;
+    }
+    if (mainHwnd && path && filter) {
+        gWorkspaceWatchStop = sweep_start_workspace_watch_internal(mainHwnd, kWorkspaceChangedMessage,
+                                                                   gWorkspaceWatchGeneration, path, len, filter);
+    }
+    return gWorkspaceWatchStop != nullptr;
+}
+
+extern "C" void* sweep_window_workspace_index_target() { return mainHwnd; }
+
+extern "C" void sweep_window_post_workspace_index_done(void* target) {
+    PostMessageW(static_cast<HWND>(target), kWorkspaceIndexDoneMessage, 0, 0);
 }
 
 extern "C" void sweep_window_schedule_workspace_index_wake(bool pending) {

@@ -5,18 +5,19 @@ const Allocator = std.mem.Allocator;
 
 /// Each thread owns one reference. Closing or replacing a workspace never waits
 /// for directory I/O; only the UI thread may take a completed tree.
-pub const StartupJob = struct {
+pub const ScanJob = struct {
     gpa: Allocator,
     tree: FileTree = .init(),
     refs: std.atomic.Value(u8) = .init(2),
     complete: std.atomic.Value(bool) = .init(false),
     cancelled: std.atomic.Value(bool) = .init(false),
     success: bool = false,
+    wake_target: ?*anyopaque,
 
-    pub fn start(gpa: Allocator, path: []const u8) !*StartupJob {
-        const self = try gpa.create(StartupJob);
+    pub fn start(gpa: Allocator, path: []const u8, wake_target: ?*anyopaque) !*ScanJob {
+        const self = try gpa.create(ScanJob);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa };
+        self.* = .{ .gpa = gpa, .wake_target = wake_target };
         errdefer self.tree.deinit(gpa);
         try self.tree.setRoot(gpa, path);
         const thread = try std.Thread.spawn(.{}, run, .{self});
@@ -24,11 +25,11 @@ pub const StartupJob = struct {
         return self;
     }
 
-    pub fn ready(self: *const StartupJob) bool {
+    pub fn ready(self: *const ScanJob) bool {
         return self.complete.load(.acquire);
     }
 
-    pub fn take(self: *StartupJob) ?FileTree {
+    pub fn take(self: *ScanJob) ?FileTree {
         std.debug.assert(self.ready());
         if (!self.success) return null;
         const tree = self.tree;
@@ -36,12 +37,12 @@ pub const StartupJob = struct {
         return tree;
     }
 
-    pub fn cancel(self: *StartupJob) void {
+    pub fn cancel(self: *ScanJob) void {
         self.cancelled.store(true, .release);
         self.release();
     }
 
-    pub fn release(self: *StartupJob) void {
+    pub fn release(self: *ScanJob) void {
         if (self.refs.fetchSub(1, .acq_rel) == 1) {
             const gpa = self.gpa;
             self.tree.deinit(gpa);
@@ -49,28 +50,37 @@ pub const StartupJob = struct {
         }
     }
 
-    fn run(self: *StartupJob) void {
+    fn run(self: *ScanJob) void {
         defer self.release();
         self.success = blk: {
             walk(&self.tree, self.gpa, self.tree.root_path.?, "", 0, null, &self.cancelled) catch break :blk false;
-            self.tree.rebuildVisible(self.gpa) catch break :blk false;
             break :blk true;
         };
         self.complete.store(true, .release);
+        if (self.wake_target) |target| {
+            if (!self.cancelled.load(.acquire)) platform.c.sweep_window_post_workspace_index_done(target);
+        }
     }
 };
+
+pub fn changeAffectsIndex(path: [*c]const u16, len: usize) callconv(.c) bool {
+    return FileTree.changeAffectsIndex(path[0..len]);
+}
 
 pub fn scan(tree: *FileTree, gpa: Allocator, root: []const u8) !void {
     try walk(tree, gpa, root, "", 0, null, null);
 }
 
 fn walk(tree: *FileTree, gpa: Allocator, abs_dir: []const u8, rel_prefix: []const u8, depth: u16, parent: ?usize, cancelled: ?*const std.atomic.Value(bool)) !void {
-    if (depth > 8 or tree.nodes.items.len > 4000) return;
+    if (depth > FileTree.max_depth or tree.nodes.items.len > 4000) return;
     if (cancelled) |flag| if (flag.load(.acquire)) return error.Cancelled;
 
     var entries_ptr: ?[*]platform.DirEntry = null;
     var count: usize = 0;
-    if (!platform.c.sweep_list_dir(abs_dir.ptr, abs_dir.len, @ptrCast(&entries_ptr), &count)) return;
+    if (!platform.c.sweep_list_dir(abs_dir.ptr, abs_dir.len, @ptrCast(&entries_ptr), &count)) {
+        if (parent == null) return error.WorkspaceReadFailed;
+        return;
+    }
     defer platform.c.sweep_free_dir_entries(entries_ptr, count);
     if (count == 0 or entries_ptr == null) return;
 
@@ -92,7 +102,11 @@ fn walk(tree: *FileTree, gpa: Allocator, abs_dir: []const u8, rel_prefix: []cons
 
     const Less = struct {
         fn cmp(_: void, a: []const u8, b: []const u8) bool {
-            return std.ascii.orderIgnoreCase(a, b) == .lt;
+            return switch (std.ascii.orderIgnoreCase(a, b)) {
+                .eq => std.mem.order(u8, a, b) == .lt,
+                .lt => true,
+                .gt => false,
+            };
         }
     };
     std.mem.sort([]const u8, dirs.items, {}, Less.cmp);
@@ -121,7 +135,7 @@ fn walk(tree: *FileTree, gpa: Allocator, abs_dir: []const u8, rel_prefix: []cons
         @memcpy(rel_buf[rel_prefix_len .. rel_prefix_len + name.len], name);
         const rel = rel_buf[0 .. rel_prefix_len + name.len];
         const idx = try tree.addNode(gpa, name, full, rel, true, depth, parent);
-        if (depth < 8) try walk(tree, gpa, full, rel, depth + 1, idx, cancelled);
+        if (depth < FileTree.max_depth) try walk(tree, gpa, full, rel, depth + 1, idx, cancelled);
     }
 
     for (files.items) |name| {
