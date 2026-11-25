@@ -349,7 +349,8 @@ pub const App = struct {
             break :blk config_mod.Config{};
         };
         self.settings = cfg.editor;
-        if (!smoke_test and !cfg.theme_set) {
+        // The last choice made in the app overrides the Lua startup default.
+        if (!smoke_test) {
             switch (platform.c.sweep_theme_preference()) {
                 0 => self.settings.theme = .dark,
                 1 => self.settings.theme = .light,
@@ -1603,9 +1604,15 @@ pub const App = struct {
         }
     }
 
-    fn setTheme(self: *App, choice: theme.Choice) void {
+    fn saveThemeChoice(self: *App, choice: theme.Choice) void {
         self.settings.theme = choice;
-        _ = platform.c.sweep_set_theme_preference(choice == .dark);
+        if (!platform.c.sweep_set_theme_preference(choice == .dark)) {
+            self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Theme preference not saved", "The theme may revert when Sweep restarts.");
+        }
+    }
+
+    fn setTheme(self: *App, choice: theme.Choice) void {
+        self.saveThemeChoice(choice);
         self.syncPlatformThemeAndMetrics();
         platform.c.sweep_window_invalidate();
     }
@@ -6522,10 +6529,7 @@ pub const App = struct {
                 self.settings.cursor_blink = us.cursor_blink;
                 self.settings.setFontFamily(new_fam);
                 const new_theme: theme.Choice = if (us.dark_theme) .dark else .light;
-                if (new_theme != self.settings.theme) {
-                    self.settings.theme = new_theme;
-                    _ = platform.c.sweep_set_theme_preference(new_theme == .dark);
-                }
+                if (new_theme != self.settings.theme) self.saveThemeChoice(new_theme);
 
                 for (self.docs.items) |d| {
                     d.tab_size = self.effectiveTabSize(d.language);
