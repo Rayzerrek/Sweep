@@ -19,6 +19,13 @@ pub const Authorization = struct {
 
 pub const Store = struct {
     folders: std.ArrayList([]const u8) = .empty,
+    loaded: bool = true,
+
+    pub fn ensureLoaded(self: *Store, gpa: Allocator) void {
+        if (self.loaded) return;
+        // A failed load stays restricted, as it does with an empty store.
+        self.* = if (builtin.is_test) .{} else load(gpa) catch .{};
+    }
 
     pub fn load(gpa: Allocator) !Store {
         comptime std.debug.assert(max_bytes == platform.c.SWEEP_WORKSPACE_TRUST_MAX_BYTES);

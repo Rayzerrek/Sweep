@@ -88,15 +88,11 @@ pub const SearchState = struct {
             }
         }
 
-        if (self.matches.items.len > 0) {
-            var chosen: usize = 0;
-            for (self.matches.items, 0..) |m, idx| {
-                if (m.start >= caret_offset) {
-                    chosen = idx;
-                    break;
-                }
-            }
-            self.active_match = chosen;
+        const count = self.matches.items.len;
+        if (count > 0) {
+            var chosen = self.firstMatchEndingAfter(caret_offset);
+            if (chosen < count and self.matches.items[chosen].start < caret_offset) chosen += 1;
+            self.active_match = if (chosen < count) chosen else 0;
         }
     }
 

@@ -45,10 +45,14 @@ pub const LineCol = struct {
 };
 
 pub const PieceTable = struct {
+    const newline_block_bytes = 512;
+    const max_direct_newlines = 1024 * 1024;
+
     original: []const u8,
-    owns_original: bool,
-    /// Sorted byte offsets of every '\n' in `original` for O(log N) line queries on large files.
-    original_newlines: []usize,
+    /// Either sorted offsets, or cumulative counts at block boundaries for dense files.
+    original_newlines: []u32,
+    original_newlines_are_blocks: bool = false,
+    original_max_line_bytes: usize = 0,
     add: std.ArrayList(u8),
     pieces: std.ArrayList(Piece),
     total_bytes: usize,
@@ -72,7 +76,6 @@ pub const PieceTable = struct {
     pub fn initEmpty() PieceTable {
         return .{
             .original = &.{},
-            .owns_original = false,
             .original_newlines = &.{},
             .add = .empty,
             .pieces = .empty,
@@ -86,25 +89,46 @@ pub const PieceTable = struct {
     pub fn initFromBytes(gpa: std.mem.Allocator, content: []const u8) !PieceTable {
         const owned = try gpa.dupe(u8, content);
         errdefer gpa.free(owned);
+        return initFromOwnedBytes(gpa, owned);
+    }
 
-        var nl_list: std.ArrayList(usize) = .empty;
-        errdefer nl_list.deinit(gpa);
+    /// Takes ownership on success. The caller still owns `owned` on error.
+    pub fn initFromOwnedBytes(gpa: std.mem.Allocator, owned: []u8) !PieceTable {
+        if (owned.len > std.math.maxInt(u32)) return error.FileTooLarge;
+        var nl_list: std.ArrayList(u32) = .empty;
+        defer nl_list.deinit(gpa);
 
         var crlf_count: usize = 0;
-        var lf_count: usize = 0;
+        var max_line_bytes: usize = 0;
         var idx: usize = 0;
+        var dense = false;
         while (std.mem.indexOfScalarPos(u8, owned, idx, '\n')) |nl| {
-            try nl_list.append(gpa, nl);
-            if (nl > 0 and owned[nl - 1] == '\r') {
-                crlf_count += 1;
-            } else {
-                lf_count += 1;
+            if (nl_list.items.len == max_direct_newlines) {
+                dense = true;
+                break;
             }
+            try nl_list.append(gpa, @intCast(nl));
+            crlf_count += @intFromBool(nl > idx and owned[nl - 1] == '\r');
+            max_line_bytes = @max(max_line_bytes, nl - idx);
             idx = nl + 1;
         }
-
-        const nl_slice = try nl_list.toOwnedSlice(gpa);
+        const nl_slice = if (dense) blk: {
+            nl_list.clearAndFree(gpa);
+            const blocks = try gpa.alloc(u32, (owned.len - 1) / newline_block_bytes + 2);
+            blocks[0] = 0;
+            for (blocks[1..], 0..) |*count, block| {
+                const start = block * newline_block_bytes;
+                const end = start + @min(owned.len - start, newline_block_bytes);
+                count.* = blocks[block] + @as(u32, @intCast(std.mem.countScalar(u8, owned[start..end], '\n')));
+            }
+            crlf_count = 0;
+            for (owned[0 .. owned.len - 1], owned[1..]) |prev, byte| {
+                crlf_count += @intFromBool(prev == '\r' and byte == '\n');
+            }
+            break :blk blocks;
+        } else try nl_list.toOwnedSlice(gpa);
         errdefer gpa.free(nl_slice);
+        const nls = if (dense) nl_slice[nl_slice.len - 1] else @as(u32, @intCast(nl_slice.len));
 
         var pieces: std.ArrayList(Piece) = .empty;
         errdefer pieces.deinit(gpa);
@@ -114,30 +138,27 @@ pub const PieceTable = struct {
                 .source = .original,
                 .start = 0,
                 .len = owned.len,
-                .line_breaks = @intCast(nl_slice.len),
+                .line_breaks = nls,
             });
         }
 
         return .{
             .original = owned,
-            .owns_original = true,
             .original_newlines = nl_slice,
+            .original_newlines_are_blocks = dense,
+            .original_max_line_bytes = if (dense) 0 else @max(max_line_bytes, owned.len - idx),
             .add = .empty,
             .pieces = pieces,
             .total_bytes = owned.len,
-            .total_line_breaks = nl_slice.len,
-            .line_ending = if (crlf_count > lf_count) .crlf else .lf,
+            .total_line_breaks = nls,
+            .line_ending = if (crlf_count > nls - crlf_count) .crlf else .lf,
             .last_insert_end = null,
         };
     }
 
     pub fn deinit(self: *PieceTable, gpa: std.mem.Allocator) void {
-        if (self.owns_original and self.original.len > 0) {
-            gpa.free(self.original);
-        }
-        if (self.original_newlines.len > 0) {
-            gpa.free(self.original_newlines);
-        }
+        gpa.free(self.original);
+        gpa.free(self.original_newlines);
         self.add.deinit(gpa);
         self.pieces.deinit(gpa);
         self.* = undefined;
@@ -181,12 +202,32 @@ pub const PieceTable = struct {
         }
     }
 
+    fn originalNewlineRank(self: *const PieceTable, offset: usize) usize {
+        if (!self.original_newlines_are_blocks) return lowerBound(self.original_newlines, offset);
+        const block = offset / newline_block_bytes;
+        return self.original_newlines[block] + std.mem.countScalar(u8, self.original[block * newline_block_bytes .. offset], '\n');
+    }
+
+    fn originalNewlineAt(self: *const PieceTable, ordinal: usize) usize {
+        if (!self.original_newlines_are_blocks) return self.original_newlines[ordinal];
+        const block = lowerBound(self.original_newlines, ordinal + 1) - 1;
+        const start = block * newline_block_bytes;
+        const end = start + @min(self.original.len - start, newline_block_bytes);
+        var skip = ordinal - self.original_newlines[block];
+        for (self.original[start..end], start..) |byte, offset| {
+            if (byte != '\n') continue;
+            if (skip == 0) return offset;
+            skip -= 1;
+        }
+        unreachable;
+    }
+
     fn countNewlines(self: *const PieceTable, source: Source, start: usize, len: usize) u32 {
         if (len == 0) return 0;
         switch (source) {
             .original => {
-                const lo = lowerBound(self.original_newlines, start);
-                const hi = lowerBound(self.original_newlines, start + len);
+                const lo = self.originalNewlineRank(start);
+                const hi = self.originalNewlineRank(start + len);
                 return @intCast(hi - lo);
             },
             .add => {
@@ -474,8 +515,8 @@ pub const PieceTable = struct {
         const remaining = nl_index - piece.doc_line;
         switch (piece.source) {
             .original => {
-                const base = lowerBound(self.original_newlines, piece.start);
-                return piece.doc_offset + (self.original_newlines[base + remaining] - piece.start);
+                const base = self.originalNewlineRank(piece.start);
+                return piece.doc_offset + (self.originalNewlineAt(base + remaining) - piece.start);
             },
             .add => {
                 const slice = self.add.items[piece.start .. piece.start + piece.len];
@@ -514,7 +555,7 @@ pub const PieceTable = struct {
         return .{ .piece_idx = idx, .in_piece = offset - self.pieces.items[idx].doc_offset };
     }
 
-    fn lowerBound(haystack: []const usize, needle: usize) usize {
+    fn lowerBound(haystack: []const u32, needle: usize) usize {
         var lo: usize = 0;
         var hi: usize = haystack.len;
         while (lo < hi) {
@@ -579,6 +620,34 @@ test "piece table multi-line CRLF/LF and middle split" {
     try std.testing.expectEqual(@as(usize, 1), lc.line);
     try std.testing.expectEqual(@as(usize, 5), lc.col);
     try std.testing.expectEqual(@as(usize, 12), pt.lineColToOffset(1, 5));
+}
+
+test "dense original newline index handles empty blocks, CRLF crossings and edits" {
+    const gpa = std.testing.allocator;
+    const dense_pairs = PieceTable.max_direct_newlines;
+    // The first newline straddles a block boundary. The next complete block is empty.
+    const prefix = PieceTable.newline_block_bytes * 3;
+    const bytes = try gpa.alloc(u8, prefix + 1 + dense_pairs * 2);
+    @memset(bytes[0..prefix], 'x');
+    bytes[PieceTable.newline_block_bytes - 1] = '\r';
+    bytes[PieceTable.newline_block_bytes] = '\n';
+    bytes[prefix] = 'x';
+    for (0..dense_pairs) |i| @memcpy(bytes[prefix + 1 + i * 2 ..][0..2], "\r\n");
+    var table = PieceTable.initFromOwnedBytes(gpa, bytes) catch |err| {
+        gpa.free(bytes);
+        return err;
+    };
+    defer table.deinit(gpa);
+    try std.testing.expect(table.original_newlines_are_blocks);
+    try std.testing.expect(table.original.ptr == bytes.ptr);
+    try std.testing.expectEqual(LineEnding.crlf, table.line_ending);
+    try std.testing.expectEqual(dense_pairs + 2, table.lineCount());
+    try std.testing.expectEqual(PieceTable.newline_block_bytes - 1, table.lineRange(0).end);
+    try std.testing.expectEqual(prefix + 3, table.lineRange(2).start);
+    try std.testing.expectEqual(dense_pairs + 1, table.offsetToLineCol(bytes.len).line);
+    try table.insert(gpa, prefix, "\n");
+    try std.testing.expectEqual(prefix + 1, table.lineRange(2).start);
+    try std.testing.expectEqual(dense_pairs + 3, table.lineCount());
 }
 
 test "piece table 100k line stress" {

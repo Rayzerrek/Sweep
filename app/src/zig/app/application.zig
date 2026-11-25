@@ -137,6 +137,7 @@ pub const App = struct {
     shell_catalog: ?shell_profiles.Catalog = null,
     custom_shells: custom_shell.List = .{},
     ui_shells: shell_settings.Store = .{},
+    shell_profiles_loaded: bool = false,
     visible_shells: [custom_shell.max_count]*const custom_shell.Profile = undefined,
     visible_shells_len: usize = 0,
     shell_profiles_omitted: bool = false,
@@ -205,6 +206,7 @@ pub const App = struct {
     startup_index: ?*file_index.StartupJob = null,
     pending_quick_query: std.ArrayList(u8) = .empty,
     startup_failed: bool = false,
+    recovery_prune_pending: bool = true,
     startup_open_error: ?[]const u8 = null,
     initial_layout_pending: bool = true,
     config_failed: bool = false,
@@ -366,7 +368,7 @@ pub const App = struct {
         self.lsp_enabled = !smoke_test and cfg.lsp_enabled;
         self.lsp.workspace_tools = cfg.workspace_tools;
         self.lsp.setSearchPaths(cfg.lspSearchPaths());
-        if (!smoke_test) self.trust = workspace_trust.Store.load(self.gpa) catch .{};
+        self.trust.loaded = smoke_test;
         self.lsp.trust = &self.trust;
         self.last_tick_ms_f = platform.timeMs();
         const show_sidebar = self.settings.show_sidebar;
@@ -421,11 +423,7 @@ pub const App = struct {
     }
 
     fn loadStartupState(self: *App, show_sidebar: bool, smoke_test: bool) !void {
-        if (!smoke_test) {
-            self.ui_shells = shell_settings.Store.load(self.gpa) catch .{ .writable = false };
-            self.rebuildShellProfiles();
-        }
-        const explicit = try self.processStartupArgs();
+        const explicit = if (smoke_test) false else try self.processStartupArgs();
         if (self.restore_session) {
             self.session_lock = platform.c.sweep_lock_session();
             if (self.session_lock != null) self.restoreSession(!explicit) catch {
@@ -490,13 +488,9 @@ pub const App = struct {
             }
         }
 
-        var keys: std.ArrayList(Document.RecoveryKey) = .empty;
-        defer keys.deinit(self.gpa);
         for (state.tabs) |tab| self.next_doc_id = @max(self.next_doc_id, tab.id + 1);
         for (state.tabs) |tab| {
-            if (tab.recovery) |recovery| {
-                try keys.append(self.gpa, recovery.key);
-            } else if (!restore_workspace) continue;
+            if (tab.recovery == null and !restore_workspace) continue;
             const id = if (restore_workspace or self.findDoc(tab.id) == null) tab.id else blk: {
                 defer self.next_doc_id += 1;
                 break :blk self.next_doc_id;
@@ -504,7 +498,6 @@ pub const App = struct {
             try self.docs.ensureUnusedCapacity(self.gpa, 1);
             if (try self.restoreTab(tab, id, restore_workspace)) |doc| self.docs.appendAssumeCapacity(doc);
         }
-        session_mod.pruneRecovery(keys.items);
         if (!restore_workspace) {
             if (self.focusedEditorDocument() == null and self.docs.items.len != 0) {
                 self.assignDocToFocusedEditorPane(self.docs.items[0].id);
@@ -553,7 +546,7 @@ pub const App = struct {
                 var recovered_name: ?[]const u8 = null;
                 defer if (recovered_name) |name| self.gpa.free(name);
                 if (path) |original| {
-                    const disk = platform.readFileAlloc(self.gpa, original) catch null;
+                    const disk = platform.readFileAlloc(self.gpa, original, .bytes) catch null;
                     defer if (disk) |bytes| self.gpa.free(bytes);
                     const on_disk = if (disk) |bytes| session_mod.digest(bytes) else null;
                     const disposition = if (disk) |bytes|
@@ -668,6 +661,7 @@ pub const App = struct {
 
     fn snapshotDocument(self: *App, doc: *const Document) !Document.RecoveryKey {
         if (doc.table.totalBytes() > session_mod.max_recovery_bytes) return error.RecoveryTooLarge;
+        if (doc.table.singleSlice()) |bytes| return session_mod.writeRecovery(bytes);
         const bytes = try doc.exportBytes(self.gpa);
         defer self.gpa.free(bytes);
         return session_mod.writeRecovery(bytes);
@@ -680,6 +674,8 @@ pub const App = struct {
         const scratch = arena.allocator();
         const tabs = try scratch.alloc(session_mod.Tab, self.docs.items.len);
         const updates = try scratch.alloc(Update, tabs.len);
+        var prune_keys: std.ArrayList(Document.RecoveryKey) = .empty;
+        if (self.recovery_prune_pending) try prune_keys.ensureTotalCapacity(scratch, tabs.len);
         var update_count: usize = 0;
         var committed = false;
         defer if (!committed) {
@@ -706,6 +702,9 @@ pub const App = struct {
             if (!std.meta.eql(key, doc.recovery_key)) {
                 updates[update_count] = .{ .doc = doc, .key = key };
                 update_count += 1;
+            }
+            if (self.recovery_prune_pending) {
+                if (key) |snapshot| prune_keys.appendAssumeCapacity(snapshot);
             }
             tab.* = .{
                 .id = doc.id,
@@ -749,6 +748,11 @@ pub const App = struct {
             for (self.obsolete_recovery.items) |stale| session_mod.removeRecovery(stale);
         }
         self.obsolete_recovery.clearRetainingCapacity();
+        // Sweep orphaned files once, after a successful checkpoint rather than before first paint.
+        if (self.recovery_prune_pending) {
+            session_mod.pruneRecovery(prune_keys.items);
+            self.recovery_prune_pending = false;
+        }
         if (snapshot_error) |err| return err;
     }
 
@@ -812,19 +816,24 @@ pub const App = struct {
     }
 
     fn readNamedDoc(self: *const App, id: u32, path: []const u8) !Document {
-        const bytes = try platform.readFileAlloc(self.gpa, path);
-        defer self.gpa.free(bytes);
-        var doc = try Document.initFromFileBytes(self.gpa, id, path, bytes);
+        const bytes = try platform.readFileAlloc(self.gpa, path, .text);
+        errdefer self.gpa.free(bytes);
+        var doc = try Document.initFromOwnedFileBytes(self.gpa, id, path, bytes);
         if (self.restore_session) doc.disk_digest = session_mod.digest(bytes);
         self.applyDocSettings(&doc);
         return doc;
     }
 
     fn reportOpenError(self: *App, err: anyerror) void {
+        const message = switch (err) {
+            error.UnsupportedTextFile => "Sweep opens UTF-8 text files, not binary files or other encodings.",
+            error.FileTooLarge => "The file exceeds the 256 MiB limit.",
+            else => @errorName(err),
+        };
         if (self.initial_layout_pending) {
-            self.startup_open_error = @errorName(err);
+            self.startup_open_error = message;
         } else {
-            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Open Failed", @errorName(err));
+            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Open Failed", message);
         }
     }
 
@@ -1091,7 +1100,7 @@ pub const App = struct {
 
         const bytes = try doc.exportBytes(self.gpa);
         var warning: ?[]const u8 = null;
-        if (self.settings.format_on_save and bytes.len != 0 and bytes.len <= formatter.max_bytes and formatter.supports(path)) {
+        if (self.settings.format_on_save and !doc.usesLargeFileMode() and bytes.len != 0 and bytes.len <= formatter.max_bytes and formatter.supports(path)) {
             if (self.startFormatJob(doc, path, bytes, after, true)) |_| {
                 return; // The job owns bytes.
             } else |err| {
@@ -1107,7 +1116,7 @@ pub const App = struct {
             self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Format Document", "Save the document with a supported file extension first.");
             return;
         };
-        if (!formatter.supports(path) or doc.table.totalBytes() > formatter.max_bytes) {
+        if (!formatter.supports(path) or doc.usesLargeFileMode()) {
             self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Format Document", "No compatible formatter, or the document is too large.");
             return;
         }
@@ -1128,6 +1137,7 @@ pub const App = struct {
 
     fn startFormatJob(self: *App, doc: *const Document, path: []const u8, snapshot: ?[]u8, after: format_save.After, save_requested: bool) !void {
         var scratch: workspace_trust.Paths = .{};
+        self.trust.ensureLoaded(self.gpa);
         const granted = try self.trust.authorize(self.tree.root_path, path, save_requested, &scratch);
         const bytes = snapshot orelse try doc.exportBytes(self.gpa);
         errdefer if (snapshot == null) self.gpa.free(bytes);
@@ -1390,6 +1400,18 @@ pub const App = struct {
         return false;
     }
 
+    fn ensureShellProfilesLoaded(self: *App) void {
+        if (self.shell_profiles_loaded) return;
+        self.shell_profiles_loaded = true;
+        self.ui_shells = shell_settings.Store.load(self.gpa) catch .{ .writable = false };
+        self.rebuildShellProfiles();
+        if (!self.ui_shells.writable) {
+            self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Saved shell profiles could not be loaded", "Check %LOCALAPPDATA%\\Sweep\\shell-profiles.json.");
+        } else if (self.shell_profiles_omitted) {
+            self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Some Lua shell profiles were skipped", "Check for duplicate names or more than 10 custom profiles.");
+        }
+    }
+
     fn rebuildShellProfiles(self: *App) void {
         self.visible_shells_len = 0;
         self.shell_profiles_omitted = false;
@@ -1410,6 +1432,7 @@ pub const App = struct {
 
     fn onSettingsAddShell(ctx: ?*anyopaque, name: platform.c.SweepText, executable: platform.c.SweepText, args: platform.c.SweepText) callconv(.c) [*c]const u8 {
         const self: *App = @ptrCast(@alignCast(ctx.?));
+        self.ensureShellProfilesLoaded();
         const profile: custom_shell.Profile = .{
             .name = if (name.length != 0) std.mem.trim(u8, name.bytes[0..name.length], " ") else "",
             .executable = if (executable.length != 0) std.mem.trim(u8, executable.bytes[0..executable.length], " ") else "",
@@ -1432,6 +1455,7 @@ pub const App = struct {
     }
 
     fn shellCatalog(self: *App) *shell_profiles.Catalog {
+        self.ensureShellProfilesLoaded();
         if (self.shell_catalog == null) self.shell_catalog = shell_profiles.Catalog.load(self.customProfiles());
         return &self.shell_catalog.?;
     }
@@ -1447,6 +1471,7 @@ pub const App = struct {
     }
 
     fn defaultShell(self: *App) ?shell_profiles.Profile {
+        self.ensureShellProfilesLoaded();
         return shell_profiles.Catalog.resolveDefault(self.customProfiles()) orelse if (self.visible_shells_len == 0)
             null
         else
@@ -2177,6 +2202,7 @@ pub const App = struct {
     }
 
     fn openSettings(self: *App) void {
+        self.ensureShellProfilesLoaded();
         self.openDialog(.settings, .{
             .kind = platform.c.SWEEP_DIALOG_SETTINGS,
             .selected = 0,
@@ -3133,6 +3159,7 @@ pub const App = struct {
             self.showToast(platform.c.SWEEP_NOTICE_INFO, "Workspace Restricted", "Open an existing folder or saved file to manage trust.");
             return;
         };
+        self.trust.ensureLoaded(self.gpa);
         if (approve) |allow| {
             if (allow) {
                 self.trust.approve(self.gpa, folder) catch {
@@ -3334,7 +3361,7 @@ pub const App = struct {
         self.lsp.dismissSignatureHelp();
         self.clearHover();
         const doc = self.findDoc(next orelse return) orelse return;
-        if (!lsp_mod.supports(doc.path orelse return)) return;
+        if (doc.usesLargeFileMode() or !lsp_mod.supports(doc.path orelse return)) return;
         self.lsp_warm_pending = true;
         self.lsp_warm_deadline = platform.tickMs() + 1;
         self.rescheduleLspWake();
@@ -3379,6 +3406,10 @@ pub const App = struct {
         self.scheduleSession();
         self.clearHover();
         if (!self.lsp_enabled or !lsp_mod.supports(doc.path orelse "")) return;
+        if (doc.usesLargeFileMode()) {
+            self.lsp.forget(self.gpa, doc);
+            return;
+        }
         self.doc_sync_doc_id = doc.id;
         self.doc_sync_deadline = platform.tickMs() + 120;
         self.rescheduleLspWake();
@@ -3462,7 +3493,7 @@ pub const App = struct {
     }
 
     fn scheduleCompletion(self: *App, doc: *Document, typed: []const u8) void {
-        if (!self.lsp_enabled) return;
+        if (!self.lsp_enabled or doc.usesLargeFileMode()) return;
         const b = typed[0];
         const trigger: ?u8 = if (typed.len == 1 and std.mem.indexOfScalar(u8, ".@:\"/'`<#*[>", b) != null) b else null;
         if (trigger == null and !std.ascii.isAlphanumeric(b) and b != '_' and b != '$' and b < 0x80) {
@@ -3975,7 +4006,7 @@ pub const App = struct {
 
         const prim_lc = doc.table.offsetToLineCol(doc.cursors.primarySelection().head);
 
-        const highlight = self.settings.syntax_highlighting and doc.language != .plain;
+        const highlight = self.settings.syntax_highlighting and doc.language != .plain and !doc.usesLargeFileMode();
         const tracks_state = highlight and doc.language.tracksLineState();
         if (tracks_state) doc.ensureSyntaxStateBefore(self.gpa, first_vis_line) catch {};
 
@@ -3983,7 +4014,6 @@ pub const App = struct {
         var max_vis_cols: usize = 0;
         const diags = self.lsp.diagnosticsFor(doc);
         const search_matches = doc.search.matches.items;
-        var previous_first_match: ?usize = null;
 
         for (first_vis_line..last_vis_line) |line_idx| {
             const ly = content_y + 4.0 + @as(f32, @floatFromInt(line_idx)) * self.ed_cell_h - doc.scroll_y;
@@ -4016,12 +4046,10 @@ pub const App = struct {
                 platform.drawTextCode(num_x, ly, gutter_w, self.ed_cell_h, num_str, 0, num_col, 255, false);
             }
 
-            // Seek once per pane, then skip expired matches as the line ranges advance.
-            var first_match = previous_first_match orelse doc.search.firstMatchEndingAfter(range.start);
-            while (first_match < search_matches.len and search_matches[first_match].end <= range.start) : (first_match += 1) {}
-            previous_first_match = first_match;
+            // Seek per visible row so a clipped line with many matches cannot stall paint.
+            const first_match = doc.search.firstMatchEndingAfter(range.start);
             for (search_matches[first_match..], first_match..) |m_range, m_idx| {
-                if (m_range.start >= range.end) break;
+                if (m_range.start >= range.start + line_slice.len) break;
                 const hs_b = @min(@max(m_range.start, range.start) - range.start, line_slice.len);
                 const he_b = @min(@min(m_range.end, range.end) - range.start, line_slice.len);
                 const hs = visual_col.visualColAtByte(line_slice, hs_b, doc.tab_size);
@@ -4508,11 +4536,6 @@ pub const App = struct {
         if (self.startup_open_error) |msg| {
             self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Open Failed", msg);
             self.startup_open_error = null;
-        }
-        if (!self.ui_shells.writable) {
-            self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Saved shell profiles could not be loaded", "Check %LOCALAPPDATA%\\Sweep\\shell-profiles.json.");
-        } else if (self.shell_profiles_omitted) {
-            self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Some Lua shell profiles were skipped", "Check for duplicate names or more than 10 custom profiles.");
         }
         if (self.session_restore_failed) {
             self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Session recovery could not be loaded", "Sweep left the existing recovery files in %LOCALAPPDATA%\\Sweep.");

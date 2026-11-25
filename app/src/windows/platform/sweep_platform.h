@@ -209,7 +209,8 @@ void sweep_clipboard_free(uint8_t* ptr);
 bool sweep_clipboard_write(const uint8_t* utf8, size_t len);
 void sweep_window_paste_clipboard(void);
 
-bool sweep_read_file(const uint8_t* path_utf8, size_t path_len, uint8_t** out_bytes, size_t* out_len);
+enum SweepFileReadResult { SWEEP_FILE_READ_FAILED, SWEEP_FILE_READ_OK, SWEEP_FILE_TOO_LARGE, SWEEP_FILE_CONTAINS_NUL };
+int sweep_read_file(const uint8_t* path_utf8, size_t path_len, bool text_only, uint8_t** out_bytes, size_t* out_len);
 void sweep_free_buffer(uint8_t* ptr);
 bool sweep_write_file(const uint8_t* path_utf8, size_t path_len, const uint8_t* bytes, size_t len);
 

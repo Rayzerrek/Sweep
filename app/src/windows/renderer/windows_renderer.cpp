@@ -1,4 +1,5 @@
 #include "windows_renderer.h"
+#include "graphics_api.h"
 #include <math.h>
 
 struct WindowsRenderer::Graphics {
@@ -75,7 +76,10 @@ bool WindowsRenderer::finishStartup(HWND window) {
 }
 
 HRESULT WindowsRenderer::prepareGraphics(Graphics& graphics) {
-    HRESULT hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&graphics.factory));
+    const auto createFactory = sweep_graphics::find<decltype(&CreateDXGIFactory2)>(sweep_graphics::dxgiModule(), "CreateDXGIFactory2");
+    const auto createDevice = sweep_graphics::find<decltype(&D3D12CreateDevice)>(sweep_graphics::d3d12Module(), "D3D12CreateDevice");
+    if (!createFactory || !createDevice) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    HRESULT hr = createFactory(0, IID_PPV_ARGS(&graphics.factory));
     if (FAILED(hr)) return hr;
 
     for (UINT idx = 0;; ++idx) {
@@ -86,7 +90,7 @@ HRESULT WindowsRenderer::prepareGraphics(Graphics& graphics) {
         DXGI_ADAPTER_DESC1 desc = {};
         if (FAILED(adapter->GetDesc1(&desc))) continue;
         if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
-        if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&graphics.device)))) break;
+        if (SUCCEEDED(createDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&graphics.device)))) break;
     }
 
     graphics.usesWarp = !graphics.device;
@@ -94,7 +98,7 @@ HRESULT WindowsRenderer::prepareGraphics(Graphics& graphics) {
         SweepComPtr<IDXGIAdapter> warp;
         hr = graphics.factory->EnumWarpAdapter(IID_PPV_ARGS(&warp));
         if (FAILED(hr)) return hr;
-        hr = D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&graphics.device));
+        hr = createDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&graphics.device));
         if (FAILED(hr)) return hr;
     }
 
@@ -132,8 +136,9 @@ HRESULT WindowsRenderer::attachGraphics(HWND window, bool allowComposition, cons
     bool compReady = false;
     if (allowComposition && !usesWarp) {
         scDesc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
-        if (SUCCEEDED(dxgiFactory->CreateSwapChainForComposition(queue.Get(), &scDesc, nullptr, &chain)) &&
-            SUCCEEDED(DCompositionCreateDevice(nullptr, IID_PPV_ARGS(&dcompDevice))) &&
+        const auto createComposition = sweep_graphics::find<decltype(&DCompositionCreateDevice)>(sweep_graphics::compositionModule(), "DCompositionCreateDevice");
+        if (createComposition && SUCCEEDED(dxgiFactory->CreateSwapChainForComposition(queue.Get(), &scDesc, nullptr, &chain)) &&
+            SUCCEEDED(createComposition(nullptr, IID_PPV_ARGS(&dcompDevice))) &&
             SUCCEEDED(dcompDevice->CreateTargetForHwnd(window, TRUE, &dcompTarget)) &&
             SUCCEEDED(dcompDevice->CreateVisual(&dcompVisual)) &&
             SUCCEEDED(dcompVisual->SetContent(chain.Get())) &&

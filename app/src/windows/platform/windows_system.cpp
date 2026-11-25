@@ -172,43 +172,55 @@ extern "C" bool sweep_clipboard_write(const uint8_t* utf8, size_t len) {
     return true;
 }
 
-extern "C" bool sweep_read_file(const uint8_t* path_utf8, size_t path_len, uint8_t** out_bytes, size_t* out_len) {
-    if (!out_bytes || !out_len || !path_utf8 || path_len == 0) return false;
+extern "C" int sweep_read_file(const uint8_t* path_utf8, size_t path_len, bool text_only, uint8_t** out_bytes, size_t* out_len) {
+    if (!out_bytes || !out_len || !path_utf8 || path_len == 0) return SWEEP_FILE_READ_FAILED;
     *out_bytes = nullptr;
     *out_len = 0;
 
     wchar_t wpath[4096];
-    if (!utf8ToWide(path_utf8, path_len, wpath, ARRAYSIZE(wpath))) return false;
-    HANDLE file = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
+    if (!utf8ToWide(path_utf8, path_len, wpath, ARRAYSIZE(wpath))) return SWEEP_FILE_READ_FAILED;
+    HANDLE file = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return SWEEP_FILE_READ_FAILED;
+    struct CloseFile {
+        HANDLE handle;
+        ~CloseFile() { CloseHandle(handle); }
+    } close{file};
 
     LARGE_INTEGER size = {};
-    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || size.QuadPart > 256LL * 1024LL * 1024LL) {
-        CloseHandle(file);
-        return false;
-    }
-    size_t total = static_cast<size_t>(size.QuadPart);
-    uint8_t* buf = static_cast<uint8_t*>(malloc(total > 0 ? total : 1));
-    if (!buf) {
-        CloseHandle(file);
-        return false;
+    if (GetFileType(file) != FILE_TYPE_DISK || !GetFileSizeEx(file, &size) || size.QuadPart < 0) return SWEEP_FILE_READ_FAILED;
+    if (size.QuadPart > 256LL * 1024LL * 1024LL) return SWEEP_FILE_TOO_LARGE;
+    const size_t total = static_cast<size_t>(size.QuadPart);
+    if (!total) return SWEEP_FILE_READ_OK;
+
+    // Probe the same open file before allocating a full buffer for a likely binary.
+    uint8_t prefix[8192];
+    DWORD read_prefix = 0;
+    if (text_only && total > sizeof(prefix)) {
+        if (!ReadFile(file, prefix, sizeof(prefix), &read_prefix, nullptr) || read_prefix != sizeof(prefix)) return SWEEP_FILE_READ_FAILED;
+        if (memchr(prefix, 0, read_prefix)) return SWEEP_FILE_CONTAINS_NUL;
     }
 
-    size_t read_total = 0;
+    uint8_t* buf = static_cast<uint8_t*>(malloc(total));
+    if (!buf) return SWEEP_FILE_READ_FAILED;
+    if (read_prefix) memcpy(buf, prefix, read_prefix);
+    size_t read_total = read_prefix;
+    constexpr DWORD kReadChunk = 1024 * 1024;
     while (read_total < total) {
-        DWORD chunk = static_cast<DWORD>(total - read_total > 0x40000000 ? 0x40000000 : (total - read_total));
+        const DWORD chunk = static_cast<DWORD>(total - read_total > kReadChunk ? kReadChunk : total - read_total);
         DWORD got = 0;
         if (!ReadFile(file, buf + read_total, chunk, &got, nullptr) || got == 0) {
             free(buf);
-            CloseHandle(file);
-            return false;
+            return SWEEP_FILE_READ_FAILED;
+        }
+        if (text_only && memchr(buf + read_total, 0, got)) {
+            free(buf);
+            return SWEEP_FILE_CONTAINS_NUL;
         }
         read_total += got;
     }
-    CloseHandle(file);
     *out_bytes = buf;
     *out_len = total;
-    return true;
+    return SWEEP_FILE_READ_OK;
 }
 
 extern "C" void sweep_free_buffer(uint8_t* ptr) {

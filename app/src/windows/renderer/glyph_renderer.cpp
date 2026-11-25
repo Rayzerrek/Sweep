@@ -1,4 +1,5 @@
 #include "glyph_renderer.h"
+#include "graphics_api.h"
 #include "sweep_shaders.generated.h"
 #include <math.h>
 #include <string.h>
@@ -113,7 +114,9 @@ HRESULT GlyphRenderer::createPipelineState() {
     rootDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
     SweepComPtr<ID3DBlob> sig, errs;
-    HRESULT hr = D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &errs);
+    const auto serialize = sweep_graphics::find<decltype(&D3D12SerializeRootSignature)>(sweep_graphics::d3d12Module(), "D3D12SerializeRootSignature");
+    if (!serialize) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    HRESULT hr = serialize(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &errs);
     if (FAILED(hr)) return hr;
     hr = deviceOwner->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&root));
     if (FAILED(hr)) return hr;

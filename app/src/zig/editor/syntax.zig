@@ -168,6 +168,7 @@ pub const SyntaxCache = struct {
 
     pub fn invalidateFrom(self: *SyntaxCache, line: usize) void {
         if (line < self.dirty_from) {
+            self.states.shrinkRetainingCapacity(line);
             self.dirty_from = line;
         }
     }
@@ -177,32 +178,15 @@ pub const SyntaxCache = struct {
         self.dirty_from = 0;
     }
 
-    pub fn ensureLineCount(self: *SyntaxCache, gpa: std.mem.Allocator, count: usize) !void {
-        if (self.states.items.len < count) {
-            const old = self.states.items.len;
-            try self.states.resize(gpa, count);
-            for (old..count) |i| self.states.items[i] = .normal;
-        } else if (self.states.items.len > count) {
-            self.states.items.len = count;
-        }
-    }
-
     pub fn stateBeforeLine(self: *const SyntaxCache, line: usize) LexState {
         if (line == 0 or line - 1 >= self.states.items.len) return .normal;
         return self.states.items[line - 1];
     }
 
     pub fn recordEndState(self: *SyntaxCache, gpa: std.mem.Allocator, line: usize, end_state: LexState) !void {
-        if (line >= self.states.items.len) {
-            try self.ensureLineCount(gpa, line + 1);
-        }
-        const prev = self.states.items[line];
-        self.states.items[line] = end_state;
-        if (self.dirty_from == line) {
-            self.dirty_from = line + 1;
-        } else if (prev == end_state and self.dirty_from > line) {
-            // Convergence reached.
-        }
+        std.debug.assert(self.dirty_from == line);
+        try self.states.append(gpa, end_state);
+        self.dirty_from += 1;
     }
 };
 

@@ -59,16 +59,12 @@ pub const Document = struct {
         errdefer gpa.free(display);
         var cursors = try CursorSet.init(gpa);
         errdefer cursors.deinit(gpa);
-        var syntax_cache = SyntaxCache.init();
-        errdefer syntax_cache.deinit(gpa);
-        try syntax_cache.ensureLineCount(gpa, 1);
-
         return .{
             .id = id,
             .table = PieceTable.initEmpty(),
             .cursors = cursors,
             .history = History.init(),
-            .syntax_cache = syntax_cache,
+            .syntax_cache = SyntaxCache.init(),
             .search = SearchState.init(),
             .language = .plain,
             .path = null,
@@ -86,15 +82,15 @@ pub const Document = struct {
     }
 
     pub fn initFromFileBytes(gpa: std.mem.Allocator, id: u32, path_in: ?[]const u8, bytes: []const u8) !Document {
-        var table = try PieceTable.initFromBytes(gpa, bytes);
-        errdefer table.deinit(gpa);
+        const owned = try gpa.dupe(u8, bytes);
+        errdefer gpa.free(owned);
+        return initFromOwnedFileBytes(gpa, id, path_in, owned);
+    }
 
+    /// Adopts the allocation on success, leaving ownership with the caller on error.
+    pub fn initFromOwnedFileBytes(gpa: std.mem.Allocator, id: u32, path_in: ?[]const u8, bytes: []u8) !Document {
         var cursors = try CursorSet.init(gpa);
         errdefer cursors.deinit(gpa);
-
-        var syntax_cache = SyntaxCache.init();
-        errdefer syntax_cache.deinit(gpa);
-        try syntax_cache.ensureLineCount(gpa, table.lineCount());
 
         const path_owned: ?[]u8 = if (path_in) |p| try gpa.dupe(u8, p) else null;
         errdefer if (path_owned) |p| gpa.free(p);
@@ -107,10 +103,10 @@ pub const Document = struct {
 
         return .{
             .id = id,
-            .table = table,
+            .table = try PieceTable.initFromOwnedBytes(gpa, bytes),
             .cursors = cursors,
             .history = History.init(),
-            .syntax_cache = syntax_cache,
+            .syntax_cache = SyntaxCache.init(),
             .search = SearchState.init(),
             .language = lang,
             .path = path_owned,
@@ -167,7 +163,13 @@ pub const Document = struct {
             self.tab_size = self.language.defaultTabSize();
         }
         self.syntax_cache.reset();
-        try self.syntax_cache.ensureLineCount(gpa, self.table.lineCount());
+    }
+
+    /// Bound whole-document tooling independently of the detected language.
+    pub fn usesLargeFileMode(self: *const Document) bool {
+        return self.table.totalBytes() >= 8 * 1024 * 1024 or
+            self.table.lineCount() > 100_000 or self.table.original_newlines_are_blocks or
+            self.table.original_max_line_bytes > 64 * 1024;
     }
 
     pub fn exportBytes(self: *const Document, gpa: std.mem.Allocator) ![]u8 {
@@ -178,17 +180,15 @@ pub const Document = struct {
         return self.table.lineCount();
     }
 
-    fn invalidateFromOffset(self: *Document, gpa: std.mem.Allocator, offset: usize) !void {
-        const line = self.table.offsetToLineCol(offset).line;
-        try self.syntax_cache.ensureLineCount(gpa, self.table.lineCount());
-        self.syntax_cache.invalidateFrom(line);
+    fn invalidateFromOffset(self: *Document, offset: usize) void {
+        if (self.syntax_cache.dirty_from == 0) return;
+        self.syntax_cache.invalidateFrom(self.table.offsetToLineCol(offset).line);
     }
 
     pub fn ensureSyntaxStateBefore(self: *Document, gpa: std.mem.Allocator, target_line: usize) !void {
-        if (!self.language.tracksLineState()) return;
-        const total = self.table.lineCount();
-        try self.syntax_cache.ensureLineCount(gpa, total);
-        const limit = @min(target_line, total);
+        if (!self.language.tracksLineState() or self.usesLargeFileMode()) return;
+        const limit = @min(target_line, self.table.lineCount());
+        try self.syntax_cache.states.ensureTotalCapacity(gpa, limit);
         if (self.syntax_cache.dirty_from < limit) {
             var line_buf: [auto_edit.max_scan_line_bytes]u8 = undefined;
             var sl = self.syntax_cache.dirty_from;
@@ -283,13 +283,12 @@ pub const Document = struct {
         try self.history.record(gpa, ops.items, before_cursors, before_primary, after_cursors, self.cursors.primary, kind, timestamp_ms, line_hint);
         ops.deinit(gpa);
 
-        try self.syntax_cache.ensureLineCount(gpa, self.table.lineCount());
         self.syntax_cache.invalidateFrom(line_hint);
     }
 
     pub fn typeText(self: *Document, gpa: std.mem.Allocator, text: []const u8, timestamp_ms: i64) !void {
         if (text.len == 0) return;
-        if (text.len != 1 or (!self.auto_closing_brackets and !self.auto_indent)) {
+        if (text.len != 1 or self.usesLargeFileMode() or (!self.auto_closing_brackets and !self.auto_indent)) {
             try self.insertText(gpa, text, timestamp_ms);
             return;
         }
@@ -521,7 +520,6 @@ pub const Document = struct {
         try self.history.record(gpa, ops.items, before_cursors, before_primary, after_cursors, self.cursors.primary, kind, timestamp_ms, line_hint);
         ops.deinit(gpa);
 
-        try self.syntax_cache.ensureLineCount(gpa, self.table.lineCount());
         self.syntax_cache.invalidateFrom(line_hint);
     }
 
@@ -691,7 +689,6 @@ pub const Document = struct {
         try self.history.record(gpa, ops.items, before_cursors, before_primary, after_cursors, self.cursors.primary, .delete, timestamp_ms, line_hint);
         ops.deinit(gpa);
 
-        try self.syntax_cache.ensureLineCount(gpa, self.table.lineCount());
         self.syntax_cache.invalidateFrom(line_hint);
     }
 
@@ -769,7 +766,6 @@ pub const Document = struct {
         try self.history.record(gpa, ops.items, before_cursors, before_primary, after_cursors, self.cursors.primary, .delete, timestamp_ms, line_hint);
         ops.deinit(gpa);
 
-        try self.syntax_cache.ensureLineCount(gpa, self.table.lineCount());
         self.syntax_cache.invalidateFrom(line_hint);
     }
 
@@ -922,7 +918,7 @@ pub const Document = struct {
             .deleted = del,
             .inserted = &.{},
         }}, before_cursors, 0, after_cursors, 0, .other, timestamp_ms, start_line);
-        try self.invalidateFromOffset(gpa, next_pos);
+        self.invalidateFromOffset(next_pos);
     }
 
     pub fn duplicateLines(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
@@ -1021,7 +1017,7 @@ pub const Document = struct {
             .deleted = &.{},
             .inserted = ins,
         }}, before_cursors, 0, after_cursors, 0, .other, timestamp_ms, lc.line);
-        try self.invalidateFromOffset(gpa, r.start);
+        self.invalidateFromOffset(r.start);
     }
 
     pub fn moveLinesUp(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
@@ -1067,7 +1063,7 @@ pub const Document = struct {
             .deleted = del,
             .inserted = combined,
         }}, before_cursors, 0, after_cursors, 0, .other, timestamp_ms, start_line - 1);
-        try self.invalidateFromOffset(gpa, prev_r.start);
+        self.invalidateFromOffset(prev_r.start);
     }
 
     pub fn moveLinesDown(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
@@ -1113,7 +1109,7 @@ pub const Document = struct {
             .deleted = del,
             .inserted = combined,
         }}, before_cursors, 0, after_cursors, 0, .other, timestamp_ms, start_line);
-        try self.invalidateFromOffset(gpa, cur_start.start);
+        self.invalidateFromOffset(cur_start.start);
     }
 
     const CommentAction = enum { toggle, add, remove };
@@ -1453,7 +1449,6 @@ pub const Document = struct {
             self.table.insert(gpa, edit.start, edit.text) catch unreachable;
         }
         self.cursors.restoreSlice(gpa, after, after_primary) catch unreachable;
-        self.syntax_cache.ensureLineCount(gpa, self.table.lineCount()) catch unreachable;
         self.syntax_cache.invalidateFrom(line_hint);
     }
 
@@ -1545,26 +1540,19 @@ pub const Document = struct {
         ops.deinit(gpa);
 
         self.syntax_cache.reset();
-        try self.syntax_cache.ensureLineCount(gpa, self.table.lineCount());
         try self.search.findAll(gpa, &self.table, self.cursors.primarySelection().head);
         return count;
     }
 
     pub fn undo(self: *Document, gpa: std.mem.Allocator) !bool {
         const ok = try self.history.undo(gpa, &self.table, &self.cursors);
-        if (ok) {
-            self.syntax_cache.reset();
-            try self.syntax_cache.ensureLineCount(gpa, self.table.lineCount());
-        }
+        if (ok) self.syntax_cache.reset();
         return ok;
     }
 
     pub fn redo(self: *Document, gpa: std.mem.Allocator) !bool {
         const ok = try self.history.redo(gpa, &self.table, &self.cursors);
-        if (ok) {
-            self.syntax_cache.reset();
-            try self.syntax_cache.ensureLineCount(gpa, self.table.lineCount());
-        }
+        if (ok) self.syntax_cache.reset();
         return ok;
     }
 
@@ -1815,6 +1803,45 @@ const FormatCursorMap = struct {
         return end;
     }
 };
+
+test "syntax cache allocates only for the lexed prefix and skips large files" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.initFromFileBytes(gpa, 1, "small.c", "/*\ncomment\n*/\n");
+    defer doc.deinit(gpa);
+    try std.testing.expectEqual(0, doc.syntax_cache.states.capacity);
+    try doc.ensureSyntaxStateBefore(gpa, 2);
+    try std.testing.expectEqual(2, doc.syntax_cache.states.items.len);
+    doc.syntax_cache.invalidateFrom(1);
+    try std.testing.expectEqual(1, doc.syntax_cache.states.items.len);
+    try doc.ensureSyntaxStateBefore(gpa, 3);
+    try std.testing.expectEqual(syntax.LexState.normal, doc.syntax_cache.stateBeforeLine(3));
+
+    const bytes = try gpa.alloc(u8, 100_001);
+    @memset(bytes, '\n');
+    var large = Document.initFromOwnedFileBytes(gpa, 2, "large.c", bytes) catch |err| {
+        gpa.free(bytes);
+        return err;
+    };
+    defer large.deinit(gpa);
+    try std.testing.expect(large.usesLargeFileMode());
+    try large.ensureSyntaxStateBefore(gpa, large.lineCount() - 1);
+    try std.testing.expectEqual(0, large.syntax_cache.states.capacity);
+    try large.insertText(gpa, "edit", 0);
+    try std.testing.expectEqualStrings("edit", large.table.contiguousSlice(0, 4).?);
+}
+
+test "a long line selects large file mode independently of file extension" {
+    const gpa = std.testing.allocator;
+    const bytes = try gpa.alloc(u8, 64 * 1024 + 1);
+    @memset(bytes, 'x');
+    var doc = Document.initFromOwnedFileBytes(gpa, 1, "test.unknown", bytes) catch |err| {
+        gpa.free(bytes);
+        return err;
+    };
+    defer doc.deinit(gpa);
+    try std.testing.expectEqual(Language.plain, doc.language);
+    try std.testing.expect(doc.usesLargeFileMode());
+}
 
 test "formatting keeps cursors around the change and undo restores bytes and dirty state" {
     const gpa = std.testing.allocator;

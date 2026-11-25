@@ -467,7 +467,7 @@ pub const Manager = struct {
     failure_text_len: usize = 0,
     blocked_roots: [kind_count]?[]u8 = @splat(null),
     workspace_tools: bool = true,
-    trust: ?*const trust_mod.Store = null,
+    trust: ?*trust_mod.Store = null,
     search_paths: [4096]u8 = undefined,
     search_paths_len: usize = 0,
     sessions: std.ArrayList(Session) = .empty,
@@ -1456,7 +1456,9 @@ pub const Manager = struct {
     }
 
     fn ensureDoc(self: *Manager, gpa: Allocator, doc: *Document, path: []const u8, workspace: ?[]const u8, lang: Language, explicit: bool) !*OpenDoc {
+        if (doc.usesLargeFileMode()) return error.WorkspaceRestricted;
         const trust = self.trust orelse return error.WorkspaceRestricted;
+        trust.ensureLoaded(gpa);
         var scratch: trust_mod.Paths = .{};
         const granted = try trust.authorize(workspace, path, false, &scratch);
         if (self.findDoc(doc)) |opened| {
@@ -1672,6 +1674,7 @@ pub const Manager = struct {
     fn open(self: *Manager, gpa: Allocator, session: *Session, opened: *OpenDoc) !void {
         if (opened.opened) return;
         const doc = opened.doc;
+        if (doc.usesLargeFileMode()) return error.DocumentTooLarge;
         const end = if (session.caps.sync == .incremental)
             positionAt(&doc.table, doc.table.totalBytes()) orelse return error.InvalidPosition
         else
@@ -1696,6 +1699,7 @@ pub const Manager = struct {
     }
 
     fn flush(self: *Manager, gpa: Allocator, session: *Session, opened: *OpenDoc) !void {
+        if (opened.doc.usesLargeFileMode()) return error.DocumentTooLarge;
         const table = &opened.doc.table;
         if (session.caps.sync == .none or opened.synced_revision == table.revision) return;
         const id = .{ .uri = opened.uri, .version = opened.version +| 1 };
@@ -3062,7 +3066,7 @@ test "untrusted documents cannot start automatic or explicit language server ses
     const allocator = std.testing.allocator;
     var doc = try Document.initFromFileBytes(allocator, 1, "C:\\proj\\main.zig", "const x = 1;\n");
     defer doc.deinit(allocator);
-    const trust: trust_mod.Store = .{};
+    var trust: trust_mod.Store = .{};
     var mgr: Manager = .{ .trust = &trust };
     defer mgr.deinit(allocator);
 
