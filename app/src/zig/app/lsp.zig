@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const editor = @import("../editor/document.zig");
 const fuzzy = @import("../workspace/fuzzy.zig");
 const snippet = @import("snippet.zig");
+const formatter = @import("formatter.zig");
 const trust_mod = @import("workspace_trust.zig");
 const platform_mod = if (builtin.is_test) struct {} else @import("../windows/platform.zig");
 const LspHandle = if (builtin.is_test) opaque {} else platform_mod.c.SweepLsp;
@@ -525,6 +526,20 @@ pub const Manager = struct {
         return self.hover_info;
     }
 
+    pub fn isCompletionTrigger(self: *const Manager, doc: *const Document, ch: u8) bool {
+        // Identifier characters already schedule an invoked completion.
+        if (wordByte(ch)) return false;
+        if (self.findDocConst(doc)) |opened| {
+            if (self.findSessionConst(opened.token)) |session| {
+                if (session.phase == .ready) {
+                    return session.caps.completion and session.caps.hasTrigger(&.{ch});
+                }
+            }
+        }
+        // A trigger typed during startup still needs to be queued until initialize replies.
+        return std.mem.indexOfScalar(u8, ".@:\"/'`<#*[]>", ch) != null;
+    }
+
     pub fn isSignatureTrigger(self: *const Manager, doc: *const Document, ch: u8) bool {
         if (ch == '(' or ch == ',') return true;
         const opened = self.findDocConst(doc) orelse return false;
@@ -694,43 +709,25 @@ pub const Manager = struct {
             }
         }
         const caret_line = doc.table.offsetToLineCol(caret).line;
-        const line_end = doc.table.lineRange(caret_line).end;
+        const line = doc.table.lineRange(caret_line);
         const delta: isize = @as(isize, @intCast(caret)) - @as(isize, @intCast(prev_caret));
         var kept: usize = 0;
         var scores: [max_items]struct { tier: u8, score: i32 } = undefined;
         var prefix_buf: [max_prefix]u8 = undefined;
+        const prefix_start = @max(line.start, caret -| max_prefix);
+        const prefix_len = doc.table.copyRange(prefix_start, caret, &prefix_buf);
         for (self.items.items) |item| {
             if (item.primary >= item.edits.len) continue;
             var mutable_item = item;
             const pe = &mutable_item.edits[mutable_item.primary];
-            if (caret < pe.start or caret - pe.start > max_prefix) continue;
-            if (doc.table.offsetToLineCol(pe.start).line != caret_line) continue;
-            const plen = caret - pe.start;
+            if (pe.start < prefix_start or pe.start > caret) continue;
             const match_target = if (item.filter_text.len > 0) item.filter_text else item.label;
-            if (plen > 0) {
-                _ = doc.table.copyRange(pe.start, caret, prefix_buf[0..plen]);
-                var valid_word = true;
-                for (prefix_buf[0..plen]) |b| {
-                    if (!wordByte(b)) {
-                        valid_word = false;
-                        break;
-                    }
-                }
-                if (!valid_word) continue;
-                const sc = fuzzy.matchScore(prefix_buf[0..plen], match_target) orelse continue;
-                if (plen >= 2 and sc < 0) continue;
-                const tier: u8 = if (std.mem.startsWith(u8, match_target, prefix_buf[0..plen]))
-                    0
-                else if (match_target.len >= plen and std.ascii.eqlIgnoreCase(match_target[0..plen], prefix_buf[0..plen]))
-                    1
-                else
-                    2;
-                scores[kept] = .{ .tier = tier, .score = sc };
-            } else {
-                scores[kept] = .{ .tier = 0, .score = 0 };
-            }
+            var tier: u8 = 0;
+            var score: i32 = 0;
+            if (!rankFilter(prefix_buf[0..prefix_len], match_target, caret - pe.start, &tier, &score)) continue;
+            scores[kept] = .{ .tier = tier, .score = score };
             const suffix = pe.end -| prev_caret;
-            pe.end = @min(caret + suffix, line_end);
+            pe.end = @min(caret + suffix, line.end);
             // Shift any additional edits that appear after the previous caret position.
             for (mutable_item.edits, 0..) |*ed, ei| {
                 if (ei == mutable_item.primary) continue;
@@ -1521,7 +1518,18 @@ pub const Manager = struct {
         const token = self.token;
         const handle = lspStart(@backingInt(kind), token, root, self.workspace_tools, self.search_paths[0..self.search_paths_len]) orelse return error.LanguageServerStartFailed;
         errdefer lspStop(handle);
-        const TsOptions = struct { disableAutomaticTypingAcquisition: bool = true };
+        const zig_exe = if (kind == .zig) try formatter.zigOverride(gpa) else null;
+        defer if (zig_exe) |exe| gpa.free(exe);
+        const InitOptions = struct {
+            disableAutomaticTypingAcquisition: ?bool = null,
+            zig_exe_path: ?[]const u8 = null,
+        };
+        const options: ?InitOptions = if (kind == .typescript)
+            .{ .disableAutomaticTypingAcquisition = true }
+        else if (zig_exe) |exe|
+            .{ .zig_exe_path = exe }
+        else
+            null;
         try self.send(gpa, handle, .{
             .jsonrpc = "2.0",
             .id = initialize_id,
@@ -1530,7 +1538,7 @@ pub const Manager = struct {
                 .processId = ExplicitNull{},
                 .clientInfo = .{ .name = "Sweep" },
                 .rootUri = root_uri,
-                .initializationOptions = @as(?TsOptions, if (kind == .typescript) .{} else null),
+                .initializationOptions = options,
                 .workspaceFolders = &.{.{ .uri = root_uri, .name = folderName(root) }},
                 .capabilities = .{
                     .general = .{ .positionEncodings = &.{"utf-16"} },
@@ -1643,7 +1651,7 @@ pub const Manager = struct {
                     self.pending = null;
                     return;
                 }
-                if (ch == '>') {
+                if (session.kind == .cpp and ch == '>') {
                     const ok_arrow = pending.context.caret >= 2 and opened.doc.table.byteAt(pending.context.caret - 2) == '-';
                     if (!ok_arrow) {
                         self.pending = null;
@@ -2968,6 +2976,60 @@ test "LSP live retarget preserves suffix range and shifts trailing additional ed
     try std.testing.expectEqualStrings("console", mgr.items.items[0].label);
     try std.testing.expectEqual(@as(usize, 10), mgr.items.items[0].edits[0].end);
     try std.testing.expectEqual(@as(usize, 12), mgr.items.items[0].edits[1].start);
+}
+
+test "ZLS completion triggers follow server capabilities after startup" {
+    const allocator = std.testing.allocator;
+    var doc = try Document.initFromFileBytes(allocator, 1, "main.zig", "");
+    defer doc.deinit(allocator);
+
+    var mgr: Manager = .{};
+    try std.testing.expect(mgr.isCompletionTrigger(&doc, ']'));
+    try std.testing.expect(!mgr.isCompletionTrigger(&doc, 'a'));
+    var opened: OpenDoc = undefined;
+    opened.doc = &doc;
+    opened.token = 1;
+    var docs = [_]*OpenDoc{&opened};
+    mgr.docs = .initBuffer(&docs);
+    mgr.docs.items.len = docs.len;
+
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const caps = try parseCapabilities(allocator, scratch.allocator(),
+        \\{"capabilities":{"completionProvider":{"triggerCharacters":[".","@","]","\"","/"]}}}
+    );
+    var sessions = [_]Session{.{ .kind = .zig, .token = 1, .handle = undefined, .root = undefined, .root_uri = undefined, .phase = .ready, .caps = caps }};
+    defer sessions[0].caps.deinit(allocator);
+    mgr.sessions = .initBuffer(&sessions);
+    mgr.sessions.items.len = sessions.len;
+    try std.testing.expect(mgr.isCompletionTrigger(&doc, ']'));
+    try std.testing.expect(mgr.isCompletionTrigger(&doc, '@'));
+    try std.testing.expect(!mgr.isCompletionTrigger(&doc, ':'));
+}
+
+test "ZLS path suggestions stay visible while typing after a dot" {
+    const allocator = std.testing.allocator;
+    const source = "const foo = @import(\"my.\");";
+    var doc = try Document.initFromFileBytes(allocator, 1, "main.zig", source);
+    defer doc.deinit(allocator);
+    const caret = std.mem.indexOfScalar(u8, source, '.').? + 1;
+    try doc.cursors.setSingle(allocator, editor.Selection.caret(caret));
+
+    var mgr: Manager = .{};
+    defer mgr.deinit(allocator);
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const response =
+        \\[{"label":"my.file.zig","kind":17,"textEdit":{"newText":"my.file.zig","range":{"start":{"line":0,"character":21},"end":{"line":0,"character":24}}}}]
+    ;
+    try mgr.show(allocator, scratch.allocator(), response, &doc, .{ .doc = &doc, .token = 1, .revision = doc.table.revision, .caret = caret });
+    try std.testing.expect(mgr.visible(&doc));
+
+    try doc.insertText(allocator, "f", 100);
+    try std.testing.expect(mgr.retargetToCaret(&doc));
+    try std.testing.expect(mgr.visible(&doc));
+    try std.testing.expectEqualStrings("my.file.zig", mgr.items.items[0].label);
+    try std.testing.expectEqual(caret + 1, mgr.items.items[0].edits[0].end);
 }
 
 test "LSP positions count surrogate pairs and exclude CRLF" {

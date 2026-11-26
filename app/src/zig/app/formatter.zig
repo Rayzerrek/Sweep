@@ -51,6 +51,12 @@ pub fn resolve(gpa: Allocator, io: std.Io, path: []const u8, ceiling: []const u8
 }
 
 fn nativeExecutable(search: *Search, directory: []const u8, comptime kind: FileKind) !?[:0]const u8 {
+    if (kind == .zig or kind == .zon) {
+        if (try zigOverride(search.gpa)) |exe| {
+            if (search.regularFile(exe)) return exe;
+            search.gpa.free(exe);
+        }
+    }
     const name = switch (kind) {
         .zig, .zon => "zig.exe",
         .go => "gofmt.exe",
@@ -101,6 +107,30 @@ fn absolute(path: []const u8) bool {
         .drive_absolute, .unc_absolute => true,
         else => false,
     };
+}
+
+pub fn zigOverride(gpa: Allocator) !?[:0]const u8 {
+    const path = try windowsEnv(gpa, "SWEEP_ZIG_EXE") orelse return null;
+    defer gpa.free(path);
+    if (!isZigOverridePath(path)) return null;
+    return try gpa.dupeSentinel(u8, path, 0);
+}
+
+fn isZigOverridePath(path: []const u8) bool {
+    return absolute(path) and std.mem.indexOfScalar(u8, path, 0) == null and
+        std.ascii.eqlIgnoreCase(paths.extension(paths.basenameWindows(path)), ".exe");
+}
+
+fn windowsEnv(gpa: Allocator, comptime key: []const u8) !?[]const u8 {
+    if (builtin.os.tag != .windows) return null;
+    const environment: std.process.Environ = .{ .block = .global };
+    const wide = environment.getWindows(std.unicode.utf8ToUtf16LeStringLiteral(key)) orelse return null;
+    const bytes = try std.unicode.wtf16LeToWtf8Alloc(gpa, wide);
+    if (!std.unicode.utf8ValidateSlice(bytes)) {
+        gpa.free(bytes);
+        return null;
+    }
+    return bytes;
 }
 
 const Search = struct {
@@ -178,11 +208,7 @@ const Search = struct {
     }
 
     fn env(self: *Search, comptime key: []const u8) !?[]const u8 {
-        const environment: std.process.Environ = .{ .block = .global };
-        const wide = environment.getWindows(std.unicode.utf8ToUtf16LeStringLiteral(key)) orelse return null;
-        const bytes = try std.unicode.wtf16LeToWtf8Alloc(self.gpa, wide);
-        if (!std.unicode.utf8ValidateSlice(bytes)) return null;
-        return bytes;
+        return windowsEnv(self.gpa, key);
     }
 
     fn pathExe(self: *Search, name: []const u8, rust_directory: ?[]const u8) !?[:0]const u8 {
@@ -643,6 +669,14 @@ fn installedRustfmt(search: *Search, directory: []const u8) !?[:0]const u8 {
     if (!safeComponent(host)) return null;
     const full = try std.fmt.allocPrint(search.gpa, "{s}-{s}\\bin\\rustfmt.exe", .{ name, host });
     return search.executable(toolchains, full);
+}
+
+test "Zig executable override requires an absolute native launcher" {
+    try std.testing.expect(isZigOverridePath("C:\\Zig Toolchain\\zig.EXE"));
+    try std.testing.expect(!isZigOverridePath("C:\\tools\\zig.cmd"));
+    try std.testing.expect(!isZigOverridePath("C:\\tools\\zig.exe --help"));
+    try std.testing.expect(!isZigOverridePath("C:zig.exe"));
+    try std.testing.expect(!isZigOverridePath("zig.exe"));
 }
 
 test "formatter eligibility follows file names rather than syntax groups" {
