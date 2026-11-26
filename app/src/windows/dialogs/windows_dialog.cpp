@@ -66,11 +66,33 @@ static void releaseGdiResources() {
     if (state.headingFont) { DeleteObject(state.headingFont); state.headingFont = nullptr; }
     if (state.bgBrush) { DeleteObject(state.bgBrush); state.bgBrush = nullptr; }
     if (state.fieldBrush) { DeleteObject(state.fieldBrush); state.fieldBrush = nullptr; }
+    releaseDialogD2dResources();
+}
+
+static int CALLBACK enumFontFoundProc(const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM lp) {
+    *reinterpret_cast<bool*>(lp) = true;
+    return 0;
+}
+
+static const wchar_t* dialogUiFontFamily() {
+    static int cached = -1;
+    if (cached < 0) {
+        bool found = false;
+        if (HDC dc = GetDC(nullptr)) {
+            LOGFONTW lf = {};
+            lf.lfCharSet = DEFAULT_CHARSET;
+            wcscpy(lf.lfFaceName, L"Segoe UI Variable Text");
+            EnumFontFamiliesExW(dc, &lf, enumFontFoundProc, reinterpret_cast<LPARAM>(&found), 0);
+            ReleaseDC(nullptr, dc);
+        }
+        cached = found ? 1 : 0;
+    }
+    return cached ? L"Segoe UI Variable Text" : L"Segoe UI";
 }
 
 static HFONT makeUiFont(float size, int weight) {
     return CreateFontW(-px(size), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0,
-                       CLEARTYPE_QUALITY, 0, L"Segoe UI");
+                       CLEARTYPE_QUALITY, 0, dialogUiFontFamily());
 }
 
 static bool rebuildGdiResources() {
@@ -268,7 +290,7 @@ static void computeDialogBounds(RECT& outRect) {
         break;
     case SWEEP_DIALOG_SETTINGS:
         state.width = 620.0f;
-        state.height = 520.0f;
+        state.height = 564.0f;
         break;
     case SWEEP_DIALOG_CONFIRM_CLOSE:
         state.width = 440.0f;
@@ -426,7 +448,7 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HDC hdc = reinterpret_cast<HDC>(wp);
         const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lp));
         const bool primary = id == idTitle || id == idShellHeading ||
-            (id >= idSetInsertSpaces && id <= idSetCursorBlink);
+            (id >= idSetInsertSpaces && id <= idSetTransparentBg);
         SetTextColor(hdc, toColorRef(primary ? state.palette.text_primary : state.palette.text_muted));
         SetBkColor(hdc, surfaceBg());
         return reinterpret_cast<LRESULT>(state.bgBrush);
@@ -503,9 +525,9 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (code == BN_CLICKED) {
                 for (const auto& check : settingsCheckBoxes) {
                     if (id != check.id) continue;
-                    const bool checked = SendDlgItemMessageW(hwnd, id, BM_GETCHECK, 0, 0) == BST_CHECKED;
-                    changed = (state.settings.*check.value != checked);
-                    state.settings.*check.value = checked;
+                    state.settings.*check.value = !(state.settings.*check.value);
+                    changed = true;
+                    InvalidateRect(reinterpret_cast<HWND>(lp), nullptr, FALSE);
                     break;
                 }
             } else if (id == idSetTheme) {
@@ -521,9 +543,9 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     InvalidateRect(combo, nullptr, FALSE);
                 } else if (selection >= 0 && (code == CBN_SELENDOK ||
                            (code == CBN_SELCHANGE && !SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0)))) {
-                    const bool wantDark = (selection == 0);
-                    if (state.settings.dark_theme != wantDark) {
-                        state.settings.dark_theme = wantDark;
+                    const uint32_t wantMode = (selection == 0) ? 2u : (selection == 1 ? 0u : 1u);
+                    if (state.settings.theme_mode != wantMode) {
+                        state.settings.theme_mode = wantMode;
                         changed = true;
                     }
                     InvalidateRect(combo, nullptr, FALSE);
@@ -831,6 +853,7 @@ extern "C" int sweep_dialog_open(SweepDialogRequest req) {
     RegisterClassW(&bwc);
 
     WNDCLASSW wc = {};
+    wc.style = CS_DROPSHADOW;
     wc.lpfnWndProc = dialogProc;
     wc.hInstance = inst;
     wc.lpszClassName = L"SweepModalDialog";

@@ -15,8 +15,8 @@ pub const UiMetrics = struct {
             .titlebar_height = 42,
             .sidebar_width = sidebar_w,
             .pane_header_height = 28,
-            .pane_gap = 4,
-            .workspace_padding = 4,
+            .pane_gap = 6,
+            .workspace_padding = 6,
             .gutter_padding = 14,
             .code_padding_left = 12,
         };
@@ -24,7 +24,10 @@ pub const UiMetrics = struct {
 };
 
 pub const Settings = struct {
-    theme: theme.Choice = .dark,
+    theme: theme.Choice = .auto,
+    transparent_background: bool = true,
+    inactive_pane_dim: bool = true,
+    mouse_hide_while_typing: bool = true,
     syntax_highlighting: bool = true,
     font_family: [128]u8 = initFontFamily("Cascadia Code"),
     editor_font_size: u8 = 14,

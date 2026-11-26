@@ -264,12 +264,17 @@ test "Lua overrides application settings and preserves omitted defaults" {
 }
 
 test "Lua selects a light appearance and can disable syntax highlighting" {
-    const config = try evaluate("return { editor = { theme = 'light', syntax_highlighting = false } }");
+    const config = try evaluate("return { editor = { theme = 'light', syntax_highlighting = false, transparent_background = false } }");
     try std.testing.expect(!config.editor.theme.appearance().chrome.is_dark);
     try std.testing.expect(!config.editor.syntax_highlighting);
+    try std.testing.expect(!config.editor.transparent_background);
+    const auto_cfg = try evaluate("return { editor = { theme = 'auto' } }");
+    try std.testing.expectEqual(auto_cfg.editor.theme, .auto);
     const defaults = try evaluate("return {}");
+    try std.testing.expect(defaults.editor.theme == .auto);
     try std.testing.expect(defaults.editor.theme.appearance().chrome.is_dark);
     try std.testing.expect(defaults.editor.syntax_highlighting);
+    try std.testing.expect(defaults.editor.transparent_background);
     try std.testing.expectError(error.InvalidConfigValue, evaluate("return { editor = { theme = 'unknown' } }"));
 }
 

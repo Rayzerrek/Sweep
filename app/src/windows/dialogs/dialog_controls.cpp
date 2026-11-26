@@ -12,12 +12,6 @@ static void setDarkScrollTheme(HWND ctrl) {
     SetWindowTheme(ctrl, state.palette.is_dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
 }
 
-static void setCheckBoxTheme(HWND ctrl) {
-    // The themed button can ignore WM_CTLCOLORSTATIC and draw dark text on Sweep's dark surface.
-    const wchar_t* theme = state.palette.is_dark ? L"" : nullptr;
-    SetWindowTheme(ctrl, theme, theme);
-}
-
 static void trackControlState(HWND ctrl, UINT msg) {
     if (msg == WM_SETFOCUS && state.active) state.lastDialogFocus = ctrl;
     if (msg == WM_MOUSEMOVE && state.hoveredControl != ctrl) {
@@ -481,13 +475,9 @@ static HWND makeButton(int id, const wchar_t* text) {
 
 static HWND makeSettingsCheckBox(const SettingsCheckBox& check) {
     HWND h = CreateWindowExW(0, L"BUTTON", check.label,
-                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX | BS_LEFTTEXT | BS_LEFT,
+                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                              0, 0, 10, 10, state.window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(check.id)),
                              GetModuleHandleW(nullptr), nullptr);
-    if (h) {
-        setCheckBoxTheme(h);
-        SendMessageW(h, BM_SETCHECK, state.settings.*check.value ? BST_CHECKED : BST_UNCHECKED, 0);
-    }
     return withSubclass(h, buttonSubclassProc);
 }
 
@@ -544,9 +534,11 @@ bool createDialogControls() {
         HWND themeCb = makeCombo(idSetTheme);
         complete = complete && themeCb;
         if (themeCb) {
+            if (SendMessageW(themeCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"System (Auto)")) < 0) complete = false;
             if (SendMessageW(themeCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Dark — Sweep Graphite")) < 0) complete = false;
             if (SendMessageW(themeCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Light — Sweep Paper")) < 0) complete = false;
-            SendMessageW(themeCb, CB_SETCURSEL, state.settings.dark_theme ? 0 : 1, 0);
+            const int sel = state.settings.theme_mode == 2u ? 0 : (state.settings.theme_mode == 0u ? 1 : 2);
+            SendMessageW(themeCb, CB_SETCURSEL, sel, 0);
         }
 
         HWND fontCb = makeCombo(idSetFontFamily);
@@ -638,9 +630,6 @@ void refreshDialogThemes() {
     for (const int id : ids) {
         if (HWND ctrl = GetDlgItem(state.window, id)) setDarkScrollTheme(ctrl);
     }
-    for (const auto& check : settingsCheckBoxes) {
-        if (HWND ctrl = GetDlgItem(state.window, check.id)) setCheckBoxTheme(ctrl);
-    }
 }
 
 void refreshSettingsVisibility() {
@@ -718,7 +707,7 @@ void layoutDialogControls() {
         place(idSetEdFontSize, numericX, settingsRowTop(2) + px(10), px(80), px(22));
         place(idSetTabSize, numericX, settingsRowTop(3) + px(10), px(80), px(22));
         for (int i = 0; i < static_cast<int>(ARRAYSIZE(settingsCheckBoxes)); ++i) {
-            place(settingsCheckBoxes[i].id, px(24), settingsRowTop(4 + i) + px(4), right - px(24), px(18));
+            place(settingsCheckBoxes[i].id, right - px(46), settingsRowTop(4 + i) + px(9), px(46), px(26));
         }
 
         place(idSetTermFontSize, numericX, settingsRowTop(0) + px(10), px(80), px(22));

@@ -30,6 +30,7 @@ constexpr int idSetInsertSpaces = 143;
 constexpr int idSetLineNumbers = 144;
 constexpr int idSetActiveLine = 145;
 constexpr int idSetCursorBlink = 146;
+constexpr int idSetTransparentBg = 147;
 
 struct SettingsCheckBox {
     int id;
@@ -42,6 +43,7 @@ constexpr SettingsCheckBox settingsCheckBoxes[] = {
     { idSetLineNumbers, L"Line Numbers", &SweepUserSettings::show_line_numbers },
     { idSetActiveLine, L"Active Line Highlight", &SweepUserSettings::highlight_active_line },
     { idSetCursorBlink, L"Cursor Blink", &SweepUserSettings::cursor_blink },
+    { idSetTransparentBg, L"Mica Backdrop", &SweepUserSettings::transparent_background },
 };
 
 constexpr int idSetTermFontSize = 151;
@@ -198,6 +200,7 @@ void drawOwnerItem(const DRAWITEMSTRUCT& dis);
 ListScrollMetrics computeListScrollMetrics(float viewportW, float viewportH, float scrollDip, float hoverT);
 void paintDialogList(HDC dc, HWND list);
 void releaseListPaintBuffer();
+void releaseDialogD2dResources();
 void resetListScrollState();
 
 } // namespace sweep::dialog

@@ -1,7 +1,48 @@
 #include "dialog_internal.h"
+#include "windows_com.h"
+#include <d2d1.h>
 #include <math.h>
 
 namespace sweep::dialog {
+
+static SweepComPtr<ID2D1Factory> toggleD2dFactory;
+static SweepComPtr<ID2D1DCRenderTarget> toggleD2dTarget;
+static SweepComPtr<ID2D1SolidColorBrush> toggleD2dBrush;
+
+void releaseDialogD2dResources() {
+    toggleD2dBrush.Reset();
+    toggleD2dTarget.Reset();
+    toggleD2dFactory.Reset();
+}
+
+static D2D1_COLOR_F d2dColor(COLORREF c, float alpha = 1.0f) {
+    return D2D1::ColorF(GetRValue(c) / 255.0f, GetGValue(c) / 255.0f, GetBValue(c) / 255.0f, alpha);
+}
+
+static bool ensureToggleD2d() {
+    if (toggleD2dTarget && toggleD2dBrush) return true;
+    if (!toggleD2dFactory) {
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr,
+                                     reinterpret_cast<void**>(&toggleD2dFactory)))) {
+            return false;
+        }
+    }
+    const auto props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+        96.0f, 96.0f
+    );
+    if (FAILED(toggleD2dFactory->CreateDCRenderTarget(&props, &toggleD2dTarget))) {
+        toggleD2dTarget.Reset();
+        return false;
+    }
+    if (FAILED(toggleD2dTarget->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White), &toggleD2dBrush))) {
+        toggleD2dTarget.Reset();
+        return false;
+    }
+    toggleD2dTarget->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    return true;
+}
 
 static float clamp01(float v) {
     return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
@@ -152,14 +193,15 @@ void paintDialogBackground(HDC dc, RECT client) {
 
         struct RowLabel { const wchar_t* title; const wchar_t* desc; };
         const RowLabel editorRows[] = {
-            { L"Color Theme", L"Editor & terminal appearance (Dark / Light)" },
+            { L"Color Theme", L"Follow Windows appearance or select Dark / Light" },
             { L"Font Family", L"Monospace typeface for editor & terminal" },
             { L"Editor Font Size", L"Code font size in DIP (9 - 32)" },
             { L"Tab Size", L"Spaces per indentation level (2 - 8)" },
-            { nullptr, L"Insert spaces when pressing Tab" },
-            { nullptr, L"Show line numbers beside the code" },
-            { nullptr, L"Highlight the line that contains the cursor" },
-            { nullptr, L"Blink the cursor in the active pane" },
+            { L"Insert Spaces", L"Insert spaces when pressing Tab" },
+            { L"Line Numbers", L"Show line numbers beside the code" },
+            { L"Active Line Highlight", L"Highlight the line that contains the cursor" },
+            { L"Cursor Blink", L"Blink the cursor in the active pane" },
+            { L"Mica Backdrop", L"Translucent Mica Alt backdrop on Windows 11" },
         };
         const RowLabel terminalRows[] = {
             { L"Terminal Font Size", L"Integrated ConPTY grid size in DIP (9 - 32)" },
@@ -385,11 +427,103 @@ void paintDialogList(HDC dc, HWND list) {
     if (targetDc != dc) BitBlt(dc, 0, 0, rc.right, rc.bottom, targetDc, 0, 0, SRCCOPY);
 }
 
+static void drawToggleSwitch(const DRAWITEMSTRUCT& dis, bool checked, bool hovered, bool pressed, bool focused) {
+    const COLORREF bg = surfaceBg();
+    const COLORREF ink = toColorRef(state.palette.text_primary);
+    const COLORREF muted = toColorRef(state.palette.text_muted);
+
+    const COLORREF trackFill = checked
+        ? (pressed ? blendColor(ink, bg, 0.28f) : hovered ? blendColor(ink, bg, 0.12f) : blendColor(ink, bg, 0.18f))
+        : (pressed ? pressedBg() : hovered ? hoverBg() : fieldBg());
+    const COLORREF trackStroke = checked
+        ? trackFill
+        : (hovered || pressed ? blendColor(muted, ink, 0.25f) : muted);
+    const COLORREF thumbFill = checked
+        ? bg
+        : (hovered || pressed ? ink : blendColor(muted, ink, 0.35f));
+
+    const float s = state.scale > 0.0f ? state.scale : 1.0f;
+    const float rcW = static_cast<float>(dis.rcItem.right - dis.rcItem.left);
+    const float rcH = static_cast<float>(dis.rcItem.bottom - dis.rcItem.top);
+    const float trackW = 40.0f * s;
+    const float trackH = 20.0f * s;
+    const float tx = rcW - trackW - 2.0f * s;
+    const float ty = (rcH - trackH) * 0.5f;
+
+    if (ensureToggleD2d() && SUCCEEDED(toggleD2dTarget->BindDC(dis.hDC, &dis.rcItem))) {
+        toggleD2dTarget->BeginDraw();
+        toggleD2dTarget->Clear(d2dColor(bg));
+
+        const float radius = trackH * 0.5f;
+        if (focused) {
+            const float pad = 2.0f * s;
+            toggleD2dBrush->SetColor(d2dColor(focusBorder()));
+            toggleD2dTarget->DrawRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(tx - pad, ty - pad, tx + trackW + pad, ty + trackH + pad),
+                                  radius + pad, radius + pad),
+                toggleD2dBrush.Get(), 1.25f * s
+            );
+        }
+
+        const D2D1_ROUNDED_RECT track = D2D1::RoundedRect(D2D1::RectF(tx, ty, tx + trackW, ty + trackH), radius, radius);
+        toggleD2dBrush->SetColor(d2dColor(trackFill));
+        toggleD2dTarget->FillRoundedRectangle(track, toggleD2dBrush.Get());
+        if (!checked) {
+            const float halfStroke = 0.6f * s;
+            const D2D1_ROUNDED_RECT borderTrack = D2D1::RoundedRect(
+                D2D1::RectF(tx + halfStroke, ty + halfStroke, tx + trackW - halfStroke, ty + trackH - halfStroke),
+                radius - halfStroke, radius - halfStroke
+            );
+            toggleD2dBrush->SetColor(d2dColor(trackStroke));
+            toggleD2dTarget->DrawRoundedRectangle(borderTrack, toggleD2dBrush.Get(), 1.2f * s);
+        }
+
+        const float knobH = (hovered || pressed ? 13.0f : 12.0f) * s;
+        const float knobW = (pressed ? 15.0f : (hovered ? 13.0f : 12.0f)) * s;
+        const float knobR = knobH * 0.5f;
+        const float margin = 4.0f * s;
+        const float kx = checked ? (tx + trackW - margin - knobW) : (tx + margin);
+        const float ky = ty + (trackH - knobH) * 0.5f;
+        toggleD2dBrush->SetColor(d2dColor(thumbFill));
+        toggleD2dTarget->FillRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(kx, ky, kx + knobW, ky + knobH), knobR, knobR),
+            toggleD2dBrush.Get()
+        );
+
+        if (FAILED(toggleD2dTarget->EndDraw())) {
+            toggleD2dBrush.Reset();
+            toggleD2dTarget.Reset();
+        }
+        return;
+    }
+
+    // GDI fallback if D2D DC target is unavailable.
+    FillRect(dis.hDC, &dis.rcItem, state.bgBrush);
+    RECT trackRc = {
+        dis.rcItem.left + static_cast<LONG>(tx + 0.5f),
+        dis.rcItem.top + static_cast<LONG>(ty + 0.5f),
+        dis.rcItem.left + static_cast<LONG>(tx + trackW + 0.5f),
+        dis.rcItem.top + static_cast<LONG>(ty + trackH + 0.5f),
+    };
+    fillRoundedRect(dis.hDC, trackRc, trackFill, trackStroke, trackH * 0.5f);
+    const LONG kd = static_cast<LONG>(12.0f * s + 0.5f);
+    const LONG km = static_cast<LONG>(4.0f * s + 0.5f);
+    const LONG kl = checked ? (trackRc.right - km - kd) : (trackRc.left + km);
+    const LONG kt = trackRc.top + ((trackRc.bottom - trackRc.top) - kd) / 2;
+    fillRoundedRect(dis.hDC, { kl, kt, kl + kd, kt + kd }, thumbFill, thumbFill, static_cast<float>(kd) * 0.5f);
+}
+
 static void drawButtonItem(const DRAWITEMSTRUCT& dis) {
     const int id = static_cast<int>(dis.CtlID);
     const bool pressed = (dis.itemState & ODS_SELECTED) != 0;
     const bool focused = (dis.itemState & ODS_FOCUS) || GetFocus() == dis.hwndItem;
     const bool hovered = state.hoveredControl == dis.hwndItem;
+    for (const auto& check : settingsCheckBoxes) {
+        if (id == check.id) {
+            drawToggleSwitch(dis, state.settings.*check.value, hovered, pressed, focused);
+            return;
+        }
+    }
     const COLORREF ink = toColorRef(state.palette.text_primary);
     const COLORREF border = focused ? focusBorder() : toColorRef(state.palette.border);
     FillRect(dis.hDC, &dis.rcItem, state.bgBrush);

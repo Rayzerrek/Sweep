@@ -2,14 +2,24 @@ const std = @import("std");
 const syntax = @import("../editor/syntax.zig");
 
 pub const Choice = enum {
+    auto,
     dark,
     light,
 
-    pub fn appearance(self: Choice) *const Appearance {
+    pub fn resolvesDark(self: Choice, system_is_dark: bool) bool {
         return switch (self) {
-            .dark => &graphite,
-            .light => &paper,
+            .auto => system_is_dark,
+            .dark => true,
+            .light => false,
         };
+    }
+
+    pub fn appearanceFor(self: Choice, system_is_dark: bool) *const Appearance {
+        return if (self.resolvesDark(system_is_dark)) &graphite else &paper;
+    }
+
+    pub fn appearance(self: Choice) *const Appearance {
+        return self.appearanceFor(true);
     }
 };
 
@@ -296,4 +306,9 @@ test "terminal contrast adjustment lifts dark text on dark background while pres
     try std.testing.expectEqual(default_theme.foreground, ensureTerminalContrast(default_theme.foreground, default_theme.background));
     try std.testing.expectEqual(default_theme.ansi[8], ensureTerminalContrast(default_theme.ansi[8], default_theme.background));
     try std.testing.expectEqual(@as(u32, 0x111111), ensureTerminalContrast(0x111111, 0x111111));
+}
+
+test "auto theme resolves against system dark preference" {
+    try std.testing.expect(Choice.auto.appearanceFor(true).chrome.is_dark);
+    try std.testing.expect(!Choice.auto.appearanceFor(false).chrome.is_dark);
 }

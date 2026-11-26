@@ -28,6 +28,9 @@
 #ifndef DWMWA_SYSTEMBACKDROP_TYPE
 #define DWMWA_SYSTEMBACKDROP_TYPE 38
 #endif
+#ifndef DWMSBT_NONE
+#define DWMSBT_NONE 1
+#endif
 #ifndef DWMSBT_MAINWINDOW
 #define DWMSBT_MAINWINDOW 2
 #endif
@@ -74,8 +77,10 @@ float gClientH = 800.0f;
 float gEditorCellW = 8.0f, gEditorCellH = 19.0f;
 float gTermCellW = 8.0f, gTermCellH = 18.0f;
 float gTitlebarHeight = 42.0f;
-float gCaptionReserved = 120.0f;
+float gCaptionReserved = 138.0f;
 float gCaptionDragStartX = 280.0f;
+bool gTransparentBackground = true;
+bool gBackdropActive = false;
 bool gAnimScheduled = false;
 bool gAnimTimerArmed = false;
 bool gInRenderFrame = false;
@@ -87,9 +92,14 @@ bool gKeyDownHandled = false;
 uint16_t gPendingSurrogate = 0;
 int gHoveredCaptionBtn = -1; // 0=min, 1=max, 2=close
 int gPressedCaptionBtn = -1;
+float gCaptionHoverT[3] = { 0.0f, 0.0f, 0.0f };
+double gCaptionLastTickMs = 0.0;
 bool gClientPointerDown = false;
 bool gTrackingLeave = false;
 bool gWindowActive = true;
+bool gHideMouseWhileTyping = true;
+bool gMouseHiddenForTyping = false;
+POINT gLastMouseScreenPt = { -32768, -32768 };
 bool gStartupComplete = false;
 bool gCloseAfterStartup = false;
 bool gAnimationsEnabled = true;
@@ -139,7 +149,7 @@ uint32_t currentMods() {
     return m;
 }
 
-uint32_t captionButtonWidthDip() { return 40; }
+uint32_t captionButtonWidthDip() { return 46; }
 
 int hitCaptionButton(float x, float y) {
     if (y < 0.0f || y >= gTitlebarHeight) return -1;
@@ -149,40 +159,103 @@ int hitCaptionButton(float x, float y) {
     return (idx >= 0 && idx < 3) ? idx : -1;
 }
 
+uint32_t blendRgb(uint32_t a, uint32_t b, float t) {
+    if (t <= 0.0f) return a;
+    if (t >= 1.0f) return b;
+    const float ar = static_cast<float>((a >> 16) & 255u);
+    const float ag = static_cast<float>((a >> 8) & 255u);
+    const float ab = static_cast<float>(a & 255u);
+    const float br = static_cast<float>((b >> 16) & 255u);
+    const float bg = static_cast<float>((b >> 8) & 255u);
+    const float bb = static_cast<float>(b & 255u);
+    const uint32_t r = static_cast<uint32_t>(ar + (br - ar) * t + 0.5f);
+    const uint32_t g = static_cast<uint32_t>(ag + (bg - ag) * t + 0.5f);
+    const uint32_t bl = static_cast<uint32_t>(ab + (bb - ab) * t + 0.5f);
+    return (r << 16) | (g << 8) | bl;
+}
+
+void drawCaptionGlyph(IDWriteTextFormat* iconFont, float bx, float bw, float bh, const char* utf8, uint32_t rgb, uint8_t alpha) {
+    const size_t len = strlen(utf8);
+    if (auto* canvas = gRenderer.canvas()) {
+        canvas->text(gRenderer.fonts, iconFont, bx, 0.0f, bw, bh, reinterpret_cast<const uint8_t*>(utf8), len, true, false, rgb, alpha);
+    } else {
+        gRenderer.ui.drawText(gRenderer.fonts, iconFont, bx, 0.0f, bw, bh, reinterpret_cast<const uint8_t*>(utf8), len, 0x110u, false, rgb, alpha);
+    }
+}
+
 void drawCaptionButtons() {
     const float bw = static_cast<float>(captionButtonWidthDip());
     const float bh = gTitlebarHeight;
     const float startX = gClientW - bw * 3.0f;
-    const uint8_t idleAlpha = gWindowActive ? 230 : 120;
+    const uint8_t idleAlpha = gWindowActive ? 235 : 115;
+
+    const double now = sweep_time_ms();
+    const float dtMs = gCaptionLastTickMs > 0.0 ? fminf(50.0f, fmaxf(0.0f, static_cast<float>(now - gCaptionLastTickMs))) : 16.0f;
+    gCaptionLastTickMs = now;
+    bool animating = false;
+    for (int i = 0; i < 3; ++i) {
+        const float target = (gHoveredCaptionBtn == i || gPressedCaptionBtn == i) ? 1.0f : 0.0f;
+        if (!gAnimationsEnabled) {
+            gCaptionHoverT[i] = target;
+        } else if (gCaptionHoverT[i] != target) {
+            const float step = dtMs / 85.0f;
+            if (gCaptionHoverT[i] < target) gCaptionHoverT[i] = fminf(target, gCaptionHoverT[i] + step);
+            else gCaptionHoverT[i] = fmaxf(target, gCaptionHoverT[i] - step);
+            if (gCaptionHoverT[i] != target) animating = true;
+        }
+    }
+    if (animating) sweep_window_request_animation_frame();
+
+    IDWriteTextFormat* iconFont = gRenderer.fonts.captionIconFont();
+    const bool zoomed = IsZoomed(mainHwnd) != FALSE;
 
     for (int i = 0; i < 3; ++i) {
         const float bx = startX + i * bw;
         const bool isClose = (i == 2);
-        const bool hovered = (gHoveredCaptionBtn == i);
         const bool pressed = (gPressedCaptionBtn == i);
-        if (hovered) {
-            const uint32_t bg = isClose
-                ? (pressed ? 0xB12618u : 0xC42B1Cu)
-                : (pressed ? gPalette.active_tab_bg : gPalette.inactive_tab_hover_bg);
-            sweep_draw_rect(bx, 0.0f, bw, bh, bg, 255);
-        }
-        const uint32_t iconColor = (isClose && hovered) ? 0xFFFFFFu : gPalette.text_primary;
-        const uint8_t iconAlpha = (isClose && hovered) ? 255 : idleAlpha;
-        const float cx = bx + bw * 0.5f;
-        const float cy = bh * 0.5f;
-        if (i == 0) {
-            sweep_draw_line(cx - 5.0f, cy, cx + 5.0f, cy, 1.1f, false, iconColor, iconAlpha);
-        } else if (i == 1) {
-            if (IsZoomed(mainHwnd)) {
-                const uint8_t backAlpha = gWindowActive ? 210 : 110;
-                sweep_draw_rounded_rect(cx - 3.5f, cy - 5.0f, 8.5f, 8.5f, 1.0f, 1.1f, iconColor, backAlpha);
-                sweep_draw_rounded_rect(cx - 5.0f, cy - 3.5f, 8.5f, 8.5f, 1.0f, 1.1f, iconColor, iconAlpha);
+        const float hoverT = gCaptionHoverT[i];
+        if (hoverT > 0.005f) {
+            if (isClose) {
+                const uint32_t bg = pressed ? 0xB12618u : 0xC42B1Cu;
+                sweep_draw_rect(bx, 0.0f, bw, bh, bg, static_cast<uint8_t>(255.0f * hoverT + 0.5f));
+            } else if (gBackdropActive) {
+                // Translucent Fluent hover veil lets Windows 11 Mica Alt show through caption controls.
+                const uint32_t veil = gPalette.is_dark ? 0xFFFFFFu : 0x000000u;
+                const float maxA = gPalette.is_dark ? (pressed ? 34.0f : 22.0f) : (pressed ? 24.0f : 14.0f);
+                sweep_draw_rect(bx, 0.0f, bw, bh, veil, static_cast<uint8_t>(maxA * hoverT + 0.5f));
             } else {
-                sweep_draw_rounded_rect(cx - 4.5f, cy - 4.5f, 9.0f, 9.0f, 1.0f, 1.1f, iconColor, iconAlpha);
+                const uint32_t bg = pressed ? gPalette.active_tab_bg : gPalette.inactive_tab_hover_bg;
+                sweep_draw_rect(bx, 0.0f, bw, bh, bg, static_cast<uint8_t>(255.0f * hoverT + 0.5f));
             }
+        }
+        const uint32_t iconColor = isClose ? blendRgb(gPalette.text_primary, 0xFFFFFFu, hoverT) : gPalette.text_primary;
+        const uint8_t iconAlpha = isClose
+            ? static_cast<uint8_t>(idleAlpha + (255.0f - idleAlpha) * hoverT + 0.5f)
+            : (hoverT > 0.005f ? static_cast<uint8_t>(idleAlpha + (255.0f - idleAlpha) * hoverT + 0.5f) : idleAlpha);
+
+        if (iconFont) {
+            // Segoe Fluent Icons (Win11) / Segoe MDL2 Assets (Win10): E921 Min, E922 Max, E923 Restore, E8BB Close.
+            const char* glyph = (i == 0) ? "\xEE\xA4\xA1"
+                              : (i == 1) ? (zoomed ? "\xEE\xA4\xA3" : "\xEE\xA4\xA2")
+                                         : "\xEE\xA2\xBB";
+            drawCaptionGlyph(iconFont, bx, bw, bh, glyph, iconColor, iconAlpha);
         } else {
-            sweep_draw_line(cx - 4.5f, cy - 4.5f, cx + 4.5f, cy + 4.5f, 1.2f, true, iconColor, iconAlpha);
-            sweep_draw_line(cx + 4.5f, cy - 4.5f, cx - 4.5f, cy + 4.5f, 1.2f, true, iconColor, iconAlpha);
+            const float cx = bx + bw * 0.5f;
+            const float cy = bh * 0.5f;
+            if (i == 0) {
+                sweep_draw_line(cx - 5.0f, cy, cx + 5.0f, cy, 1.0f, false, iconColor, iconAlpha);
+            } else if (i == 1) {
+                if (zoomed) {
+                    const uint8_t backAlpha = gWindowActive ? 210 : 110;
+                    sweep_draw_rounded_rect(cx - 3.5f, cy - 5.0f, 8.5f, 8.5f, 1.0f, 1.0f, iconColor, backAlpha);
+                    sweep_draw_rounded_rect(cx - 5.0f, cy - 3.5f, 8.5f, 8.5f, 1.0f, 1.0f, iconColor, iconAlpha);
+                } else {
+                    sweep_draw_rounded_rect(cx - 4.5f, cy - 4.5f, 9.0f, 9.0f, 1.0f, 1.0f, iconColor, iconAlpha);
+                }
+            } else {
+                sweep_draw_line(cx - 4.5f, cy - 4.5f, cx + 4.5f, cy + 4.5f, 1.1f, true, iconColor, iconAlpha);
+                sweep_draw_line(cx + 4.5f, cy - 4.5f, cx - 4.5f, cy + 4.5f, 1.1f, true, iconColor, iconAlpha);
+            }
         }
     }
 }
@@ -290,15 +363,20 @@ void applyDwmWindowFrame(HWND hwnd) {
     COLORREF border = RGB((gPalette.border >> 16) & 255u, (gPalette.border >> 8) & 255u, gPalette.border & 255u);
     DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border, sizeof(border));
     bool backdropOk = false;
-    if (!gSmokeTestMode) {
+    if (!gSmokeTestMode && gTransparentBackground) {
         DWORD backdrop = DWMSBT_TABBEDWINDOW;
         backdropOk = SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop)));
         if (!backdropOk) {
             backdrop = DWMSBT_MAINWINDOW;
             backdropOk = SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop)));
         }
+    } else if (!gSmokeTestMode) {
+        DWORD noneBackdrop = DWMSBT_NONE;
+        DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &noneBackdrop, sizeof(noneBackdrop));
     }
-    if (backdropOk && gRenderer.compositionVisible()) {
+    const bool prevBackdrop = gBackdropActive;
+    gBackdropActive = backdropOk && gRenderer.compositionVisible();
+    if (gBackdropActive) {
         COLORREF none = DWMWA_COLOR_NONE;
         DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &none, sizeof(none));
         MARGINS m = { 0, 0, 0, 0x7fff };
@@ -309,11 +387,62 @@ void applyDwmWindowFrame(HWND hwnd) {
         MARGINS m = { 0, 0, 0, 1 };
         DwmExtendFrameIntoClientArea(hwnd, &m);
     }
+    if (prevBackdrop != gBackdropActive) sweep_window_invalidate();
 }
 
 void updateCursorShape() {
+    if (gMouseHiddenForTyping) {
+        SetCursor(nullptr);
+        return;
+    }
     const uint32_t kind = gActiveCursorKind < ARRAYSIZE(gCursors) ? gActiveCursorKind : SWEEP_CURSOR_ARROW;
     SetCursor(gCursors[kind] ? gCursors[kind] : LoadCursorW(nullptr, IDC_ARROW));
+}
+
+bool loadWindowPlacement(RECT& outRect, int& outShowCmd) {
+    WINDOWPLACEMENT wp = {};
+    DWORD bytes = sizeof(wp);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Sweep", L"WindowPlacement",
+                     RRF_RT_REG_BINARY, nullptr, &wp, &bytes) != ERROR_SUCCESS ||
+        bytes != sizeof(wp) || wp.length != sizeof(WINDOWPLACEMENT)) {
+        return false;
+    }
+    RECT rc = wp.rcNormalPosition;
+    const LONG w = rc.right - rc.left;
+    const LONG h = rc.bottom - rc.top;
+    if (w < 640 || h < 400 || w > 16384 || h > 16384) return false;
+
+    HMONITOR mon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(mon, &mi)) {
+        const RECT& work = mi.rcWork;
+        const LONG maxW = work.right - work.left;
+        const LONG maxH = work.bottom - work.top;
+        const LONG clampedW = w > maxW ? maxW : w;
+        const LONG clampedH = h > maxH ? maxH : h;
+        if (rc.left < work.left) rc.left = work.left;
+        if (rc.top < work.top) rc.top = work.top;
+        if (rc.left + clampedW > work.right) rc.left = work.right - clampedW;
+        if (rc.top + clampedH > work.bottom) rc.top = work.bottom - clampedH;
+        rc.right = rc.left + clampedW;
+        rc.bottom = rc.top + clampedH;
+    }
+    outRect = rc;
+    outShowCmd = (wp.showCmd == SW_SHOWMAXIMIZED || (wp.flags & WPF_RESTORETOMAXIMIZED)) ? SW_SHOWMAXIMIZED : SW_SHOW;
+    return true;
+}
+
+void saveWindowPlacement(HWND hwnd) {
+    if (gSmokeTestMode || !IsWindow(hwnd)) return;
+    WINDOWPLACEMENT wp = {};
+    wp.length = sizeof(wp);
+    if (!GetWindowPlacement(hwnd, &wp)) return;
+    if (wp.showCmd == SW_SHOWMINIMIZED) {
+        wp.showCmd = (wp.flags & WPF_RESTORETOMAXIMIZED) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+    }
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Sweep", L"WindowPlacement",
+                    REG_BINARY, &wp, sizeof(wp));
 }
 
 void armAnimationTimer() {
@@ -336,7 +465,7 @@ void renderCurrentFrame() {
     const bool runTick = gAnimScheduled;
     gAnimScheduled = false;
     if (runTick && gCallbacks.tick) gCallbacks.tick(gCallbacks.context);
-    const uint8_t bgOpacity = gRenderer.composition() ? 228 : 255;
+    const uint8_t bgOpacity = gBackdropActive ? 0 : 255;
     if (FAILED(gRenderer.beginFrame(gPalette.window_bg, bgOpacity))) {
         gInRenderFrame = false;
         return;
@@ -397,6 +526,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return DefWindowProcW(hwnd, msg, wp, -1);
     case WM_ACTIVATE:
         gWindowActive = (LOWORD(wp) != WA_INACTIVE) || isOwnedDialogWindow(reinterpret_cast<HWND>(lp));
+        gMouseHiddenForTyping = false;
         sweep_window_invalidate();
         if (LOWORD(wp) != WA_INACTIVE) {
             activateOwnedDialogIfBlocking();
@@ -444,17 +574,20 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             TrackMouseEvent(&tracking);
             if (gHoveredCaptionBtn != 1) {
                 gHoveredCaptionBtn = 1;
+                gCaptionLastTickMs = sweep_time_ms();
                 sweep_window_invalidate();
             }
             return 0;
         } else if (gHoveredCaptionBtn == 1) {
             gHoveredCaptionBtn = -1;
+            gCaptionLastTickMs = sweep_time_ms();
             sweep_window_invalidate();
         }
         break;
     case WM_NCMOUSELEAVE:
         if (gHoveredCaptionBtn == 1) {
             gHoveredCaptionBtn = -1;
+            gCaptionLastTickMs = sweep_time_ms();
             sweep_window_invalidate();
         }
         break;
@@ -535,6 +668,11 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == SPI_SETCLIENTAREAANIMATION || wp == 0) {
             refreshAnimationsEnabled();
         }
+        if (gCallbacks.system_theme_changed &&
+            ((lp && _wcsicmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0) ||
+             (wp == 0 && lp == 0))) {
+            gCallbacks.system_theme_changed(gCallbacks.context);
+        }
         break;
     case WM_DPICHANGED: {
         gDpi = static_cast<float>(HIWORD(wp));
@@ -563,6 +701,13 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_MOUSEMOVE: {
+        POINT screenPt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ClientToScreen(hwnd, &screenPt);
+        if (gMouseHiddenForTyping && (screenPt.x != gLastMouseScreenPt.x || screenPt.y != gLastMouseScreenPt.y)) {
+            gMouseHiddenForTyping = false;
+            updateCursorShape();
+        }
+        gLastMouseScreenPt = screenPt;
         if (!gTrackingLeave) {
             TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
             TrackMouseEvent(&tme);
@@ -574,6 +719,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const int capHit = hitCaptionButton(x, y);
         if (capHit != gHoveredCaptionBtn) {
             gHoveredCaptionBtn = capHit;
+            gCaptionLastTickMs = sweep_time_ms();
             sweep_window_invalidate();
         }
         const uint32_t cursor = gCallbacks.mouse_move
@@ -587,8 +733,10 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_MOUSELEAVE:
         gTrackingLeave = false;
+        gMouseHiddenForTyping = false;
         if (gHoveredCaptionBtn != -1) {
             gHoveredCaptionBtn = -1;
+            gCaptionLastTickMs = sweep_time_ms();
             sweep_window_invalidate();
         }
         if (!gClientPointerDown && gCallbacks.mouse_move) {
@@ -602,6 +750,10 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONUP:
     case WM_RBUTTONUP:
     case WM_MBUTTONUP: {
+        if (gMouseHiddenForTyping) {
+            gMouseHiddenForTyping = false;
+            updateCursorShape();
+        }
         const float scale = gDpi / 96.0f;
         const float x = static_cast<float>(GET_X_LPARAM(lp)) / scale;
         const float y = static_cast<float>(GET_Y_LPARAM(lp)) / scale;
@@ -643,6 +795,10 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_MOUSEWHEEL:
     case WM_MOUSEHWHEEL: {
+        if (gMouseHiddenForTyping) {
+            gMouseHiddenForTyping = false;
+            updateCursorShape();
+        }
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         ScreenToClient(hwnd, &pt);
         const float scale = gDpi / 96.0f;
@@ -705,6 +861,20 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         uint8_t utf8[8] = {};
         int bytes = WideCharToMultiByte(CP_UTF8, 0, buf, wlen, reinterpret_cast<char*>(utf8), sizeof(utf8), nullptr, nullptr);
         if (bytes > 0 && gCallbacks.text) {
+            if (gHideMouseWhileTyping && !gMouseHiddenForTyping && gWindowActive) {
+                POINT pt = {};
+                RECT rc = {};
+                if (GetCursorPos(&pt) && GetClientRect(hwnd, &rc)) {
+                    gLastMouseScreenPt = pt;
+                    POINT clientPt = pt;
+                    ScreenToClient(hwnd, &clientPt);
+                    const int titlebarPx = static_cast<int>(gTitlebarHeight * (gDpi / 96.0f));
+                    if (clientPt.x >= 0 && clientPt.x < rc.right && clientPt.y >= titlebarPx && clientPt.y < rc.bottom) {
+                        gMouseHiddenForTyping = true;
+                        SetCursor(nullptr);
+                    }
+                }
+            }
             gCallbacks.text(gCallbacks.context, utf8, static_cast<size_t>(bytes));
         }
         return 0;
@@ -809,6 +979,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (gCallbacks.close_requested && !gCallbacks.close_requested(gCallbacks.context)) {
             return 0;
         }
+        saveWindowPlacement(hwnd);
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
@@ -894,12 +1065,20 @@ extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test)
     wc.hIconSm = appIcon;
     RegisterClassExW(&wc);
 
+    RECT restoredRect = {};
+    int initialShowCmd = SW_SHOW;
+    const bool hasSavedPlacement = !smoke_test && loadWindowPlacement(restoredRect, initialShowCmd);
+    const int winX = hasSavedPlacement ? restoredRect.left : CW_USEDEFAULT;
+    const int winY = hasSavedPlacement ? restoredRect.top : CW_USEDEFAULT;
+    const int winW = hasSavedPlacement ? static_cast<int>(restoredRect.right - restoredRect.left) : 1280;
+    const int winH = hasSavedPlacement ? static_cast<int>(restoredRect.bottom - restoredRect.top) : 820;
+
     mainHwnd = CreateWindowExW(
         WS_EX_ACCEPTFILES,
         L"SweepMainWindow",
         L"Sweep",
         WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, 1280, 820,
+        winX, winY, winW, winH,
         nullptr, nullptr, inst, nullptr
     );
     if (!mainHwnd) return static_cast<int>(GetLastError());
@@ -943,7 +1122,7 @@ extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test)
         return 0;
     }
 
-    ShowWindow(mainHwnd, SW_SHOW);
+    ShowWindow(mainHwnd, initialShowCmd);
     UpdateWindow(mainHwnd);
     if (gRenderer.startupPending()) SetTimer(mainHwnd, kGraphicsStartupTimerId, 16, nullptr);
     if (gCloseAfterStartup) PostMessageW(mainHwnd, WM_CLOSE, 0, 0);
@@ -1111,6 +1290,31 @@ extern "C" void sweep_window_set_caption_drag_region(float drag_start_x_dip, flo
     gCaptionDragStartX = drag_start_x_dip;
     gCaptionReserved = right_reserved_dip;
     gTitlebarHeight = titlebar_height_dip;
+}
+
+extern "C" void sweep_window_set_transparent_background(bool enabled) {
+    if (gTransparentBackground == enabled) return;
+    gTransparentBackground = enabled;
+    if (mainHwnd) {
+        applyDwmWindowFrame(mainHwnd);
+        sweep_window_invalidate();
+    }
+}
+
+extern "C" bool sweep_window_has_backdrop(void) {
+    return gBackdropActive;
+}
+
+extern "C" bool sweep_window_is_active(void) {
+    return gWindowActive;
+}
+
+extern "C" void sweep_window_set_mouse_hide_while_typing(bool enabled) {
+    gHideMouseWhileTyping = enabled;
+    if (!enabled && gMouseHiddenForTyping) {
+        gMouseHiddenForTyping = false;
+        updateCursorShape();
+    }
 }
 
 extern "C" bool sweep_animations_enabled(void) {

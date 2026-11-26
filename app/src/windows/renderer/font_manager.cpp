@@ -34,6 +34,7 @@ void FontManager::shutdown() {
     uiCode.Reset();
     uiCodeBold.Reset();
     uiTitle.Reset();
+    uiCaptionIcon.Reset();
     typography.Reset();
     systemFonts.Reset();
     dwrite.Reset();
@@ -46,9 +47,20 @@ void FontManager::shutdown() {
 
 HRESULT FontManager::buildUiFonts() {
     if (!dwrite || !systemFonts) return E_UNEXPECTED;
-    auto make = [&](DWRITE_FONT_WEIGHT weight, float size, SweepComPtr<IDWriteTextFormat>& dst) -> HRESULT {
+    auto pickFamily = [&](const wchar_t* primary, const wchar_t* fallback) -> const wchar_t* {
+        UINT32 idx = 0;
+        BOOL exists = FALSE;
+        if (SUCCEEDED(systemFonts->FindFamilyName(primary, &idx, &exists)) && exists) return primary;
+        return fallback;
+    };
+    // Prefer Windows 11 optical-size Segoe UI Variable families, falling back cleanly to Segoe UI on Windows 10.
+    const wchar_t* uiTextFamily = pickFamily(L"Segoe UI Variable Text", L"Segoe UI");
+    const wchar_t* uiSmallFamily = pickFamily(L"Segoe UI Variable Small", uiTextFamily);
+    const wchar_t* uiDisplayFamily = pickFamily(L"Segoe UI Variable Display", uiTextFamily);
+
+    auto make = [&](const wchar_t* family, DWRITE_FONT_WEIGHT weight, float size, SweepComPtr<IDWriteTextFormat>& dst) -> HRESULT {
         SweepComPtr<IDWriteTextFormat> fmt;
-        HRESULT r = dwrite->CreateTextFormat(L"Segoe UI", systemFonts.Get(), weight, DWRITE_FONT_STYLE_NORMAL,
+        HRESULT r = dwrite->CreateTextFormat(family, systemFonts.Get(), weight, DWRITE_FONT_STYLE_NORMAL,
                                              DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", &fmt);
         if (SUCCEEDED(r)) r = fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         if (SUCCEEDED(r)) {
@@ -63,13 +75,35 @@ HRESULT FontManager::buildUiFonts() {
         return r;
     };
 
-    HRESULT hr = make(DWRITE_FONT_WEIGHT_NORMAL, 13.0f, uiNormal);
-    if (SUCCEEDED(hr)) hr = make(DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0f, uiBold);
-    if (SUCCEEDED(hr)) hr = make(DWRITE_FONT_WEIGHT_NORMAL, 11.5f, uiSmall);
-    if (SUCCEEDED(hr)) hr = make(DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.5f, uiSmallBold);
-    if (SUCCEEDED(hr)) hr = make(DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0f, uiTitle);
-    if (SUCCEEDED(hr)) hr = make(DWRITE_FONT_WEIGHT_NORMAL, 12.0f, uiCode);
-    if (SUCCEEDED(hr)) hr = make(DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0f, uiCodeBold);
+    HRESULT hr = make(uiTextFamily, DWRITE_FONT_WEIGHT_NORMAL, 13.0f, uiNormal);
+    if (SUCCEEDED(hr)) hr = make(uiTextFamily, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0f, uiBold);
+    if (SUCCEEDED(hr)) hr = make(uiSmallFamily, DWRITE_FONT_WEIGHT_NORMAL, 11.5f, uiSmall);
+    if (SUCCEEDED(hr)) hr = make(uiSmallFamily, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.5f, uiSmallBold);
+    if (SUCCEEDED(hr)) hr = make(uiDisplayFamily, DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0f, uiTitle);
+    if (SUCCEEDED(hr)) hr = make(uiTextFamily, DWRITE_FONT_WEIGHT_NORMAL, 12.0f, uiCode);
+    if (SUCCEEDED(hr)) hr = make(uiTextFamily, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0f, uiCodeBold);
+
+    // Native Windows 11 (Segoe Fluent Icons) / Windows 10 (Segoe MDL2 Assets) caption glyphs.
+    if (SUCCEEDED(hr)) {
+        UINT32 iconIdx = 0;
+        BOOL hasIcons = FALSE;
+        const wchar_t* iconFamily = nullptr;
+        if (SUCCEEDED(systemFonts->FindFamilyName(L"Segoe Fluent Icons", &iconIdx, &hasIcons)) && hasIcons) {
+            iconFamily = L"Segoe Fluent Icons";
+        } else if (SUCCEEDED(systemFonts->FindFamilyName(L"Segoe MDL2 Assets", &iconIdx, &hasIcons)) && hasIcons) {
+            iconFamily = L"Segoe MDL2 Assets";
+        }
+        if (iconFamily) {
+            SweepComPtr<IDWriteTextFormat> fmt;
+            if (SUCCEEDED(dwrite->CreateTextFormat(iconFamily, systemFonts.Get(), DWRITE_FONT_WEIGHT_NORMAL,
+                                                   DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 10.0f, L"en-us", &fmt))) {
+                fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                uiCaptionIcon = fmt;
+            }
+        }
+    }
     return hr;
 }
 

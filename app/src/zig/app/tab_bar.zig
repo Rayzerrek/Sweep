@@ -171,7 +171,7 @@ pub const TabBarState = struct {
         return any;
     }
 
-    pub fn render(self: *const TabBarState, docs: []const *Document, cp: theme.ChromePalette) void {
+    pub fn render(self: *const TabBarState, docs: []const *Document, cp: theme.ChromePalette, has_backdrop: bool, window_active: bool) void {
         const cy = self.height * 0.5;
         for (self.first..self.first + self.count) |idx| {
             if (self.drag_x != null and self.active == idx) continue;
@@ -191,17 +191,19 @@ pub const TabBarState = struct {
                     else => false,
                 };
                 if (!cur_active and !prev_active and !cur_hover and !prev_hover) {
-                    platform.drawLine(tx, cy - 6.0, tx, cy + 6.0, 1.0, false, cp.border, 95);
+                    const sep_col: u32 = if (has_backdrop) (if (cp.is_dark) 0xFFFFFF else 0x000000) else cp.border;
+                    const sep_alpha: u8 = if (has_backdrop) 28 else 95;
+                    platform.drawLine(tx, cy - 6.0, tx, cy + 6.0, 1.0, false, sep_col, sep_alpha);
                 }
             }
-            self.drawTab(docs[idx], idx, tx, cp);
+            self.drawTab(docs[idx], idx, tx, cp, has_backdrop, window_active);
         }
         if (self.drag_x) |x| {
-            if (self.active) |idx| self.drawTab(docs[idx], idx, x, cp);
+            if (self.active) |idx| self.drawTab(docs[idx], idx, x, cp, has_backdrop, window_active);
         }
     }
 
-    fn drawTab(self: *const TabBarState, doc: *const Document, idx: usize, x: f32, cp: theme.ChromePalette) void {
+    fn drawTab(self: *const TabBarState, doc: *const Document, idx: usize, x: f32, cp: theme.ChromePalette, has_backdrop: bool, window_active: bool) void {
         const active = self.active == idx;
         const hover = switch (self.hovered) {
             .tab, .close => |i| i == idx,
@@ -216,24 +218,38 @@ pub const TabBarState = struct {
         const tab_x = x + 1;
         const right = tab_x + tab_w;
         if (active) {
-            platform.drawRoundedRect(tab_x - 1, tab_y, tab_w + 2, tab_h + 2, 7.5, 0, 0x000000, 26);
-            platform.drawRoundedGradient(tab_x, tab_y, tab_w, tab_h, 6, theme.mix(cp.pane_bg, cp.text_primary, 0.06), cp.pane_bg, 255);
-            platform.drawRoundedRect(tab_x, tab_y, tab_w, tab_h, 6, 1.0, cp.active_tab_border, 185);
+            if (!has_backdrop) {
+                platform.drawRoundedRect(tab_x - 1, tab_y, tab_w + 2, tab_h + 2, 7.5, 0, 0x000000, 22);
+            }
+            platform.drawRoundedGradient(tab_x, tab_y, tab_w, tab_h, 6, theme.mix(cp.pane_bg, cp.text_primary, 0.05), cp.pane_bg, 255);
+            platform.drawRoundedRect(tab_x, tab_y, tab_w, tab_h, 6, 1.0, cp.active_tab_border, if (window_active) 175 else 110);
         } else if (hover) {
-            platform.drawRoundedRect(tab_x, tab_y, tab_w, tab_h, 6, 0, cp.inactive_tab_hover_bg, 255);
+            if (has_backdrop) {
+                const veil: u32 = if (cp.is_dark) 0xFFFFFF else 0x000000;
+                const veil_a: u8 = if (cp.is_dark) 18 else 14;
+                platform.drawRoundedRect(tab_x, tab_y, tab_w, tab_h, 6, 0, veil, veil_a);
+            } else {
+                platform.drawRoundedRect(tab_x, tab_y, tab_w, tab_h, 6, 0, cp.inactive_tab_hover_bg, 255);
+            }
         }
 
         const ink = if (active or hover) cp.text_primary else cp.text_muted;
-        platform.drawTextUi(tab_x + 11, cy - 9, @max(tab_w - close_w - 13, 1), 18, doc.display_name, if (active) 1 else 0, ink, 255);
+        const text_alpha: u8 = if (window_active) 255 else (if (active) 175 else 140);
+        platform.drawTextUi(tab_x + 11, cy - 9, @max(tab_w - close_w - 13, 1), 18, doc.display_name, if (active) 1 else 0, ink, text_alpha);
         const cx = right - 13;
         if (close_hover) {
             const inset: f32 = if (close_press) 0.75 else 0.0;
-            platform.drawRoundedRect(cx - 9 + inset, cy - 9 + inset, 18 - inset * 2, 18 - inset * 2, 4, 0, if (close_press) cp.active_tab_border else cp.active_tab_bg, 255);
+            if (has_backdrop and !active) {
+                const veil: u32 = if (cp.is_dark) 0xFFFFFF else 0x000000;
+                platform.drawRoundedRect(cx - 9 + inset, cy - 9 + inset, 18 - inset * 2, 18 - inset * 2, 4, 0, veil, if (close_press) 34 else 22);
+            } else {
+                platform.drawRoundedRect(cx - 9 + inset, cy - 9 + inset, 18 - inset * 2, 18 - inset * 2, 4, 0, if (close_press) cp.active_tab_border else cp.active_tab_bg, 255);
+            }
         }
         if (doc.isDirty() and !close_hover) {
-            platform.drawEllipse(cx, cy, 2.5, 2.5, 0, ink, 255);
-        } else {
-            const alpha: u8 = if (active or hover) 255 else 105;
+            platform.drawEllipse(cx, cy, 2.5, 2.5, 0, ink, text_alpha);
+        } else if (active or hover) {
+            const alpha: u8 = if (window_active) 235 else 145;
             const arm: f32 = if (close_press) 2.6 else 3.0;
             platform.drawLine(cx - arm, cy - arm, cx + arm, cy + arm, 1.15, true, ink, alpha);
             platform.drawLine(cx + arm, cy - arm, cx - arm, cy + arm, 1.15, true, ink, alpha);

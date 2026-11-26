@@ -54,7 +54,8 @@ typedef struct {
     bool show_line_numbers;
     bool highlight_active_line;
     bool cursor_blink;
-    bool dark_theme;
+    uint32_t theme_mode; // 0 = dark, 1 = light, 2 = auto (system)
+    bool transparent_background;
     uint8_t font_family[128];
 } SweepUserSettings;
 
@@ -153,6 +154,8 @@ typedef struct {
     void (*workspace_index_wake)(void* ctx);
     // Called when the watcher arms, batches a change, or fails to arm (rescan = false).
     void (*workspace_changed)(void* ctx, bool rescan);
+    // Called on the window thread when Windows theme or accent color changes.
+    void (*system_theme_changed)(void* ctx);
 } SweepWindowCallbacks;
 
 typedef struct {
@@ -180,6 +183,10 @@ void* sweep_window_formatter_target(void);
 void sweep_window_post_formatter_done(void* target, void* job);
 void sweep_window_toast(uint32_t kind, const uint8_t* title, size_t title_len, const uint8_t* msg, size_t msg_len);
 void sweep_window_set_caption_drag_region(float drag_start_x_dip, float right_reserved_dip, float titlebar_height_dip);
+void sweep_window_set_transparent_background(bool enabled);
+bool sweep_window_has_backdrop(void);
+bool sweep_window_is_active(void);
+void sweep_window_set_mouse_hide_while_typing(bool enabled);
 bool sweep_animations_enabled(void);
 
 // Immediate GPU drawing during paint callback
@@ -201,7 +208,8 @@ void sweep_dialog_update_match_status(uint32_t current, uint32_t total);
 void sweep_dialog_set_palette(SweepChromePalette palette);
 void sweep_dialog_close(void);
 int sweep_theme_preference(void);
-bool sweep_set_theme_preference(bool is_dark);
+bool sweep_set_theme_preference(int32_t mode);
+bool sweep_system_uses_dark_theme(void);
 bool sweep_open_file_dialog(uint8_t* out_utf8, size_t capacity, size_t* out_len);
 bool sweep_open_folder_dialog(uint8_t* out_utf8, size_t capacity, size_t* out_len);
 bool sweep_save_file_dialog(const uint8_t* default_name, size_t default_len, uint8_t* out_utf8, size_t capacity, size_t* out_len);

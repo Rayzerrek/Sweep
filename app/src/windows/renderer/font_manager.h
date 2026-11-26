@@ -18,6 +18,7 @@ public:
     IDWriteTextFormat* editorFont(uint32_t styleFlags) const { return editorFonts[styleFlags & 3].Get(); }
     IDWriteTextFormat* terminalFont(uint32_t styleFlags) const { return terminalFonts[styleFlags & 3].Get(); }
     IDWriteTextFormat* uiFont(uint32_t styleFlags) const;
+    IDWriteTextFormat* captionIconFont() const { return uiCaptionIcon.Get(); }
     IDWriteTypography* codeTypography() const { return typography.Get(); }
 
     HRESULT measureText(IDWriteTextFormat* fmt, const uint8_t* utf8, size_t len, bool ligatures,
@@ -48,6 +49,7 @@ private:
     SweepComPtr<IDWriteTextFormat> uiCode;
     SweepComPtr<IDWriteTextFormat> uiCodeBold;
     SweepComPtr<IDWriteTextFormat> uiTitle;
+    SweepComPtr<IDWriteTextFormat> uiCaptionIcon;
     WidthCacheEntry widthCache[widthCacheSlots] = {};
     wchar_t codeFamily[128] = {};
     float codeEdSize = 0.0f;

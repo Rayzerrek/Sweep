@@ -135,6 +135,7 @@ pub const App = struct {
     panes: PaneTree,
     tree: FileTree,
     settings: Settings,
+    system_is_dark: bool = true,
     ghostty: ?ghostty_api.Api,
     ghostty_attempted: bool = false,
     shell_catalog: ?shell_profiles.Catalog = null,
@@ -361,8 +362,10 @@ pub const App = struct {
             switch (platform.c.sweep_theme_preference()) {
                 0 => self.settings.theme = .dark,
                 1 => self.settings.theme = .light,
+                2 => self.settings.theme = .auto,
                 else => {},
             }
+            self.refreshSystemAppearance();
         }
         self.custom_shells = cfg.custom_shells;
         self.tab_size_overridden = !smoke_test and cfg.tab_size_set;
@@ -377,7 +380,7 @@ pub const App = struct {
         if (!load_in_background) try self.loadStartupState(show_sidebar, smoke_test);
         if (smoke_test) {
             const api = self.ensureGhostty() orelse return error.TerminalUnavailable;
-            try term_sess.smokeTestLinks(self.gpa, api, self.settings.theme.appearance().terminal);
+            try term_sess.smokeTestLinks(self.gpa, api, self.currentAppearance().terminal);
         }
 
         const callbacks = platform.WindowCallbacks{
@@ -407,8 +410,11 @@ pub const App = struct {
             .await_startup_state = if (load_in_background) onAwaitStartupState else null,
             .workspace_index_wake = onWorkspaceIndexWake,
             .workspace_changed = onWorkspaceChanged,
+            .system_theme_changed = onSystemThemeChanged,
         };
 
+        platform.c.sweep_window_set_transparent_background(self.settings.transparent_background);
+        platform.c.sweep_window_set_mouse_hide_while_typing(self.settings.mouse_hide_while_typing);
         self.syncPlatformThemeAndMetrics();
         self.applyFontSettings();
         if (load_in_background) {
@@ -989,6 +995,16 @@ pub const App = struct {
         if (rescan or (self.workspace_index_initial and self.workspace_index == null)) self.requestWorkspaceRefresh(false);
     }
 
+    fn onSystemThemeChanged(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *App = @ptrCast(@alignCast(ctx.?));
+        const prev_dark = self.system_is_dark;
+        self.refreshSystemAppearance();
+        if (self.system_is_dark != prev_dark and self.settings.theme == .auto) {
+            self.syncPlatformThemeAndMetrics();
+            platform.c.sweep_window_invalidate();
+        }
+    }
+
     fn requestWorkspaceRefresh(self: *App, manual: bool) void {
         const root = self.tree.root_path orelse return;
         if (self.workspace_index != null) {
@@ -1561,7 +1577,7 @@ pub const App = struct {
         }
         self.layoutWorkspaceImpl(false);
         const pane = self.panes.focusedLeaf() orelse unreachable;
-        sess.* = try TerminalSession.init(tid, pane_id, tok, api_ptr, self.terminalGrid(pane.bounds), profile, self.tree.root_path, self.settings.theme.appearance().terminal);
+        sess.* = try TerminalSession.init(tid, pane_id, tok, api_ptr, self.terminalGrid(pane.bounds), profile, self.tree.root_path, self.currentAppearance().terminal);
         self.resizeTerminalPanes();
         self.terminals.appendAssumeCapacity(sess);
         platform.c.sweep_window_invalidate();
@@ -1667,27 +1683,45 @@ pub const App = struct {
         }
     }
 
+    fn refreshSystemAppearance(self: *App) void {
+        self.system_is_dark = platform.c.sweep_system_uses_dark_theme();
+    }
+
+    fn currentAppearance(self: *const App) *const theme.Appearance {
+        return self.settings.theme.appearanceFor(self.system_is_dark);
+    }
+
+    fn currentChromePalette(self: *const App) theme.ChromePalette {
+        return self.currentAppearance().chrome;
+    }
+
     fn saveThemeChoice(self: *App, choice: theme.Choice) void {
         self.settings.theme = choice;
-        if (!platform.c.sweep_set_theme_preference(choice == .dark)) {
+        const mode: i32 = switch (choice) {
+            .dark => 0,
+            .light => 1,
+            .auto => 2,
+        };
+        if (!platform.c.sweep_set_theme_preference(mode)) {
             self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Theme preference not saved", "The theme may revert when Sweep restarts.");
         }
     }
 
     fn setTheme(self: *App, choice: theme.Choice) void {
+        if (choice == .auto) self.refreshSystemAppearance();
         self.saveThemeChoice(choice);
         self.syncPlatformThemeAndMetrics();
         platform.c.sweep_window_invalidate();
     }
 
     fn syncPlatformThemeAndMetrics(self: *const App) void {
-        const t = self.settings.theme.appearance().terminal;
+        const t = self.currentAppearance().terminal;
         const chrome = self.currentChromeStruct();
         platform.c.sweep_window_set_chrome_palette(chrome);
         if (self.active_dialog != .none) {
             platform.c.sweep_dialog_set_palette(chrome);
         }
-        platform.c.sweep_window_set_caption_drag_region(180.0, 120.0, self.settings.metrics().titlebar_height);
+        platform.c.sweep_window_set_caption_drag_region(180.0, 138.0, self.settings.metrics().titlebar_height);
         for (self.terminals.items) |term| {
             term.applyTheme(t);
         }
@@ -1919,7 +1953,7 @@ pub const App = struct {
     fn updateTabLayout(self: *App) void {
         const pane = self.panes.focusedLeaf();
         const active_id = if (pane) |leaf| leaf.active_doc_id else null;
-        self.tab_bar.layout(self.docs.items, active_id, self.client_w, self.settings.metrics().titlebar_height, 120.0);
+        self.tab_bar.layout(self.docs.items, active_id, self.client_w, self.settings.metrics().titlebar_height, 138.0);
     }
 
     fn selectTab(self: *App, idx: usize) void {
@@ -2043,13 +2077,18 @@ pub const App = struct {
         us.show_line_numbers = self.settings.show_line_numbers;
         us.highlight_active_line = self.settings.highlight_active_line;
         us.cursor_blink = self.settings.cursor_blink;
-        us.dark_theme = self.settings.theme == .dark;
+        us.theme_mode = switch (self.settings.theme) {
+            .dark => 0,
+            .light => 1,
+            .auto => 2,
+        };
+        us.transparent_background = self.settings.transparent_background;
         @memcpy(&us.font_family, &self.settings.font_family);
         return us;
     }
 
     fn currentChromeStruct(self: *const App) platform.ChromePalette {
-        const cp = &self.settings.theme.appearance().chrome;
+        const cp = self.currentChromePalette();
         return .{
             .window_bg = cp.window_bg,
             .titlebar_bg = cp.titlebar_bg,
@@ -3061,9 +3100,11 @@ pub const App = struct {
             .next_tab => self.cycleTab(1),
             .prev_tab => self.cycleTab(-1),
             .open_settings => self.openSettings(),
-            .toggle_theme => self.setTheme(if (self.settings.theme == .dark) .light else .dark),
+            .toggle_theme => self.setTheme(if (self.currentAppearance().chrome.is_dark) .light else .dark),
+            .theme_auto => self.setTheme(.auto),
             .theme_dark => self.setTheme(.dark),
             .theme_light => self.setTheme(.light),
+            .focus_next_region => self.cycleRegionFocus(false),
             .toggle_line_numbers => self.settings.show_line_numbers = !self.settings.show_line_numbers,
             .toggle_cursor_blink => {
                 self.settings.cursor_blink = !self.settings.cursor_blink;
@@ -3271,10 +3312,58 @@ pub const App = struct {
         self.selectTab(next_idx);
     }
 
+    fn cycleRegionFocus(self: *App, reverse: bool) void {
+        const has_sidebar = self.effectiveSidebarWidth() > 0.5 and self.tree.root_path != null;
+        var leaves: std.ArrayList(*PaneSlot) = .empty;
+        defer leaves.deinit(self.gpa);
+        self.panes.collectLeaves(self.gpa, &leaves) catch return;
+
+        var visible_count: usize = 0;
+        var visible_ids: [32]u32 = undefined;
+        for (leaves.items) |leaf| {
+            if (self.panes.zoomed_pane_id) |zid| {
+                if (leaf.id != zid) continue;
+            }
+            if (visible_count < visible_ids.len) {
+                visible_ids[visible_count] = leaf.id;
+                visible_count += 1;
+            }
+        }
+        const total = visible_count + @intFromBool(has_sidebar);
+        if (total <= 1) return;
+
+        var current_slot: usize = 0;
+        if (self.sidebar_focused and has_sidebar) {
+            current_slot = 0;
+        } else {
+            const offset: usize = @intFromBool(has_sidebar);
+            current_slot = offset;
+            for (visible_ids[0..visible_count], 0..) |id, i| {
+                if (id == self.panes.focused_pane_id) {
+                    current_slot = offset + i;
+                    break;
+                }
+            }
+        }
+        const next_slot = if (reverse) (if (current_slot == 0) total - 1 else current_slot - 1) else ((current_slot + 1) % total);
+        if (has_sidebar and next_slot == 0) {
+            self.sidebar_focused = true;
+            if (self.selected_sidebar_node == null and self.tree.visible_indices.items.len > 0) {
+                self.selected_sidebar_node = self.tree.visible_indices.items[0];
+            }
+        } else {
+            self.sidebar_focused = false;
+            const pane_idx = next_slot - @intFromBool(has_sidebar);
+            self.panes.focused_pane_id = visible_ids[pane_idx];
+        }
+        self.resetCursorBlink();
+        platform.c.sweep_window_invalidate();
+    }
+
     // ---- Rendering ----
     fn render(self: *App) void {
-        const appearance = self.settings.theme.appearance();
-        const cp = appearance.chrome;
+        const appearance = self.currentAppearance();
+        const cp = self.currentChromePalette();
         const sp = appearance.syntax;
         const m = self.settings.metrics();
 
@@ -3314,8 +3403,20 @@ pub const App = struct {
                 }
                 self.renderEditorPane(leaf, focused, multi, cp, sp, m);
             } else {
-                self.renderTerminalPane(leaf, focused, cp, m);
+                self.renderTerminalPane(leaf, focused, multi, cp, m);
             }
+            const pane_rad: f32 = if (m.pane_gap > 1) 6 else 0;
+            if (multi and !focused and self.settings.inactive_pane_dim) {
+                // Dim inactive split panes so focus reads immediately (like Windows Rex).
+                const dim_alpha: u8 = if (cp.is_dark) 44 else 28;
+                platform.drawRoundedRect(leaf.bounds.x, leaf.bounds.y, leaf.bounds.width, leaf.bounds.height, pane_rad, 0, cp.pane_bg, dim_alpha);
+            }
+            const active_border = focused and !self.sidebar_focused;
+            const border_alpha: u8 = if (multi and active_border)
+                @intFromFloat(@round(75.0 + 85.0 * self.pane_focus_t))
+            else
+                75;
+            platform.drawRoundedRect(leaf.bounds.x, leaf.bounds.y, leaf.bounds.width, leaf.bounds.height, pane_rad, 1.0, cp.border, border_alpha);
         }
 
         self.completion_popup = null;
@@ -3549,7 +3650,7 @@ pub const App = struct {
     fn scheduleCompletion(self: *App, doc: *Document, typed: []const u8) void {
         if (!self.lsp_enabled or doc.usesLargeFileMode()) return;
         const b = typed[0];
-        const trigger: ?u8 = if (typed.len == 1 and std.mem.indexOfScalar(u8, ".@:\"/'`<#*[>", b) != null) b else null;
+        const trigger: ?u8 = if (typed.len == 1 and self.lsp.isCompletionTrigger(doc, b)) b else null;
         if (trigger == null and !std.ascii.isAlphanumeric(b) and b != '_' and b != '$' and b < 0x80) {
             self.dismissCompletion();
             return;
@@ -3780,12 +3881,16 @@ pub const App = struct {
     }
 
     fn renderTitlebar(self: *App, cp: theme.ChromePalette, m: settings_mod.UiMetrics) void {
-        platform.drawRect(0, 0, self.client_w, m.titlebar_height, cp.titlebar_bg, 255);
-        platform.drawLine(0, m.titlebar_height - 0.5, self.client_w, m.titlebar_height - 0.5, 1.0, false, cp.border, 130);
+        const has_backdrop = platform.c.sweep_window_has_backdrop();
+        const win_active = platform.c.sweep_window_is_active();
+        if (!has_backdrop) {
+            platform.drawRect(0, 0, self.client_w, m.titlebar_height, cp.titlebar_bg, 255);
+            platform.drawLine(0, m.titlebar_height - 0.5, self.client_w, m.titlebar_height - 0.5, 1.0, false, cp.border, 130);
+        }
 
         self.updateTabLayout();
-        self.tab_bar.render(self.docs.items, cp);
-        platform.c.sweep_window_set_caption_drag_region(self.tab_bar.captionStart(), 120.0, m.titlebar_height);
+        self.tab_bar.render(self.docs.items, cp, has_backdrop, win_active);
+        platform.c.sweep_window_set_caption_drag_region(self.tab_bar.captionStart(), 138.0, m.titlebar_height);
     }
 
     fn renderSidebarInlineBox(
@@ -3860,8 +3965,15 @@ pub const App = struct {
         const full_w = @max(m.sidebar_width, 140.0);
         const slide_x = sr.width - full_w;
 
-        platform.drawRect(sr.x, sr.y, sr.width, sr.height, cp.sidebar_bg, 240);
-        platform.drawLine(sr.x + sr.width - 0.5, sr.y, sr.x + sr.width - 0.5, sr.y + sr.height, 1.0, false, cp.border, 150);
+        const has_backdrop = platform.c.sweep_window_has_backdrop();
+        if (has_backdrop) {
+            // Subtle translucent tint over Windows 11 Mica Alt keeps sidebar hierarchy clear.
+            const tint_a: u8 = if (cp.is_dark) 42 else 56;
+            platform.drawRect(sr.x, sr.y, sr.width, sr.height, cp.sidebar_bg, tint_a);
+        } else {
+            platform.drawRect(sr.x, sr.y, sr.width, sr.height, cp.sidebar_bg, 255);
+            platform.drawLine(sr.x + sr.width - 0.5, sr.y, sr.x + sr.width - 0.5, sr.y + sr.height, 1.0, false, cp.border, 150);
+        }
 
         platform.pushClip(sr.x, sr.y, sr.width - 1, sr.height);
         defer platform.popClip();
@@ -3948,11 +4060,17 @@ pub const App = struct {
             const is_row_hover = self.hovered_sidebar_row == vis_i;
 
             if (is_selected) {
-                platform.drawRoundedRect(slide_x + 6, ry + 1, full_w - 12, row_h - 2, 5, 0, cp.active_tab_bg, 255);
+                if (has_backdrop) {
+                    const sel_veil: u32 = if (cp.is_dark) 0xFFFFFF else 0x000000;
+                    platform.drawRoundedRect(slide_x + 6, ry + 1, full_w - 12, row_h - 2, 5, 0, sel_veil, if (cp.is_dark) 22 else 16);
+                } else {
+                    platform.drawRoundedRect(slide_x + 6, ry + 1, full_w - 12, row_h - 2, 5, 0, cp.active_tab_bg, 255);
+                }
             } else if (is_row_hover) {
-                const ha: u8 = @intFromFloat(@round(205.0 * self.sidebar_hover_alpha));
+                const ha: u8 = @intFromFloat(@round((if (has_backdrop) @as(f32, if (cp.is_dark) 16.0 else 11.0) else 205.0) * self.sidebar_hover_alpha));
                 if (ha > 2) {
-                    platform.drawRoundedRect(slide_x + 6, ry + 1, full_w - 12, row_h - 2, 5, 0, cp.inactive_tab_hover_bg, ha);
+                    const hover_col = if (has_backdrop) (if (cp.is_dark) @as(u32, 0xFFFFFF) else 0x000000) else cp.inactive_tab_hover_bg;
+                    platform.drawRoundedRect(slide_x + 6, ry + 1, full_w - 12, row_h - 2, 5, 0, hover_col, ha);
                 }
             }
 
@@ -4045,8 +4163,6 @@ pub const App = struct {
             }
             platform.drawTextUi(b.x + 12, b.y + (header_h - 17) * 0.5, b.width - 40, 18, doc.display_name, if (focused) 1 else 0, if (focused) cp.text_primary else cp.text_muted, 240);
             platform.drawLine(b.x, b.y + header_h - 0.5, b.x + b.width, b.y + header_h - 0.5, 1.0, false, cp.border, 120);
-            const focus_alpha: u8 = if (focused) @intFromFloat(@round(75.0 + 85.0 * self.pane_focus_t)) else 75;
-            platform.drawRoundedRect(b.x, b.y, b.width, b.height, pane_rad, 1.0, cp.border, focus_alpha);
         }
 
         const content_y = b.y + header_h;
@@ -4233,6 +4349,7 @@ pub const App = struct {
         self: *App,
         pane: *const PaneSlot,
         focused: bool,
+        _: bool,
         cp: theme.ChromePalette,
         m: settings_mod.UiMetrics,
     ) void {
@@ -4254,8 +4371,6 @@ pub const App = struct {
         }
         platform.popClip();
         platform.drawLine(b.x, b.y + header_h - 0.5, b.x + b.width, b.y + header_h - 0.5, 1.0, false, cp.border, 120);
-        const focus_alpha: u8 = if (focused) @intFromFloat(@round(75.0 + 85.0 * self.pane_focus_t)) else 75;
-        platform.drawRoundedRect(b.x, b.y, b.width, b.height, pane_rad, 1.0, cp.border, focus_alpha);
 
         if (term.starting) {
             const width = b.width - terminal_pad_x * 2;
@@ -4876,6 +4991,10 @@ pub const App = struct {
 
         if (!ctrl and !shift and !alt and vk == 0x70) { // F1
             self.openCommandPalette();
+            return true;
+        }
+        if (!ctrl and !alt and vk == 0x75) { // F6 / Shift+F6: cycle Windows UI region focus
+            self.cycleRegionFocus(shift);
             return true;
         }
         // Global shortcuts
@@ -6602,9 +6721,20 @@ pub const App = struct {
                 self.settings.show_line_numbers = us.show_line_numbers;
                 self.settings.highlight_active_line = us.highlight_active_line;
                 self.settings.cursor_blink = us.cursor_blink;
+                if (self.settings.transparent_background != us.transparent_background) {
+                    self.settings.transparent_background = us.transparent_background;
+                    platform.c.sweep_window_set_transparent_background(us.transparent_background);
+                }
                 self.settings.setFontFamily(new_fam);
-                const new_theme: theme.Choice = if (us.dark_theme) .dark else .light;
-                if (new_theme != self.settings.theme) self.saveThemeChoice(new_theme);
+                const new_theme: theme.Choice = switch (us.theme_mode) {
+                    0 => .dark,
+                    1 => .light,
+                    else => .auto,
+                };
+                if (new_theme != self.settings.theme) {
+                    if (new_theme == .auto) self.refreshSystemAppearance();
+                    self.saveThemeChoice(new_theme);
+                }
 
                 for (self.docs.items) |d| {
                     d.tab_size = self.effectiveTabSize(d.language);

@@ -811,11 +811,23 @@ extern "C" int sweep_theme_preference(void) {
     }
     if (_wcsicmp(value, L"dark") == 0) return 0;
     if (_wcsicmp(value, L"light") == 0) return 1;
+    if (_wcsicmp(value, L"auto") == 0) return 2;
     return -1;
 }
 
-extern "C" bool sweep_set_theme_preference(bool is_dark) {
-    const wchar_t* value = is_dark ? L"dark" : L"light";
+extern "C" bool sweep_set_theme_preference(int32_t mode) {
+    const wchar_t* value = mode == 1 ? L"light" : (mode == 2 ? L"auto" : L"dark");
     const DWORD bytes = static_cast<DWORD>((wcslen(value) + 1) * sizeof(wchar_t));
     return RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Sweep", L"Theme", REG_SZ, value, bytes) == ERROR_SUCCESS;
+}
+
+extern "C" bool sweep_system_uses_dark_theme(void) {
+    DWORD appsUseLightTheme = 0;
+    DWORD bytes = sizeof(appsUseLightTheme);
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &appsUseLightTheme, &bytes) == ERROR_SUCCESS) {
+        return appsUseLightTheme == 0;
+    }
+    return true;
 }
