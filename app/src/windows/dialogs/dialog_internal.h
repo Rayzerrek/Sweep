@@ -30,6 +30,20 @@ constexpr int idSetInsertSpaces = 143;
 constexpr int idSetLineNumbers = 144;
 constexpr int idSetActiveLine = 145;
 constexpr int idSetCursorBlink = 146;
+
+struct SettingsCheckBox {
+    int id;
+    const wchar_t* label;
+    bool SweepUserSettings::* value;
+};
+
+constexpr SettingsCheckBox settingsCheckBoxes[] = {
+    { idSetInsertSpaces, L"Insert Spaces", &SweepUserSettings::insert_spaces },
+    { idSetLineNumbers, L"Line Numbers", &SweepUserSettings::show_line_numbers },
+    { idSetActiveLine, L"Active Line Highlight", &SweepUserSettings::highlight_active_line },
+    { idSetCursorBlink, L"Cursor Blink", &SweepUserSettings::cursor_blink },
+};
+
 constexpr int idSetTermFontSize = 151;
 constexpr int idShellHeading = 152;
 constexpr int idShellHint = 153;
@@ -134,6 +148,14 @@ extern DialogState state;
 
 inline int px(float dip) {
     return static_cast<int>(dip * state.scale + 0.5f);
+}
+
+inline int settingsRowTop(int row) {
+    return px(102 + 44 * row);
+}
+
+inline int settingsFooterTop(int height) {
+    return height - px(56);
 }
 
 inline bool isPickerDialog() {

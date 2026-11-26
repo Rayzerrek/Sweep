@@ -147,6 +147,8 @@ void paintDialogBackground(HDC dc, RECT client) {
         const int rowLeft = px(24);
         const int rowRight = client.right - px(24);
         fillSolid(dc, { rowLeft, px(96), rowRight, px(96) + 1 }, border);
+        const int footerTop = settingsFooterTop(client.bottom);
+        fillSolid(dc, { rowLeft, footerTop, rowRight, footerTop + 1 }, border);
 
         struct RowLabel { const wchar_t* title; const wchar_t* desc; };
         const RowLabel editorRows[] = {
@@ -154,22 +156,20 @@ void paintDialogBackground(HDC dc, RECT client) {
             { L"Font Family", L"Monospace typeface for editor & terminal" },
             { L"Editor Font Size", L"Code font size in DIP (9 - 32)" },
             { L"Tab Size", L"Spaces per indentation level (2 - 8)" },
-            { L"Insert Spaces", L"Insert spaces when pressing Tab" },
-            { L"Line Numbers", L"Display line number gutter" },
-            { L"Active Line Highlight", L"Subtle background on focused line" },
-            { L"Cursor Blink", L"Animate steady blink on active carets" },
+            { nullptr, L"Insert spaces when pressing Tab" },
+            { nullptr, L"Show line numbers beside the code" },
+            { nullptr, L"Highlight the line that contains the cursor" },
+            { nullptr, L"Blink the cursor in the active pane" },
         };
         const RowLabel terminalRows[] = {
             { L"Terminal Font Size", L"Integrated ConPTY grid size in DIP (9 - 32)" },
         };
 
         const RowLabel* rows = state.settingsPage == 0 ? editorRows : terminalRows;
-        const int rowCount = state.settingsPage == 0 ? 8 : 1;
-        const int rowH = px(44);
-        const int startY = px(102);
+        const int rowCount = state.settingsPage == 0 ? ARRAYSIZE(editorRows) : ARRAYSIZE(terminalRows);
 
         for (int i = 0; i < rowCount; ++i) {
-            const int ry = startY + i * rowH;
+            const int ry = settingsRowTop(i);
             if (i > 0) {
                 fillSolid(dc, { rowLeft, ry, rowRight, ry + 1 }, border);
             }
@@ -177,9 +177,11 @@ void paintDialogBackground(HDC dc, RECT client) {
             if (!RectVisible(dc, &labels)) continue;
             RECT tRc = { rowLeft, ry + px(4), rowLeft + px(340), ry + px(22) };
             RECT dRc = { rowLeft, ry + px(22), rowLeft + px(340), ry + px(40) };
-            HGDIOBJ o1 = SelectObject(dc, state.boldFont);
-            SetTextColor(dc, ink);
-            DrawTextW(dc, rows[i].title, -1, &tRc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            HGDIOBJ o1 = SelectObject(dc, state.font);
+            if (rows[i].title) {
+                SetTextColor(dc, ink);
+                DrawTextW(dc, rows[i].title, -1, &tRc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            }
             SelectObject(dc, state.smallFont);
             SetTextColor(dc, muted);
             DrawTextW(dc, rows[i].desc, -1, &dRc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
@@ -389,7 +391,6 @@ static void drawButtonItem(const DRAWITEMSTRUCT& dis) {
     const bool focused = (dis.itemState & ODS_FOCUS) || GetFocus() == dis.hwndItem;
     const bool hovered = state.hoveredControl == dis.hwndItem;
     const COLORREF ink = toColorRef(state.palette.text_primary);
-    const COLORREF muted = toColorRef(state.palette.text_muted);
     const COLORREF border = focused ? focusBorder() : toColorRef(state.palette.border);
     FillRect(dis.hDC, &dis.rcItem, state.bgBrush);
 
@@ -400,27 +401,6 @@ static void drawButtonItem(const DRAWITEMSTRUCT& dis) {
     if (id == idPageEditor) isToggleOn = (state.settingsPage == 0);
     else if (id == idPageTerminal) isToggleOn = (state.settingsPage == 1);
     else if (id == idCaseToggle) isToggleOn = state.findCaseSensitive;
-    else if (id == idSetInsertSpaces) isToggleOn = state.settings.insert_spaces;
-    else if (id == idSetLineNumbers) isToggleOn = state.settings.show_line_numbers;
-    else if (id == idSetActiveLine) isToggleOn = state.settings.highlight_active_line;
-    else if (id == idSetCursorBlink) isToggleOn = state.settings.cursor_blink;
-
-    const bool isSwitch = id >= idSetInsertSpaces && id <= idSetCursorBlink;
-
-    if (isSwitch) {
-        RECT track = dis.rcItem;
-        InflateRect(&track, -px(2), -px(4));
-        const COLORREF trackFill = pressed ? pressedBg() : isToggleOn
-            ? blendColor(selectionBg(), ink, hovered ? 0.24f : 0.16f)
-            : (hovered ? hoverBg() : fieldBg());
-        fillRoundedRect(dis.hDC, track, trackFill, border, static_cast<float>(track.bottom - track.top) * 0.5f);
-        const int knobD = (track.bottom - track.top) - px(6);
-        const int knobX = isToggleOn ? (track.right - knobD - px(3)) : (track.left + px(3));
-        RECT knob = { knobX, track.top + px(3), knobX + knobD, track.top + px(3) + knobD };
-        const COLORREF knobCol = isToggleOn ? ink : muted;
-        fillRoundedRect(dis.hDC, knob, knobCol, knobCol, static_cast<float>(knobD) * 0.5f);
-        return;
-    }
 
     const COLORREF fill = pressed ? pressedBg() : (primary || isToggleOn)
         ? (hovered ? blendColor(selectionBg(), ink, 0.06f) : selectionBg())
@@ -433,7 +413,8 @@ static void drawButtonItem(const DRAWITEMSTRUCT& dis) {
     wchar_t text[128] = {};
     if (id != idCaseToggle) GetWindowTextW(dis.hwndItem, text, ARRAYSIZE(text));
     SetBkMode(dis.hDC, TRANSPARENT);
-    HGDIOBJ old = SelectObject(dis.hDC, (primary || isToggleOn) ? state.boldFont : state.font);
+    const bool emphasized = state.kind != SWEEP_DIALOG_SETTINGS && (primary || isToggleOn);
+    HGDIOBJ old = SelectObject(dis.hDC, emphasized ? state.boldFont : state.font);
     SetTextColor(dis.hDC, ink);
     RECT tRc = dis.rcItem;
     DrawTextW(dis.hDC, id == idCaseToggle ? L"Aa" : text, -1, &tRc,

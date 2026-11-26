@@ -12,6 +12,12 @@ static void setDarkScrollTheme(HWND ctrl) {
     SetWindowTheme(ctrl, state.palette.is_dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
 }
 
+static void setCheckBoxTheme(HWND ctrl) {
+    // The themed button can ignore WM_CTLCOLORSTATIC and draw dark text on Sweep's dark surface.
+    const wchar_t* theme = state.palette.is_dark ? L"" : nullptr;
+    SetWindowTheme(ctrl, theme, theme);
+}
+
 static void trackControlState(HWND ctrl, UINT msg) {
     if (msg == WM_SETFOCUS && state.active) state.lastDialogFocus = ctrl;
     if (msg == WM_MOUSEMOVE && state.hoveredControl != ctrl) {
@@ -473,6 +479,18 @@ static HWND makeButton(int id, const wchar_t* text) {
     return withSubclass(h, buttonSubclassProc);
 }
 
+static HWND makeSettingsCheckBox(const SettingsCheckBox& check) {
+    HWND h = CreateWindowExW(0, L"BUTTON", check.label,
+                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX | BS_LEFTTEXT | BS_LEFT,
+                             0, 0, 10, 10, state.window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(check.id)),
+                             GetModuleHandleW(nullptr), nullptr);
+    if (h) {
+        setCheckBoxTheme(h);
+        SendMessageW(h, BM_SETCHECK, state.settings.*check.value ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
+    return withSubclass(h, buttonSubclassProc);
+}
+
 static HWND makeLabel(int id, const wchar_t* text) {
     HWND h = CreateWindowExW(0, L"STATIC", text ? text : L"", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
                              0, 0, 10, 10, state.window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
@@ -556,11 +574,8 @@ bool createDialogControls() {
         complete = complete && makeEdit(idSetEdFontSize, numBuf, L"14", true);
 
         swprintf(numBuf, ARRAYSIZE(numBuf), L"%u", state.settings.tab_size);
-        complete = complete && makeEdit(idSetTabSize, numBuf, L"2", true) &&
-            makeButton(idSetInsertSpaces, L"Insert Spaces") &&
-            makeButton(idSetLineNumbers, L"Line Numbers") &&
-            makeButton(idSetActiveLine, L"Active Line Highlight") &&
-            makeButton(idSetCursorBlink, L"Cursor Blink");
+        complete = complete && makeEdit(idSetTabSize, numBuf, L"2", true);
+        for (const auto& check : settingsCheckBoxes) complete = complete && makeSettingsCheckBox(check);
 
         swprintf(numBuf, ARRAYSIZE(numBuf), L"%u", state.settings.terminal_font_size);
         complete = complete && makeEdit(idSetTermFontSize, numBuf, L"13", true) &&
@@ -604,7 +619,7 @@ void refreshDialogControlMetrics() {
     for (HWND ctrl = GetWindow(state.window, GW_CHILD); ctrl; ctrl = GetWindow(ctrl, GW_HWNDNEXT)) {
         const int id = GetDlgCtrlID(ctrl);
         HFONT font = state.font;
-        if (id == idTitle || id == idShellHeading) font = state.boldFont;
+        if (id == idTitle) font = state.boldFont;
         else if (id == idMatchBadge || id == idShellHint || id == idShellStatus) font = state.smallFont;
         SendMessageW(ctrl, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
         if (id == idList) {
@@ -623,6 +638,9 @@ void refreshDialogThemes() {
     for (const int id : ids) {
         if (HWND ctrl = GetDlgItem(state.window, id)) setDarkScrollTheme(ctrl);
     }
+    for (const auto& check : settingsCheckBoxes) {
+        if (HWND ctrl = GetDlgItem(state.window, check.id)) setCheckBoxTheme(ctrl);
+    }
 }
 
 void refreshSettingsVisibility() {
@@ -635,10 +653,7 @@ void refreshSettingsVisibility() {
     show(idSetFontFamily, p == 0);
     show(idSetEdFontSize, p == 0);
     show(idSetTabSize, p == 0);
-    show(idSetInsertSpaces, p == 0);
-    show(idSetLineNumbers, p == 0);
-    show(idSetActiveLine, p == 0);
-    show(idSetCursorBlink, p == 0);
+    for (const auto& check : settingsCheckBoxes) show(check.id, p == 0);
 
     show(idSetTermFontSize, p == 1);
     for (int id = idShellHeading; id <= idShellStatus; ++id) show(id, p == 1);
@@ -693,34 +708,30 @@ void layoutDialogControls() {
     } else if (state.kind == SWEEP_DIALOG_SETTINGS) {
         place(idPageEditor, px(22), px(56), px(90), px(30));
         place(idPageTerminal, px(118), px(56), px(90), px(30));
-        place(idClose, w - px(98), h - px(42), px(76), px(30));
+        const int right = w - px(24);
+        place(idClose, right - px(76), settingsFooterTop(h) + px(13), px(76), px(30));
 
-        const int rx = w - px(200);
-        const int rowH = px(44);
-        const int y0 = px(108);
-        // Editor page
-        place(idSetTheme, rx, y0, px(162), px(120));
-        place(idSetFontFamily, rx, y0 + 1 * rowH, px(162), px(172));
-        place(idSetEdFontSize, rx + px(82), y0 + 2 * rowH + px(4), px(80), px(22));
-        place(idSetTabSize, rx + px(82), y0 + 3 * rowH + px(4), px(80), px(22));
-        place(idSetInsertSpaces, rx + px(112), y0 + 4 * rowH + px(2), px(50), px(28));
-        place(idSetLineNumbers, rx + px(112), y0 + 5 * rowH + px(2), px(50), px(28));
-        place(idSetActiveLine, rx + px(112), y0 + 6 * rowH + px(2), px(50), px(28));
-        place(idSetCursorBlink, rx + px(112), y0 + 7 * rowH + px(2), px(50), px(28));
+        const int comboW = px(176);
+        const int numericX = right - px(86);
+        place(idSetTheme, right - comboW, settingsRowTop(0) + px(6), comboW, px(120));
+        place(idSetFontFamily, right - comboW, settingsRowTop(1) + px(6), comboW, px(172));
+        place(idSetEdFontSize, numericX, settingsRowTop(2) + px(10), px(80), px(22));
+        place(idSetTabSize, numericX, settingsRowTop(3) + px(10), px(80), px(22));
+        for (int i = 0; i < static_cast<int>(ARRAYSIZE(settingsCheckBoxes)); ++i) {
+            place(settingsCheckBoxes[i].id, px(24), settingsRowTop(4 + i) + px(4), right - px(24), px(18));
+        }
 
-        // Terminal page
-        place(idSetTermFontSize, rx + px(82), y0 + 0 * rowH + px(4), px(80), px(22));
+        place(idSetTermFontSize, numericX, settingsRowTop(0) + px(10), px(80), px(22));
         const int fieldX = px(141);
-        const int right = w - px(28);
         place(idShellHeading, px(24), px(165), right - px(24), px(20));
         place(idShellHint, px(24), px(189), right - px(24), px(20));
         place(idShellNameLabel, px(24), px(226), px(106), px(22));
-        place(idShellName, fieldX, px(221), right - fieldX, px(25));
+        place(idShellName, fieldX, px(221), right - fieldX - px(6), px(25));
         place(idShellPathLabel, px(24), px(268), px(106), px(22));
-        place(idShellPath, fieldX, px(263), right - fieldX - px(91), px(25));
+        place(idShellPath, fieldX, px(263), right - fieldX - px(97), px(25));
         place(idShellBrowse, right - px(79), px(260), px(79), px(30));
         place(idShellArgsLabel, px(24), px(310), px(106), px(22));
-        place(idShellArgs, fieldX, px(305), right - fieldX, px(25));
+        place(idShellArgs, fieldX, px(305), right - fieldX - px(6), px(25));
         place(idShellAdd, right - px(108), px(348), px(108), px(30));
         place(idShellStatus, px(24), px(355), right - px(148), px(22));
     } else if (state.kind == SWEEP_DIALOG_CONFIRM_CLOSE) {

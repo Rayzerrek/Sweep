@@ -77,7 +77,7 @@ static bool rebuildGdiResources() {
     const HFONT font = makeUiFont(13, FW_NORMAL);
     const HFONT bold = makeUiFont(13, FW_SEMIBOLD);
     const HFONT small = makeUiFont(11.5f, FW_NORMAL);
-    const HFONT heading = makeUiFont(18, FW_SEMIBOLD);
+    const HFONT heading = makeUiFont(18, state.kind == SWEEP_DIALOG_SETTINGS ? FW_NORMAL : FW_SEMIBOLD);
     const HBRUSH bg = CreateSolidBrush(surfaceBg());
     const HBRUSH field = CreateSolidBrush(fieldBg());
     if (!font || !bold || !small || !heading || !bg || !field) {
@@ -421,11 +421,13 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetBkColor(hdc, fieldBg());
         return reinterpret_cast<LRESULT>(state.fieldBrush);
     }
+    case WM_CTLCOLORBTN:
     case WM_CTLCOLORSTATIC: {
         HDC hdc = reinterpret_cast<HDC>(wp);
         const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lp));
-        const bool title = id == idTitle || id == idShellHeading;
-        SetTextColor(hdc, toColorRef(title ? state.palette.text_primary : state.palette.text_muted));
+        const bool primary = id == idTitle || id == idShellHeading ||
+            (id >= idSetInsertSpaces && id <= idSetCursorBlink);
+        SetTextColor(hdc, toColorRef(primary ? state.palette.text_primary : state.palette.text_muted));
         SetBkColor(hdc, surfaceBg());
         return reinterpret_cast<LRESULT>(state.bgBrush);
     }
@@ -499,11 +501,13 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             bool changed = false;
             if (code == BN_CLICKED) {
-                if (id == idSetInsertSpaces) { state.settings.insert_spaces = !state.settings.insert_spaces; changed = true; }
-                else if (id == idSetLineNumbers) { state.settings.show_line_numbers = !state.settings.show_line_numbers; changed = true; }
-                else if (id == idSetActiveLine) { state.settings.highlight_active_line = !state.settings.highlight_active_line; changed = true; }
-                else if (id == idSetCursorBlink) { state.settings.cursor_blink = !state.settings.cursor_blink; changed = true; }
-                if (changed) InvalidateRect(GetDlgItem(hwnd, id), nullptr, FALSE);
+                for (const auto& check : settingsCheckBoxes) {
+                    if (id != check.id) continue;
+                    const bool checked = SendDlgItemMessageW(hwnd, id, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                    changed = (state.settings.*check.value != checked);
+                    state.settings.*check.value = checked;
+                    break;
+                }
             } else if (id == idSetTheme) {
                 const HWND combo = reinterpret_cast<HWND>(lp);
                 const int selection = static_cast<int>(SendMessageW(combo, CB_GETCURSEL, 0, 0));
@@ -689,6 +693,16 @@ bool routeDialogMessage(MSG& message) {
         return true;
     }
     if (key == VK_TAB) {
+        if (state.kind == SWEEP_DIALOG_SETTINGS && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            if (!repeated) {
+                const int id = state.settingsPage == 0 ? idPageTerminal : idPageEditor;
+                if (HWND page = GetDlgItem(state.window, id)) {
+                    SetFocus(page);
+                    SendMessageW(page, BM_CLICK, 0, 0);
+                }
+            }
+            return true;
+        }
         const HWND focused = GetFocus();
         if (HWND next = GetNextDlgTabItem(state.window, IsChild(state.window, focused) ? focused : nullptr, shift)) {
             state.lastDialogFocus = next;
