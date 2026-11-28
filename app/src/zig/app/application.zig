@@ -29,6 +29,8 @@ const formatter = @import("formatter.zig");
 const workspace_trust = @import("workspace_trust.zig");
 const render_frame = @import("render/frame.zig");
 const render_sidebar = @import("render/sidebar.zig");
+const input_keyboard = @import("input/keyboard.zig");
+const input_pointer = @import("input/pointer.zig");
 
 const Document = doc_mod.Document;
 const Selection = doc_mod.Selection;
@@ -218,7 +220,7 @@ pub const App = struct {
 
     cursor_visible: bool = true,
     editor_chord_deadline: ?i64 = null,
-    column_selection: ?ColumnSelection = null,
+    column_selection: ?input_keyboard.ColumnSelection = null,
     active_dialog: ActiveDialog = .none,
 
     scrollbars: scrollbar_mod.ScrollbarManager = .{},
@@ -391,14 +393,14 @@ pub const App = struct {
             .context = self,
             .resize = onResize,
             .paint = onPaint,
-            .key = onKey,
-            .text = onText,
-            .paste = onPaste,
-            .scroll = onScroll,
-            .mouse_button = onMouseButton,
-            .mouse_move = onMouseMove,
-            .cancel_input = onCancelInput,
-            .drop_file = onDropFile,
+            .key = input_keyboard.onKey,
+            .text = input_keyboard.onText,
+            .paste = input_keyboard.onPaste,
+            .scroll = input_pointer.onScroll,
+            .mouse_button = input_pointer.onMouseButton,
+            .mouse_move = input_pointer.onMouseMove,
+            .cancel_input = input_pointer.onCancelInput,
+            .drop_file = input_pointer.onDropFile,
             .pty_output = onPtyOutput,
             .pty_exited = onPtyExited,
             .pty_started = onPtyStarted,
@@ -789,7 +791,7 @@ pub const App = struct {
         return true;
     }
 
-    fn scheduleSession(self: *App) void {
+    pub fn scheduleSession(self: *App) void {
         if (self.session_lock == null or self.session_restore_failed or self.initial_layout_pending) return;
         const delay = 750;
         const now = platform.tickMs();
@@ -866,7 +868,7 @@ pub const App = struct {
         return doc;
     }
 
-    fn openFile(self: *App, path: []const u8) !void {
+    pub fn openFile(self: *App, path: []const u8) !void {
         // Focus existing tab if already open.
         if (self.findDocByPath(path)) |doc| {
             self.sidebar_focused = false;
@@ -910,7 +912,7 @@ pub const App = struct {
         }
     }
 
-    fn openFolder(self: *App, dir_path: []const u8, source: enum { explicit, restore }) !void {
+    pub fn openFolder(self: *App, dir_path: []const u8, source: enum { explicit, restore }) !void {
         if (!self.initial_layout_pending) self.stopWorkspaceTools(null);
         try self.tree.setRoot(self.gpa, dir_path);
         self.dismissWorkspaceTrustPrompt();
@@ -938,7 +940,7 @@ pub const App = struct {
         self.workspace_index = try file_index.ScanJob.start(self.gpa, self.tree.root_path.?, self.workspaceIndexTarget());
     }
 
-    fn closeFolder(self: *App) void {
+    pub fn closeFolder(self: *App) void {
         if (self.tree.root_path == null) return;
         self.trust_prompt_pending = false;
         self.dismissWorkspaceTrustPrompt();
@@ -1016,7 +1018,7 @@ pub const App = struct {
         }
     }
 
-    fn requestWorkspaceRefresh(self: *App, manual: bool) void {
+    pub fn requestWorkspaceRefresh(self: *App, manual: bool) void {
         const root = self.tree.root_path orelse return;
         if (self.workspace_index != null) {
             if (manual or self.workspace_index_pending == .none) self.workspace_index_pending = if (manual) .manual else .automatic;
@@ -1042,7 +1044,7 @@ pub const App = struct {
             (self.context_menu.is_open and self.context_menu.target_node_idx != null);
     }
 
-    fn resumeWorkspaceIndex(self: *App) void {
+    pub fn resumeWorkspaceIndex(self: *App) void {
         if (!self.workspace_index_deferred or self.sidebarUsesTreeIndices()) return;
         self.workspace_index_deferred = false;
         if (self.workspaceIndexTarget()) |target| platform.c.sweep_window_post_workspace_index_done(target);
@@ -1111,7 +1113,7 @@ pub const App = struct {
         return null;
     }
 
-    fn assignDocToFocusedEditorPane(self: *App, doc_id: u32) void {
+    pub fn assignDocToFocusedEditorPane(self: *App, doc_id: u32) void {
         const doc = self.findDoc(doc_id) orelse return;
         if (!self.ensureDocLoaded(doc)) return;
         defer self.scheduleSession();
@@ -1377,7 +1379,7 @@ pub const App = struct {
         self.scheduleSession();
     }
 
-    fn closeDocById(self: *App, doc_id: u32, force: bool) !void {
+    pub fn closeDocById(self: *App, doc_id: u32, force: bool) !void {
         const doc = self.findDoc(doc_id) orelse return;
         if (!force) {
             if (self.findSaveJob(doc_id)) |job| {
@@ -1631,7 +1633,7 @@ pub const App = struct {
         self.scheduleSession();
     }
 
-    fn hideTerminalPane(self: *App, pid: u32) void {
+    pub fn hideTerminalPane(self: *App, pid: u32) void {
         const leaf = self.panes.findLeaf(pid) orelse return;
         if (leaf.kind != .terminal) return;
         const tid = leaf.terminal_id;
@@ -1644,7 +1646,7 @@ pub const App = struct {
         platform.c.sweep_window_invalidate();
     }
 
-    fn killTerminalPane(self: *App, pid: u32) void {
+    pub fn killTerminalPane(self: *App, pid: u32) void {
         const leaf = self.panes.findLeaf(pid) orelse return;
         if (leaf.kind != .terminal) return;
         const tid = leaf.terminal_id;
@@ -1725,7 +1727,7 @@ pub const App = struct {
         platform.c.sweep_window_invalidate();
     }
 
-    fn syncPlatformThemeAndMetrics(self: *const App) void {
+    pub fn syncPlatformThemeAndMetrics(self: *const App) void {
         const t = self.currentAppearance().terminal;
         const chrome = self.currentChromeStruct();
         platform.c.sweep_window_set_chrome_palette(chrome);
@@ -1785,7 +1787,7 @@ pub const App = struct {
         self.layoutWorkspaceImpl(!self.sidebar_anim_active);
     }
 
-    fn workspaceRect(self: *const App) Rect {
+    pub fn workspaceRect(self: *const App) Rect {
         const m = self.settings.metrics();
         const sb_w = self.effectiveSidebarWidth();
         const x = sb_w + m.workspace_padding;
@@ -1812,7 +1814,7 @@ pub const App = struct {
         return @max(36.0, digits * self.ed_cell_w + m.gutter_padding * 1.5);
     }
 
-    fn docForLeaf(self: *const App, leaf: *const PaneSlot) ?*Document {
+    pub fn docForLeaf(self: *const App, leaf: *const PaneSlot) ?*Document {
         return (if (leaf.active_doc_id) |id| self.findDoc(id) else null) orelse self.activeEditorDoc();
     }
 
@@ -1827,7 +1829,7 @@ pub const App = struct {
         };
     }
 
-    fn maxScrollY(self: *const App, doc: *const Document, viewport_h: f32) f32 {
+    pub fn maxScrollY(self: *const App, doc: *const Document, viewport_h: f32) f32 {
         const content = @as(f32, @floatFromInt(doc.table.lineCount())) * self.ed_cell_h;
         if (content <= viewport_h) return 0.0;
         return @max(content - self.ed_cell_h * 2.0, 0.0);
@@ -1864,7 +1866,7 @@ pub const App = struct {
         o: scrollbar_mod.Orientation,
     };
 
-    fn scrollInfoFor(self: *const App, t: scrollbar_mod.Target) ?ScrollInfo {
+    pub fn scrollInfoFor(self: *const App, t: scrollbar_mod.Target) ?ScrollInfo {
         switch (t) {
             .none => return null,
             .sidebar_v => return .{ .m = self.sidebarScrollMetrics(0), .o = .vertical },
@@ -1883,7 +1885,7 @@ pub const App = struct {
 
     const ScrollMode = enum { absolute, page, wheel, hold };
 
-    fn setScrollForTarget(self: *App, t: scrollbar_mod.Target, value: f32, mode: ScrollMode) void {
+    pub fn setScrollForTarget(self: *App, t: scrollbar_mod.Target, value: f32, mode: ScrollMode) void {
         const info = self.scrollInfoFor(t) orelse return;
         const offsets: struct { current: *f32, target: *f32 } = switch (t) {
             .none => return,
@@ -1919,7 +1921,7 @@ pub const App = struct {
         hit: scrollbar_mod.HitResult,
     };
 
-    fn scrollbarHitAt(self: *const App, x: f32, y: f32) ?ScrollbarHit {
+    pub fn scrollbarHitAt(self: *const App, x: f32, y: f32) ?ScrollbarHit {
         if (self.effectiveSidebarWidth() > 10.0 and self.tree.root_path != null and self.sidebarRect().contains(x, y)) {
             const sm = self.sidebarScrollMetrics(0);
             const hit = scrollbar_mod.hitTest(sm, .vertical, x, y);
@@ -1939,7 +1941,7 @@ pub const App = struct {
         return null;
     }
 
-    fn beginScrollbarInteraction(self: *App, sb: ScrollbarHit) void {
+    pub fn beginScrollbarInteraction(self: *App, sb: ScrollbarHit) void {
         const now = platform.tickMs();
         switch (sb.hit.part) {
             .thumb => {
@@ -1967,14 +1969,14 @@ pub const App = struct {
         self.tab_bar.layout(self.docs.items, active_id, self.client_w, self.settings.metrics().titlebar_height, 138.0);
     }
 
-    fn selectTab(self: *App, idx: usize) void {
+    pub fn selectTab(self: *App, idx: usize) void {
         self.sidebar_focused = false;
         self.assignDocToFocusedEditorPane(self.docs.items[idx].id);
         self.updateWindowTitle();
         platform.c.sweep_window_invalidate();
     }
 
-    fn layoutWorkspace(self: *App) void {
+    pub fn layoutWorkspace(self: *App) void {
         self.layoutWorkspaceImpl(true);
     }
 
@@ -2006,7 +2008,7 @@ pub const App = struct {
         }
     }
 
-    fn updateWindowTitle(self: *const App) void {
+    pub fn updateWindowTitle(self: *const App) void {
         var buf: [512]u8 = undefined;
         if (self.activeEditorDoc()) |doc| {
             const dirty_mark = if (doc.isDirty()) " \u{25CF}" else "";
@@ -2018,12 +2020,12 @@ pub const App = struct {
         }
     }
 
-    fn showToast(self: *const App, kind: u32, title: []const u8, msg: []const u8) void {
+    pub fn showToast(self: *const App, kind: u32, title: []const u8, msg: []const u8) void {
         _ = self;
         platform.c.sweep_window_toast(kind, title.ptr, title.len, msg.ptr, msg.len);
     }
 
-    fn resetCursorBlink(self: *App) void {
+    pub fn resetCursorBlink(self: *App) void {
         self.scheduleSession();
         self.cursor_visible = true;
         if (self.settings.cursor_blink) {
@@ -2033,7 +2035,7 @@ pub const App = struct {
         }
     }
 
-    fn ensureCaretVisible(self: *App, doc: *Document, pane: *const PaneSlot) void {
+    pub fn ensureCaretVisible(self: *App, doc: *Document, pane: *const PaneSlot) void {
         const m = self.settings.metrics();
         const vp = self.editorViewportRect(pane);
         const viewport_h = @max(vp.height - 8.0, self.ed_cell_h);
@@ -2164,7 +2166,7 @@ pub const App = struct {
     fn prepareForModal(self: *App, close_existing_dialog: bool) void {
         defer self.resumeWorkspaceIndex();
         self.editor_chord_deadline = null;
-        self.clearPointerPress();
+        input_pointer.clearPointerPress(self);
         self.dismissCompletion();
         self.clearHover();
         self.context_menu.close();
@@ -2181,7 +2183,7 @@ pub const App = struct {
         platform.c.sweep_window_invalidate();
     }
 
-    fn openCommandPalette(self: *App) void {
+    pub fn openCommandPalette(self: *App) void {
         self.filterCommandPaletteItems("") catch return;
         self.openDialog(.command_palette, .{
             .kind = platform.c.SWEEP_DIALOG_COMMAND_PALETTE,
@@ -2383,7 +2385,7 @@ pub const App = struct {
         platform.c.sweep_window_invalidate();
     }
 
-    fn beginSidebarInlineRename(self: *App, node_idx: usize) void {
+    pub fn beginSidebarInlineRename(self: *App, node_idx: usize) void {
         if (node_idx >= self.tree.nodes.items.len) return;
         if (!self.settings.show_sidebar) self.startSidebarToggle(true);
 
@@ -2416,7 +2418,7 @@ pub const App = struct {
         platform.c.sweep_window_invalidate();
     }
 
-    fn ensureSidebarVisRowVisible(self: *App, vis_idx: usize) void {
+    pub fn ensureSidebarVisRowVisible(self: *App, vis_idx: usize) void {
         const view_h = self.sidebarScrollMetrics(0).viewport_len;
         const row_top = @as(f32, @floatFromInt(vis_idx)) * 24.0;
         var v = self.target_sidebar_scroll;
@@ -2427,14 +2429,14 @@ pub const App = struct {
         }
         self.setScrollForTarget(.sidebar_v, v, .absolute);
     }
-    fn cancelSidebarInline(self: *App) void {
+    pub fn cancelSidebarInline(self: *App) void {
         self.sidebar_inline_kind = .none;
         self.sidebar_inline_parent_node = null;
         self.sidebar_inline_target_node = null;
         platform.c.sweep_window_invalidate();
     }
 
-    fn commitSidebarInline(self: *App) void {
+    pub fn commitSidebarInline(self: *App) void {
         const kind = self.sidebar_inline_kind;
         if (kind == .none) return;
         const raw_text = std.mem.trim(u8, self.sidebar_inline_buf.items, " \t\r\n");
@@ -2545,7 +2547,7 @@ pub const App = struct {
         }
     }
 
-    fn inlineInsertText(self: *App, text: []const u8) void {
+    pub fn inlineInsertText(self: *App, text: []const u8) void {
         // Strip newlines from pasted or typed filenames
         for (text) |ch| {
             if (ch == '\r' or ch == '\n') continue;
@@ -2559,7 +2561,7 @@ pub const App = struct {
         platform.c.sweep_window_invalidate();
     }
 
-    fn handleSidebarInlineKey(self: *App, vk: u32, ctrl: bool, shift: bool, alt: bool) bool {
+    pub fn handleSidebarInlineKey(self: *App, vk: u32, ctrl: bool, shift: bool, alt: bool) bool {
         if (self.sidebar_inline_kind == .none) return false;
         if (alt) return true;
 
@@ -2684,11 +2686,11 @@ pub const App = struct {
         return true;
     }
 
-    fn beginSidebarNewFile(self: *App, target: file_tree.CreateTarget) void {
+    pub fn beginSidebarNewFile(self: *App, target: file_tree.CreateTarget) void {
         self.beginSidebarInlineNew(.new_file, target);
     }
 
-    fn beginSidebarNewFolder(self: *App, target: file_tree.CreateTarget) void {
+    pub fn beginSidebarNewFolder(self: *App, target: file_tree.CreateTarget) void {
         self.beginSidebarInlineNew(.new_folder, target);
     }
 
@@ -2701,7 +2703,7 @@ pub const App = struct {
         self.openQuickInput(.sidebar_rename, "Rename", "Enter new name", baseName(path));
     }
 
-    fn beginSidebarDelete(self: *App, path: []const u8, is_dir: bool) void {
+    pub fn beginSidebarDelete(self: *App, path: []const u8, is_dir: bool) void {
         self.setSidebarTarget(path, is_dir);
         var msg_buf: [512]u8 = undefined;
         const name = baseName(path);
@@ -2758,12 +2760,12 @@ pub const App = struct {
     }
 
     fn openMenu(self: *App, x: f32, y: f32, items: []const context_menu_mod.Item) void {
-        self.clearPointerPress();
+        input_pointer.clearPointerPress(self);
         const m = self.settings.metrics();
         self.context_menu.open(x, y, self.client_w, self.client_h, m.titlebar_height, items);
     }
 
-    fn openSidebarContextMenu(self: *App, x: f32, y: f32, target_node: ?usize) void {
+    pub fn openSidebarContextMenu(self: *App, x: f32, y: f32, target_node: ?usize) void {
         self.context_menu.target_node_idx = target_node;
         self.context_menu.target_doc_id = null;
         const has_target = target_node != null;
@@ -2793,7 +2795,7 @@ pub const App = struct {
         self.openMenu(x, y, items[0..n]);
     }
 
-    fn openEditorContextMenu(self: *App, x: f32, y: f32) void {
+    pub fn openEditorContextMenu(self: *App, x: f32, y: f32) void {
         self.context_menu.target_doc_id = null;
         self.context_menu.target_node_idx = null;
         const items = [_]context_menu_mod.Item{
@@ -2811,7 +2813,7 @@ pub const App = struct {
         self.openMenu(x, y, &items);
     }
 
-    fn openTerminalContextMenu(self: *App, x: f32, y: f32) void {
+    pub fn openTerminalContextMenu(self: *App, x: f32, y: f32) void {
         self.context_menu.target_doc_id = null;
         self.context_menu.target_node_idx = null;
         const items = [_]context_menu_mod.Item{
@@ -2836,7 +2838,7 @@ pub const App = struct {
         return .{ .x = 8, .y = self.settings.metrics().titlebar_height + 4 };
     }
 
-    fn openShellMenu(self: *App, choose_default: bool) void {
+    pub fn openShellMenu(self: *App, choose_default: bool) void {
         const catalog = self.shellCatalog().*;
         const selected = if (choose_default) catalog.preferred else self.defaultShell();
         var items: [shell_profiles.builtins.len + custom_shell.max_count]context_menu_mod.Item = undefined;
@@ -2877,7 +2879,7 @@ pub const App = struct {
         };
     }
 
-    fn openTabContextMenu(self: *App, x: f32, y: f32, doc_id: u32) void {
+    pub fn openTabContextMenu(self: *App, x: f32, y: f32, doc_id: u32) void {
         const doc = self.findDoc(doc_id) orelse return;
         self.context_menu.target_doc_id = doc_id;
         self.context_menu.target_node_idx = null;
@@ -2917,7 +2919,7 @@ pub const App = struct {
         }
     }
 
-    fn executeContextMenuAction(self: *App, action: context_menu_mod.Action) void {
+    pub fn executeContextMenuAction(self: *App, action: context_menu_mod.Action) void {
         const node = self.context_menu.target_node_idx;
         const entry = if (node) |idx| self.tree.nodes.items[idx] else null;
         const tab_doc = self.context_menu.target_doc_id;
@@ -3029,7 +3031,7 @@ pub const App = struct {
         });
     }
 
-    fn executeCommand(self: *App, cmd: CommandId) void {
+    pub fn executeCommand(self: *App, cmd: CommandId) void {
         const now = platform.tickMs();
         const doc_opt = self.activeEditorDoc();
         switch (cmd) {
@@ -3364,7 +3366,7 @@ pub const App = struct {
         self.selectTab(next_idx);
     }
 
-    fn cycleRegionFocus(self: *App, reverse: bool) void {
+    pub fn cycleRegionFocus(self: *App, reverse: bool) void {
         const has_sidebar = self.effectiveSidebarWidth() > 0.5 and self.tree.root_path != null;
         var leaves: std.ArrayList(*PaneSlot) = .empty;
         defer leaves.deinit(self.gpa);
@@ -3434,7 +3436,7 @@ pub const App = struct {
         self.rescheduleLspWake();
     }
 
-    fn rescheduleLspWake(self: *App) void {
+    pub fn rescheduleLspWake(self: *App) void {
         var earliest: ?i64 = null;
         inline for ([_]?i64{
             self.lsp_warm_deadline,
@@ -3461,7 +3463,7 @@ pub const App = struct {
         platform.c.sweep_window_schedule_lsp_wake(delay);
     }
 
-    fn clearHover(self: *App) void {
+    pub fn clearHover(self: *App) void {
         self.hover_dwell_deadline = null;
         self.hover_dwell_offset = null;
         self.hover_dwell_doc_id = null;
@@ -3470,7 +3472,7 @@ pub const App = struct {
         self.lsp.dismissHover();
     }
 
-    fn markDocChanged(self: *App, doc: *Document) void {
+    pub fn markDocChanged(self: *App, doc: *Document) void {
         self.scheduleSession();
         self.clearHover();
         if (!self.lsp_enabled or !lsp_mod.supports(doc.path orelse "")) return;
@@ -3546,7 +3548,7 @@ pub const App = struct {
         return self.focusedEditorDocument();
     }
 
-    fn dismissCompletion(self: *App) void {
+    pub fn dismissCompletion(self: *App) void {
         self.completion_wake = null;
         self.completion_popup = null;
         self.completion_first = 0;
@@ -3560,7 +3562,7 @@ pub const App = struct {
         if (repaint) platform.c.sweep_window_invalidate();
     }
 
-    fn scheduleCompletion(self: *App, doc: *Document, typed: []const u8) void {
+    pub fn scheduleCompletion(self: *App, doc: *Document, typed: []const u8) void {
         if (!self.lsp_enabled or doc.usesLargeFileMode()) return;
         const b = typed[0];
         const trigger: ?u8 = if (typed.len == 1 and self.lsp.isCompletionTrigger(doc, b)) b else null;
@@ -3700,14 +3702,14 @@ pub const App = struct {
         self.reportLspFailure();
     }
 
-    fn reportLspFailure(self: *App) void {
+    pub fn reportLspFailure(self: *App) void {
         const message = self.lsp.failureMessage();
         if (self.lsp.takeFailure()) |server| {
             self.showToast(platform.c.SWEEP_NOTICE_WARNING, server.label(), if (message.len != 0) message else "Check the language server installation and PATH.");
         }
     }
 
-    fn acceptCompletion(self: *App, doc: *Document) void {
+    pub fn acceptCompletion(self: *App, doc: *Document) void {
         if (!self.lsp.visible(doc)) return;
         const item = self.lsp.items.items[self.lsp.selected];
         if (item.primary >= item.edits.len) {
@@ -3771,7 +3773,7 @@ pub const App = struct {
         platform.c.sweep_window_invalidate();
     }
 
-    fn moveCompletionSelection(self: *App, rows: usize, down: bool) void {
+    pub fn moveCompletionSelection(self: *App, rows: usize, down: bool) void {
         const last = self.lsp.items.items.len - 1;
         if (down) {
             self.lsp.selected = if (self.lsp.selected >= last) 0 else self.lsp.selected + 1;
@@ -3787,7 +3789,7 @@ pub const App = struct {
         if (platform.c.sweep_animations_enabled()) platform.c.sweep_window_request_animation_frame();
     }
 
-    fn pageCompletionSelection(self: *App, rows: usize, down: bool) void {
+    pub fn pageCompletionSelection(self: *App, rows: usize, down: bool) void {
         const last = self.lsp.items.items.len - 1;
         self.lsp.selected = if (down) @min(self.lsp.selected + rows, last) else self.lsp.selected -| rows;
         self.completion_first = if (self.lsp.selected < self.completion_first)
@@ -3799,17 +3801,17 @@ pub const App = struct {
         if (platform.c.sweep_animations_enabled()) platform.c.sweep_window_request_animation_frame();
     }
 
-    fn dismissTabPath(self: *App) void {
+    pub fn dismissTabPath(self: *App) void {
         if (self.tab_bar.dismissPath()) platform.c.sweep_window_invalidate();
     }
 
-    fn hitTerminalButton(self: *const App, x: f32, y: f32) ?TerminalButtonHit {
+    pub fn hitTerminalButton(self: *const App, x: f32, y: f32) ?TerminalButtonHit {
         if (self.terminals.items.len == 0) return null;
         const id = self.panes.hitTestPane(x, y) orelse return null;
         return terminalButtonAt(self.panes.findLeaf(id) orelse return null, x, y);
     }
 
-    fn terminalButtonAt(pane: *const PaneSlot, x: f32, y: f32) ?TerminalButtonHit {
+    pub fn terminalButtonAt(pane: *const PaneSlot, x: f32, y: f32) ?TerminalButtonHit {
         if (pane.kind != .terminal or y >= pane.bounds.y + terminal_header_h) return null;
         inline for (.{ TerminalButton.profiles, TerminalButton.kill, TerminalButton.close }) |button| {
             if (button.bounds(pane.bounds)) |r| {
@@ -3819,13 +3821,13 @@ pub const App = struct {
         return null;
     }
 
-    fn setTerminalHover(self: *App, hit: ?TerminalButtonHit) void {
+    pub fn setTerminalHover(self: *App, hit: ?TerminalButtonHit) void {
         if (std.meta.eql(self.terminal_hover, hit)) return;
         self.terminal_hover = hit;
         platform.c.sweep_window_invalidate();
     }
 
-    fn clearTerminalLinkHover(self: *App) void {
+    pub fn clearTerminalLinkHover(self: *App) void {
         if (self.terminal_link_hover == null) return;
         self.terminal_link_hover = null;
         platform.c.sweep_window_invalidate();
@@ -3848,7 +3850,7 @@ pub const App = struct {
         return .{ .pane_id = pane.id, .terminal_id = term.id, .viewport_revision = term.viewport_revision, .link = link };
     }
 
-    fn updateTerminalLinkHover(self: *App, pane: ?*const PaneSlot, x: f32, y: f32) ?TerminalLinkHit {
+    pub fn updateTerminalLinkHover(self: *App, pane: ?*const PaneSlot, x: f32, y: f32) ?TerminalLinkHit {
         const hit = if (pane) |leaf| self.terminalLinkAt(leaf, x, y) else null;
         if (!std.meta.eql(hit, self.terminal_link_hover)) {
             self.terminal_link_hover = hit;
@@ -3860,7 +3862,7 @@ pub const App = struct {
     // ---- Input & Platform Callbacks ----
     fn onResize(ctx: ?*anyopaque, w: f32, h: f32, dpi: f32, ew: f32, eh: f32, tw: f32, th: f32) callconv(.c) void {
         const self: *App = @ptrCast(@alignCast(ctx.?));
-        onCancelInput(ctx);
+        input_pointer.onCancelInput(ctx);
         self.client_w = w;
         self.client_h = h;
         self.dpi = dpi;
@@ -3918,17 +3920,17 @@ pub const App = struct {
         self.render();
     }
 
-    fn rememberCursor(self: *App, doc: *Document) void {
+    pub fn rememberCursor(self: *App, doc: *Document) void {
         doc.cursor_undo.remember(self.gpa, doc.table.revision, &doc.cursors) catch {};
     }
 
-    fn revealEditorSelection(self: *App, doc: *Document) void {
+    pub fn revealEditorSelection(self: *App, doc: *Document) void {
         if (self.panes.focusedLeaf()) |leaf| self.ensureCaretVisible(doc, leaf);
         self.resetCursorBlink();
         platform.c.sweep_window_invalidate();
     }
 
-    fn selectFindMatches(self: *App, doc: *Document) void {
+    pub fn selectFindMatches(self: *App, doc: *Document) void {
         if (doc.search.query.items.len == 0) return;
         const cursors = &doc.cursors;
         const head = cursors.primarySelection().head;
@@ -3941,1694 +3943,6 @@ pub const App = struct {
         for (matches) |m| cursors.items.appendAssumeCapacity(.{ .anchor = m.start, .head = m.end });
         cursors.primary = doc.search.active_match orelse 0;
         self.revealEditorSelection(doc);
-    }
-
-    fn handleEditorShortcut(self: *App, doc: *Document, vk: u32, ctrl: bool, shift: bool, alt: bool) bool {
-        const now = platform.tickMs();
-        const revision = doc.table.revision;
-        if (self.editor_chord_deadline) |deadline| {
-            // The modifier may be released and pressed again between chord strokes.
-            if (vk == 0x10 or vk == 0x11 or vk == 0x12) return false;
-            self.editor_chord_deadline = null;
-            if (now <= deadline) {
-                if (ctrl and !alt and !shift) switch (vk) {
-                    'C' => doc.setLineComment(self.gpa, now, true) catch {},
-                    'U' => doc.setLineComment(self.gpa, now, false) catch {},
-                    'X' => doc.trimTrailingWhitespace(self.gpa, now) catch {},
-                    'D' => {
-                        self.rememberCursor(doc);
-                        _ = doc.cursors.skipNextOccurrence(self.gpa, &doc.table) catch false;
-                    },
-                    'I' => self.executeCommand(.show_hover),
-                    else => {},
-                };
-                if (doc.table.revision != revision) {
-                    self.markDocChanged(doc);
-                    self.updateWindowTitle();
-                }
-                self.revealEditorSelection(doc);
-                return true;
-            }
-        }
-
-        if (ctrl and !shift and !alt) {
-            switch (vk) {
-                'K' => {
-                    self.editor_chord_deadline = now + 5000;
-                    return true;
-                },
-                'L' => {
-                    self.rememberCursor(doc);
-                    doc.cursors.selectLines(self.gpa, &doc.table) catch {};
-                },
-                'U' => doc.cursor_undo.undo(self.gpa, revision, &doc.cursors) catch {},
-                0x71 => {
-                    self.rememberCursor(doc);
-                    _ = doc.cursors.selectAllWords(self.gpa, &doc.table) catch 0;
-                },
-                0xDB => doc.outdentLines(self.gpa, now) catch {},
-                0xDD => doc.indentLines(self.gpa, now) catch {},
-                0x0D => doc.insertLineBelow(self.gpa, now) catch {},
-                0x26, 0x28 => {
-                    self.scrollEditorShortcut(doc, vk == 0x28, false);
-                    return true;
-                },
-                else => return false,
-            }
-        } else if (ctrl and shift and !alt) {
-            switch (vk) {
-                'K' => doc.deleteLines(self.gpa, now) catch {},
-                'L' => {
-                    self.rememberCursor(doc);
-                    _ = doc.selectAllOccurrences(self.gpa) catch 0;
-                },
-                'Z' => {
-                    self.executeCommand(.redo);
-                    return true;
-                },
-                0x0D => doc.insertLineAbove(self.gpa, now) catch {},
-                0xDC => {
-                    self.rememberCursor(doc);
-                    doc.cursors.jumpToBracket(&doc.table);
-                },
-                else => return false,
-            }
-        } else if (alt and shift and !ctrl) {
-            switch (vk) {
-                'A' => doc.toggleBlockComment(self.gpa, now) catch {},
-                'F' => {
-                    self.executeCommand(.format_document);
-                    return true;
-                },
-                'I' => {
-                    self.rememberCursor(doc);
-                    doc.cursors.insertCursorsAtLineEnds(self.gpa, &doc.table) catch {};
-                },
-                0x26, 0x28 => {
-                    self.executeCommand(if (vk == 0x26) .copy_line_up else .duplicate_line);
-                    return true;
-                },
-                else => return false,
-            }
-        } else if (ctrl and alt and !shift and (vk == 0x26 or vk == 0x28)) {
-            self.rememberCursor(doc);
-            doc.cursors.addCursorVertical(self.gpa, &doc.table, if (vk == 0x26) -1 else 1) catch {};
-        } else if (alt and !ctrl and !shift) {
-            switch (vk) {
-                0x26 => doc.moveLinesUp(self.gpa, now) catch {},
-                0x28 => doc.moveLinesDown(self.gpa, now) catch {},
-                0x21, 0x22 => {
-                    self.scrollEditorShortcut(doc, vk == 0x22, true);
-                    return true;
-                },
-                0x0D => {
-                    if (self.active_dialog != .find_replace) return false;
-                    platform.c.sweep_dialog_close();
-                    self.active_dialog = .none;
-                    self.selectFindMatches(doc);
-                    return true;
-                },
-                else => return false,
-            }
-        } else return false;
-
-        if (doc.table.revision != revision) {
-            self.markDocChanged(doc);
-            self.updateWindowTitle();
-        }
-        self.revealEditorSelection(doc);
-        return true;
-    }
-
-    const ColumnSelection = struct { anchor_line: usize, anchor_col: usize, line: usize, col: usize };
-
-    fn columnSelect(self: *App, doc: *Document, vk: u32) !void {
-        const leaf = self.panes.focusedLeaf().?;
-        const viewport = self.editorViewportRect(leaf);
-        const page: usize = @intFromFloat(@max(1, @floor(viewport.height / self.ed_cell_h) - 1));
-        const primary = doc.cursors.primarySelection();
-        const anchor = doc.table.offsetToLineCol(primary.anchor);
-        const head = doc.table.offsetToLineCol(primary.head);
-        var selection = self.column_selection orelse ColumnSelection{
-            .anchor_line = anchor.line,
-            .anchor_col = visual_col.visualColAtByte(try self.columnSelectionLine(doc, anchor.line), anchor.col, doc.tab_size),
-            .line = head.line,
-            .col = visual_col.visualColAtByte(try self.columnSelectionLine(doc, head.line), head.col, doc.tab_size),
-        };
-        const last_line = doc.table.lineCount() - 1;
-        switch (vk) {
-            0x21 => selection.line -|= page,
-            0x22 => selection.line = @min(last_line, selection.line + page),
-            0x25 => selection.col -|= 1,
-            0x26 => selection.line -|= 1,
-            0x27 => selection.col +|= 1,
-            0x28 => selection.line = @min(last_line, selection.line + 1),
-            else => unreachable,
-        }
-        const first = @min(selection.anchor_line, selection.line);
-        const last = @max(selection.anchor_line, selection.line);
-        const cursors = &doc.cursors;
-        var width: usize = 0;
-        for (first..last + 1) |line| width = @max(width, doc.table.lineRange(line).end - doc.table.lineRange(line).start);
-        try self.line_buf.ensureTotalCapacity(self.gpa, width);
-        try cursors.items.ensureTotalCapacity(self.gpa, last - first + 1);
-        self.rememberCursor(doc);
-        cursors.items.clearRetainingCapacity();
-        for (first..last + 1) |line| {
-            const start = doc.table.lineRange(line).start;
-            const text = try self.columnSelectionLine(doc, line);
-            cursors.items.appendAssumeCapacity(.{
-                .anchor = start + visual_col.byteOffsetAtVisualCol(text, selection.anchor_col, doc.tab_size),
-                .head = start + visual_col.byteOffsetAtVisualCol(text, selection.col, doc.tab_size),
-            });
-        }
-        cursors.primary = selection.line - first;
-        self.column_selection = selection;
-        self.revealEditorSelection(doc);
-    }
-
-    fn columnSelectionLine(self: *App, doc: *const Document, line: usize) ![]const u8 {
-        const range = doc.table.lineRange(line);
-        try self.line_buf.resize(self.gpa, range.end - range.start);
-        _ = doc.table.copyRange(range.start, range.end, self.line_buf.items);
-        return self.line_buf.items;
-    }
-
-    fn scrollEditorShortcut(self: *App, doc: *Document, down: bool, page: bool) void {
-        const viewport = self.editorViewportRect(self.panes.focusedLeaf().?);
-        const step = if (page) @max(self.ed_cell_h, viewport.height - self.ed_cell_h) else self.ed_cell_h;
-        const delta = if (down) step else -step;
-        doc.scroll_y = std.math.clamp(doc.scroll_y + delta, 0, self.maxScrollY(doc, viewport.height));
-        doc.target_scroll_y = doc.scroll_y;
-        self.scheduleSession();
-        platform.c.sweep_window_invalidate();
-    }
-
-    fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(.c) bool {
-        const self: *App = @ptrCast(@alignCast(ctx.?));
-        if (!down) return false;
-        defer self.resumeWorkspaceIndex();
-        self.dismissTabPath();
-
-        const ctrl = (mods & platform.c.SWEEP_MOD_CTRL) != 0;
-        const shift = (mods & platform.c.SWEEP_MOD_SHIFT) != 0;
-        const alt = (mods & platform.c.SWEEP_MOD_ALT) != 0;
-        const column_key = ctrl and shift and alt and switch (vk) {
-            0x21, 0x22, 0x25...0x28 => true,
-            else => false,
-        };
-        if (!column_key and vk != 0x10 and vk != 0x11 and vk != 0x12) self.column_selection = null;
-
-        const explicit_completion = self.lsp_enabled and ctrl and !shift and !alt and vk == 0x20;
-        if (if (explicit_completion or self.lsp.items.items.len != 0) self.completionEditor() else null) |doc| {
-            if (explicit_completion) {
-                if (doc.path) |path| {
-                    if (lsp_mod.supports(path) and doc.cursors.items.items.len == 1 and doc.cursors.primarySelection().isEmpty()) {
-                        self.dismissCompletion();
-                        self.lsp.requestExplicit(self.gpa, doc, self.tree.root_path) catch {};
-                        self.reportLspFailure();
-                        return true;
-                    }
-                }
-            }
-            const completion_key = switch (vk) {
-                0x09, 0x0D, 0x1B, 0x21, 0x22, 0x26, 0x28 => true,
-                else => false,
-            };
-            if (completion_key and !ctrl and !shift and !alt and self.completion_popup != null and self.lsp.visible(doc)) {
-                const rows = self.completion_popup.?.count;
-                switch (vk) {
-                    0x26, 0x28 => self.moveCompletionSelection(rows, vk == 0x28),
-                    0x21, 0x22 => self.pageCompletionSelection(rows, vk == 0x22),
-                    0x09, 0x0D => {
-                        self.acceptCompletion(doc);
-                        return true;
-                    },
-                    0x1B => {
-                        self.dismissCompletion();
-                        return true;
-                    },
-                    else => unreachable,
-                }
-                platform.c.sweep_window_invalidate();
-                return true;
-            }
-        }
-        const is_nav_or_chord = (ctrl and vk != 0x20) or alt or switch (vk) {
-            0x09, 0x0D, 0x1B, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2E => true,
-            else => false,
-        };
-        if (is_nav_or_chord) {
-            self.dismissCompletion();
-            if (vk != 0x1B) self.lsp.dismissSignatureHelp();
-            self.clearHover();
-        }
-
-        switch (self.context_menu.handleKey(vk)) {
-            .not_open => {},
-            .consumed => return true,
-            .trigger => |act| {
-                self.executeContextMenuAction(act);
-                return true;
-            },
-        }
-        if (vk != 0x10 and vk != 0x11 and vk != 0x12 and self.tab_bar.clearPress()) {
-            platform.c.sweep_window_invalidate();
-            if (vk == 0x1B) return true;
-        }
-
-        if (!ctrl and !alt and (vk == 0x5D or (shift and vk == 0x79))) {
-            self.openFocusedContextMenu();
-            return true;
-        }
-
-        if (self.sidebar_inline_kind != .none) {
-            if (self.handleSidebarInlineKey(vk, ctrl, shift, alt)) return true;
-        }
-        if (self.completionEditor()) |doc| {
-            if (self.handleEditorShortcut(doc, vk, ctrl, shift, alt)) return true;
-            if (column_key) {
-                self.columnSelect(doc, vk) catch {};
-                return true;
-            }
-        } else self.editor_chord_deadline = null;
-
-        if (!ctrl and !shift and !alt and vk == 0x70) { // F1
-            self.openCommandPalette();
-            return true;
-        }
-        if (!ctrl and !alt and vk == 0x75) { // F6 / Shift+F6: cycle Windows UI region focus
-            self.cycleRegionFocus(shift);
-            return true;
-        }
-        // Global shortcuts
-        if (ctrl and shift and !alt) {
-            switch (vk) {
-                'P' => {
-                    self.openCommandPalette();
-                    return true;
-                },
-                'O' => {
-                    self.executeCommand(.open_folder);
-                    return true;
-                },
-                'S' => {
-                    self.executeCommand(.save_file_as);
-                    return true;
-                },
-                'W' => {
-                    self.executeCommand(.close_pane);
-                    return true;
-                },
-                'Q' => {
-                    self.executeCommand(.kill_terminal);
-                    return true;
-                },
-                'E' => {
-                    self.executeCommand(.toggle_zoom_pane);
-                    return true;
-                },
-                0x20 => {
-                    self.executeCommand(.trigger_parameter_hints);
-                    return true;
-                },
-                0xC0 => {
-                    self.executeCommand(.split_terminal);
-                    return true;
-                }, // Ctrl+Shift+`
-                0x09 => {
-                    self.executeCommand(.prev_tab);
-                    return true;
-                }, // Ctrl+Shift+Tab
-                else => {},
-            }
-        }
-        if (ctrl and !shift and !alt) {
-            switch (vk) {
-                'N' => {
-                    if (self.sidebar_focused and self.tree.root_path != null) {
-                        self.beginSidebarNewFile(.{ .selection = self.selected_sidebar_node });
-                    } else {
-                        self.executeCommand(.new_file);
-                    }
-                    return true;
-                },
-                'O' => {
-                    self.executeCommand(.open_file);
-                    return true;
-                },
-                'S' => {
-                    self.executeCommand(.save_file);
-                    return true;
-                },
-                'W', 0x73 => { // Ctrl+W or Ctrl+F4
-                    self.executeCommand(.close_tab);
-                    return true;
-                },
-                'P' => {
-                    self.executeCommand(.quick_open);
-                    return true;
-                },
-                'G' => {
-                    self.executeCommand(.goto_line);
-                    return true;
-                },
-                'F' => {
-                    self.executeCommand(.find);
-                    return true;
-                },
-                'H' => {
-                    self.executeCommand(.find_replace);
-                    return true;
-                },
-                'B' => {
-                    self.executeCommand(.toggle_sidebar);
-                    return true;
-                },
-                0x20 => { // Ctrl+Space: trigger LSP completion
-                    self.executeCommand(.trigger_suggest);
-                    return true;
-                },
-                0xC0 => {
-                    self.executeCommand(.toggle_terminal);
-                    return true;
-                }, // Ctrl+`
-                0xDC => {
-                    self.executeCommand(.split_editor_right);
-                    return true;
-                }, // Ctrl+\
-                0xBC => {
-                    self.executeCommand(.open_settings);
-                    return true;
-                }, // Ctrl+,
-                0xBB => {
-                    self.executeCommand(.zoom_in);
-                    return true;
-                }, // Ctrl+=
-                0xBD => {
-                    self.executeCommand(.zoom_out);
-                    return true;
-                }, // Ctrl+-
-                '0' => {
-                    self.executeCommand(.zoom_reset);
-                    return true;
-                },
-                '1'...'9' => {
-                    const tab_idx = vk - '1';
-                    if (tab_idx < self.docs.items.len) {
-                        self.assignDocToFocusedEditorPane(self.docs.items[tab_idx].id);
-                        self.updateWindowTitle();
-                        platform.c.sweep_window_invalidate();
-                    }
-                    return true;
-                },
-                0x09, 0x22 => { // Ctrl+Tab or Ctrl+PageDown
-                    self.executeCommand(.next_tab);
-                    return true;
-                },
-                0x21 => { // Ctrl+PageUp
-                    self.executeCommand(.prev_tab);
-                    return true;
-                },
-                else => {},
-            }
-        }
-        if (alt and !ctrl and !shift) {
-            switch (vk) {
-                0x25 => {
-                    if (self.panes.focusDirection(self.gpa, .left) catch false) self.scheduleSession();
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                0x26 => {
-                    if (self.panes.focusDirection(self.gpa, .up) catch false) self.scheduleSession();
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                0x27 => {
-                    if (self.panes.focusDirection(self.gpa, .right) catch false) self.scheduleSession();
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                0x28 => {
-                    if (self.panes.focusDirection(self.gpa, .down) catch false) self.scheduleSession();
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                else => {},
-            }
-        }
-
-        if (!ctrl and !alt and vk == 0x77) { // F8 / Shift+F8 next/prev diagnostic
-            self.executeCommand(if (shift) .prev_problem else .next_problem);
-            return true;
-        }
-        if (!ctrl and !shift and !alt and vk == 0x7B) { // F12 Go to Definition
-            self.executeCommand(.goto_definition);
-            return true;
-        }
-
-        if (!ctrl and !alt and vk == 0x72) { // F3 / Shift+F3 find next/prev
-            if (self.completionEditor()) |d| {
-                if (d.search.query.items.len > 0) {
-                    if (d.search.matches.items.len == 0) {
-                        d.search.findAll(self.gpa, &d.table, d.cursors.primarySelection().head) catch {};
-                    }
-                    const match_opt = if (shift) d.search.prevMatch() else d.search.nextMatch();
-                    if (match_opt) |mr| {
-                        self.rememberCursor(d);
-                        d.cursors.setSingle(self.gpa, .{ .anchor = mr.start, .head = mr.end }) catch {};
-                        if (self.panes.focusedLeaf()) |l| self.ensureCaretVisible(d, l);
-                        self.resetCursorBlink();
-                        platform.c.sweep_window_invalidate();
-                    }
-                }
-            }
-            return true;
-        }
-
-        if (!ctrl and !shift and !alt) {
-            if (vk == 0x71) { // F2
-                self.executeCommand(.rename_file);
-                return true;
-            }
-            if (self.sidebar_focused) {
-                if (vk == 0x2E) { // Delete in sidebar
-                    self.executeCommand(.delete_file);
-                    return true;
-                }
-                const vis = self.tree.visible_indices.items;
-                if (vis.len > 0) {
-                    if (vk == 0x26 or vk == 0x28) { // Up / Down
-                        var cur_vis: usize = 0;
-                        if (self.selected_sidebar_node) |sel| {
-                            for (vis, 0..) |nid, idx| {
-                                if (nid == sel) {
-                                    cur_vis = idx;
-                                    break;
-                                }
-                            }
-                        }
-                        const next_vis = if (vk == 0x26)
-                            (if (cur_vis > 0) cur_vis - 1 else 0)
-                        else
-                            @min(cur_vis + 1, vis.len - 1);
-                        self.selected_sidebar_node = vis[next_vis];
-                        self.ensureSidebarVisRowVisible(next_vis);
-                        platform.c.sweep_window_invalidate();
-                        return true;
-                    } else if (vk == 0x25 or vk == 0x27) { // Left / Right
-                        if (self.selected_sidebar_node) |sel| {
-                            if (sel < self.tree.nodes.items.len) {
-                                const node = self.tree.nodes.items[sel];
-                                if (vk == 0x25) {
-                                    if (node.is_dir and node.expanded) {
-                                        self.last_toggled_dir_idx = sel;
-                                        self.dir_expand_start_ms = platform.timeMs();
-                                        self.tree.toggleDir(self.gpa, sel) catch {};
-                                    } else if (node.parent) |par| {
-                                        self.selected_sidebar_node = par;
-                                    }
-                                } else if (node.is_dir and !node.expanded) {
-                                    self.last_toggled_dir_idx = sel;
-                                    self.dir_expand_start_ms = platform.timeMs();
-                                    self.tree.toggleDir(self.gpa, sel) catch {};
-                                }
-                                platform.c.sweep_window_invalidate();
-                                return true;
-                            }
-                        }
-                    } else if (vk == 0x0D or vk == 0x20) { // Enter / Space
-                        if (self.selected_sidebar_node) |sel| {
-                            if (sel < self.tree.nodes.items.len) {
-                                const node = self.tree.nodes.items[sel];
-                                if (node.is_dir) {
-                                    self.last_toggled_dir_idx = sel;
-                                    self.dir_expand_start_ms = platform.timeMs();
-                                    self.tree.toggleDir(self.gpa, sel) catch {};
-                                } else {
-                                    self.openFile(node.full_path) catch {};
-                                }
-                                platform.c.sweep_window_invalidate();
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Route to focused terminal pane if active
-        if (self.panes.focusedLeaf()) |leaf| {
-            if (leaf.kind == .terminal) {
-                if (ctrl and shift and vk == 'V') {
-                    platform.c.sweep_window_paste_clipboard();
-                    return true;
-                }
-                if (leaf.terminal_id) |tid| {
-                    if (self.findTerminal(tid)) |term| {
-                        if (term.sendKey(vk, mods, down)) return true;
-                    }
-                }
-                return false;
-            }
-        }
-
-        // Editor pane key handling
-        const doc = self.completionEditor() orelse return false;
-        const leaf = self.panes.focusedLeaf();
-        const now = platform.tickMs();
-
-        if (ctrl and !alt) {
-            const moves_cursor = switch (vk) {
-                0x23, 0x24, 0x25, 0x27 => true,
-                else => false,
-            };
-            if (moves_cursor or (!shift and vk == 'A')) self.rememberCursor(doc);
-            if (shift and !moves_cursor) return false;
-            switch (vk) {
-                'Z' => {
-                    self.executeCommand(.undo);
-                    return true;
-                },
-                'Y' => {
-                    self.executeCommand(.redo);
-                    return true;
-                },
-                'D' => {
-                    self.executeCommand(.select_next_occurrence);
-                    return true;
-                },
-                0xBF => {
-                    self.executeCommand(.toggle_line_comment);
-                    return true;
-                }, // Ctrl+/
-                'A' => {
-                    doc.cursors.selectAll(self.gpa, &doc.table) catch {};
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                'C' => {
-                    if (doc.copyText(self.gpa)) |txt| {
-                        defer self.gpa.free(txt);
-                        platform.writeClipboard(txt);
-                    } else |_| {}
-                    return true;
-                },
-                'X' => {
-                    if (doc.cutText(self.gpa, now)) |txt| {
-                        defer self.gpa.free(txt);
-                        platform.writeClipboard(txt);
-                        self.markDocChanged(doc);
-                        self.updateWindowTitle();
-                        platform.c.sweep_window_invalidate();
-                    } else |_| {}
-                    return true;
-                },
-                'V', 0x2D => {
-                    if (vk == 0x2D) { // Ctrl+Insert: copy
-                        if (doc.copyText(self.gpa)) |txt| {
-                            defer self.gpa.free(txt);
-                            platform.writeClipboard(txt);
-                        } else |_| {}
-                        return true;
-                    }
-                    platform.c.sweep_window_paste_clipboard();
-                    return true;
-                },
-                0x25 => {
-                    doc.cursors.moveWordLeft(&doc.table, shift);
-                    self.resetCursorBlink();
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                0x27 => {
-                    doc.cursors.moveWordRight(&doc.table, shift);
-                    self.resetCursorBlink();
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                0x24 => {
-                    doc.cursors.moveDocStart(self.gpa, shift) catch {};
-                    if (leaf) |l| self.ensureCaretVisible(doc, l);
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                0x23 => {
-                    doc.cursors.moveDocEnd(self.gpa, &doc.table, shift) catch {};
-                    if (leaf) |l| self.ensureCaretVisible(doc, l);
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                0x08 => {
-                    doc.backspace(self.gpa, true, now) catch {};
-                    self.markDocChanged(doc);
-                    self.updateWindowTitle();
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                0x2E => {
-                    doc.deleteForward(self.gpa, true, now) catch {};
-                    self.markDocChanged(doc);
-                    self.updateWindowTitle();
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                else => {},
-            }
-        }
-
-        if (!ctrl and !alt) {
-            switch (vk) {
-                0x1B, 0x21...0x28 => self.rememberCursor(doc),
-                else => {},
-            }
-            switch (vk) {
-                0x1B => { // Escape
-                    if (self.lsp.sig_help != null or self.lsp.hover_info != null or self.hover_active_offset != null) {
-                        self.lsp.dismissSignatureHelp();
-                        self.clearHover();
-                    } else if (self.active_dialog == .find_replace) {
-                        platform.c.sweep_dialog_close();
-                        self.active_dialog = .none;
-                        doc.search.clear();
-                    } else {
-                        doc.cursors.collapseToPrimary();
-                    }
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                0x08 => {
-                    const revision = doc.table.revision;
-                    doc.backspace(self.gpa, false, now) catch return true;
-                    if (doc.table.revision != revision) self.markDocChanged(doc);
-                    if (doc.table.revision != revision and doc.cursors.items.items.len == 1) {
-                        if (self.lsp.is_incomplete or !self.lsp.retargetToCaret(doc)) {
-                            const head = doc.cursors.primarySelection().head;
-                            if (head > 0 and doc.path != null) {
-                                if (doc.table.byteAt(head - 1)) |b| self.scheduleCompletion(doc, &.{b});
-                            } else {
-                                self.dismissCompletion();
-                            }
-                        } else {
-                            self.lsp.resolveSelected(self.gpa);
-                        }
-                    } else {
-                        self.dismissCompletion();
-                    }
-                    self.updateWindowTitle();
-                    if (leaf) |l| self.ensureCaretVisible(doc, l);
-                    self.resetCursorBlink();
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                0x2E => {
-                    if (shift) {
-                        if (doc.cutText(self.gpa, now)) |txt| {
-                            defer self.gpa.free(txt);
-                            platform.writeClipboard(txt);
-                            self.markDocChanged(doc);
-                            self.updateWindowTitle();
-                            platform.c.sweep_window_invalidate();
-                        } else |_| {}
-                        return true;
-                    }
-                    doc.deleteForward(self.gpa, false, now) catch {};
-                    self.markDocChanged(doc);
-                    self.updateWindowTitle();
-                    if (leaf) |l| self.ensureCaretVisible(doc, l);
-                    self.resetCursorBlink();
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                0x2D => {
-                    if (shift) { // Shift+Insert: paste
-                        platform.c.sweep_window_paste_clipboard();
-                        return true;
-                    }
-                },
-                0x0D => {
-                    doc.insertNewline(self.gpa, now) catch {};
-                    self.markDocChanged(doc);
-                    self.updateWindowTitle();
-                    if (leaf) |l| self.ensureCaretVisible(doc, l);
-                    self.resetCursorBlink();
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                0x09 => {
-                    if (shift) doc.outdentLines(self.gpa, now) catch {} else doc.indentOrTab(self.gpa, now) catch {};
-                    self.markDocChanged(doc);
-                    self.updateWindowTitle();
-                    self.resetCursorBlink();
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                0x25 => {
-                    doc.cursors.moveLeft(&doc.table, shift);
-                    self.resetCursorBlink();
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                0x27 => {
-                    doc.cursors.moveRight(&doc.table, shift);
-                    self.resetCursorBlink();
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                0x26 => {
-                    doc.cursors.moveVertical(&doc.table, -1, shift);
-                    if (leaf) |l| self.ensureCaretVisible(doc, l);
-                    self.resetCursorBlink();
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                0x28 => {
-                    doc.cursors.moveVertical(&doc.table, 1, shift);
-                    if (leaf) |l| self.ensureCaretVisible(doc, l);
-                    self.resetCursorBlink();
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                0x24 => {
-                    doc.cursors.moveHome(&doc.table, shift);
-                    self.resetCursorBlink();
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                0x23 => {
-                    doc.cursors.moveEnd(&doc.table, shift);
-                    self.resetCursorBlink();
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                0x21, 0x22 => {
-                    const height = if (leaf) |l| self.editorViewportRect(l).height else self.client_h;
-                    const page: isize = @intFromFloat(@max(1, @floor(height / self.ed_cell_h) - 1));
-                    doc.cursors.moveVertical(&doc.table, if (vk == 0x21) -page else page, shift);
-                    if (leaf) |l| self.ensureCaretVisible(doc, l);
-                    self.resetCursorBlink();
-                    platform.c.sweep_window_invalidate();
-                    return true;
-                },
-                else => {},
-            }
-        }
-        return false;
-    }
-
-    fn onText(ctx: ?*anyopaque, utf8: [*c]const u8, len: usize) callconv(.c) void {
-        const self: *App = @ptrCast(@alignCast(ctx.?));
-        if (self.context_menu.is_open) return;
-        if (utf8 == null or len == 0) return;
-        const slice = utf8[0..len];
-
-        if (self.sidebar_inline_kind != .none) {
-            self.inlineInsertText(slice);
-            return;
-        }
-
-        if (self.panes.focusedLeaf()) |leaf| {
-            if (leaf.kind == .terminal) {
-                if (leaf.terminal_id) |tid| {
-                    if (self.findTerminal(tid)) |term| term.sendBytes(slice);
-                }
-                return;
-            }
-        }
-
-        const doc = self.activeEditorDoc() orelse return;
-        const prev_rev = doc.table.revision;
-        doc.typeText(self.gpa, slice, platform.tickMs()) catch return;
-        if (doc.table.revision != prev_rev) self.markDocChanged(doc);
-        self.scheduleCompletion(doc, slice);
-        if (self.lsp_enabled and slice.len == 1 and doc.cursors.items.items.len == 1) {
-            const ch = slice[0];
-            if (ch == ')') {
-                self.lsp.dismissSignatureHelp();
-            } else if (self.lsp.isSignatureTrigger(doc, ch) or (self.lsp.sig_help != null and ch != ' ' and ch != '\t')) {
-                self.lsp.requestSignatureHelp(self.gpa, doc, self.tree.root_path, slice, self.lsp.sig_help != null);
-            }
-        }
-        self.updateWindowTitle();
-        if (self.panes.focusedLeaf()) |l| self.ensureCaretVisible(doc, l);
-        self.resetCursorBlink();
-        platform.c.sweep_window_invalidate();
-    }
-
-    fn onPaste(ctx: ?*anyopaque, utf8: [*c]const u8, len: usize) callconv(.c) void {
-        const self: *App = @ptrCast(@alignCast(ctx.?));
-        if (utf8 == null or len == 0) return;
-        const slice = utf8[0..len];
-        self.dismissCompletion();
-        self.lsp.dismissSignatureHelp();
-        self.clearHover();
-
-        if (self.sidebar_inline_kind != .none) {
-            self.inlineInsertText(slice);
-            return;
-        }
-
-        if (self.panes.focusedLeaf()) |leaf| {
-            if (leaf.kind == .terminal) {
-                if (leaf.terminal_id) |tid| {
-                    if (self.findTerminal(tid)) |term| term.sendBytes(slice);
-                }
-                return;
-            }
-        }
-
-        const doc = self.activeEditorDoc() orelse return;
-        doc.pasteText(self.gpa, slice, platform.tickMs()) catch return;
-        self.markDocChanged(doc);
-        self.updateWindowTitle();
-        if (self.panes.focusedLeaf()) |l| self.ensureCaretVisible(doc, l);
-        self.resetCursorBlink();
-        platform.c.sweep_window_invalidate();
-    }
-
-    fn onScroll(ctx: ?*anyopaque, delta_y: i32, delta_x: i32, x: f32, y: f32, mods: u32) callconv(.c) void {
-        const self: *App = @ptrCast(@alignCast(ctx.?));
-        self.dismissTabPath();
-        if (self.completion_popup) |popup| {
-            if (delta_y != 0 and popup.bounds.contains(x, y)) {
-                const steps: usize = @max(1, @abs(@divTrunc(delta_y, 120))) * 3;
-                const max_first = self.lsp.items.items.len - popup.count;
-                self.completion_first = if (delta_y < 0) @min(max_first, self.completion_first + steps) else self.completion_first -| steps;
-                self.lsp.selected = std.math.clamp(self.lsp.selected, self.completion_first, self.completion_first + popup.count - 1);
-                self.completion_hover = null;
-                self.completion_pressed = null;
-                platform.c.sweep_window_invalidate();
-                return;
-            }
-        }
-        self.dismissCompletion();
-        self.context_menu.close();
-        const now = platform.tickMs();
-        const notches = @as(f32, @floatFromInt(delta_y)) / 120.0;
-
-        if (y >= 0 and y < self.settings.metrics().titlebar_height) {
-            const step: isize = if (delta_y != 0)
-                (if (delta_y < 0) @as(isize, 1) else -1)
-            else if (delta_x != 0)
-                (if (delta_x > 0) @as(isize, 1) else -1)
-            else
-                0;
-            self.updateTabLayout();
-            if (step != 0 and self.tab_bar.scrollBy(step)) {
-                platform.c.sweep_window_invalidate();
-            }
-            return;
-        }
-
-        if (self.settings.show_sidebar and self.sidebarRect().contains(x, y)) {
-            self.setScrollForTarget(.sidebar_v, -notches * 48.0, .wheel);
-            self.scrollbars.notifyScroll(now);
-            platform.c.sweep_window_request_animation_frame();
-            platform.c.sweep_window_invalidate();
-            return;
-        }
-
-        if (self.panes.hitTestPane(x, y)) |pid| {
-            if (self.panes.findLeaf(pid)) |leaf| {
-                if (leaf.kind == .terminal) {
-                    if (leaf.terminal_id) |tid| {
-                        if (self.findTerminal(tid)) |term| {
-                            if (term.scrollWheel(delta_y)) platform.c.sweep_window_invalidate();
-                        }
-                    }
-                    return;
-                }
-                if (self.docForLeaf(leaf) == null) return;
-                if (delta_x != 0 or (mods & platform.c.SWEEP_MOD_SHIFT) != 0) {
-                    const dx = if (delta_x != 0)
-                        (@as(f32, @floatFromInt(delta_x)) / 120.0) * self.ed_cell_w * 4.0
-                    else
-                        -notches * self.ed_cell_w * 4.0;
-                    self.setScrollForTarget(.{ .editor_h = pid }, dx, .wheel);
-                } else {
-                    self.setScrollForTarget(.{ .editor_v = pid }, -notches * self.ed_cell_h * 3.5, .wheel);
-                }
-                self.scrollbars.notifyScroll(now);
-                platform.c.sweep_window_request_animation_frame();
-                platform.c.sweep_window_invalidate();
-            }
-        }
-    }
-
-    fn editorOffsetAt(self: *const App, doc: *const Document, pane: *const PaneSlot, px: f32, py: f32) usize {
-        const m = self.settings.metrics();
-        const header_h: f32 = if (self.multiplePanesVisible()) m.pane_header_height else 0;
-        const total_lines = doc.table.lineCount();
-        const digits: f32 = @floatFromInt(digitCount(total_lines));
-        const gutter_w: f32 = if (self.settings.show_line_numbers)
-            @max(36.0, digits * self.ed_cell_w + m.gutter_padding * 1.5)
-        else
-            0.0;
-        const code_x = pane.bounds.x + gutter_w + m.code_padding_left;
-        const rel_y = @max(0.0, py - (pane.bounds.y + header_h + 4.0) + doc.scroll_y);
-        const line_idx = @min(@as(usize, @intFromFloat(@floor(rel_y / self.ed_cell_h))), total_lines - 1);
-        const rel_x = @max(0.0, px - code_x + doc.scroll_x);
-        const vis_col: usize = @intFromFloat(@round(rel_x / self.ed_cell_w));
-        const lr = doc.table.lineRange(line_idx);
-        const line_len = lr.end - lr.start;
-        if (line_len == 0) return lr.start;
-        var stack_buf: [4096]u8 = undefined;
-        const copy_len = @min(line_len, stack_buf.len);
-        _ = doc.table.copyRange(lr.start, lr.start + copy_len, stack_buf[0..copy_len]);
-        return lr.start + visual_col.byteOffsetAtVisualCol(stack_buf[0..copy_len], vis_col, doc.tab_size);
-    }
-
-    fn sidebarVisibleRowAt(self: *const App, y: f32) ?usize {
-        const m = self.settings.metrics();
-        const rel_y = y - (m.titlebar_height + 34.0) + self.sidebar_scroll;
-        if (rel_y < 0) return null;
-        const raw_row: usize = @intFromFloat(@floor(rel_y / 24.0));
-        const inserting = (self.sidebar_inline_kind == .new_file or self.sidebar_inline_kind == .new_folder);
-        if (inserting) {
-            if (raw_row == self.sidebar_inline_insert_vis_idx) return null;
-            return if (raw_row > self.sidebar_inline_insert_vis_idx) raw_row - 1 else raw_row;
-        }
-        return raw_row;
-    }
-
-    fn hitSidebarAction(self: *const App, x: f32, y: f32) ?SidebarActionHit {
-        const m = self.settings.metrics();
-        const sb_w = self.effectiveSidebarWidth();
-        if (sb_w <= 10.0 or !self.sidebarRect().contains(x, y)) return null;
-        if (self.tree.root_path == null) {
-            if (y >= m.titlebar_height + 16.0 and y <= m.titlebar_height + 44.0) {
-                return .{ .kind = .open_folder };
-            }
-            return null;
-        }
-        if (y < m.titlebar_height + 32.0) {
-            if (y < m.titlebar_height + 6.0 or y >= m.titlebar_height + 26.0) return null;
-            for (sidebar_header_actions, 0..) |kind, i| {
-                const hx = render_sidebar.headerActionX(sb_w, @intCast(i));
-                if (x >= hx and x < hx + 20.0) return .{ .kind = kind };
-            }
-            return null;
-        }
-        const vis_i = self.sidebarVisibleRowAt(y) orelse return null;
-        if (vis_i >= self.tree.visible_indices.items.len) return null;
-        const node_idx = self.tree.visible_indices.items[vis_i];
-        const node = self.tree.nodes.items[node_idx];
-        const allow_row_actions = (self.hovered_sidebar_row == vis_i) or
-            (if (self.pressed_sidebar_btn) |p| p.node_idx == node_idx else false);
-        if (!allow_row_actions) return null;
-        const full_w = @max(m.sidebar_width, 140.0);
-        const slide_x = sb_w - full_w;
-        const rx_del = slide_x + full_w - 26.0;
-        const rx_ren = rx_del - 20.0;
-        const rx_new = rx_ren - 20.0;
-        if (x >= rx_del and x < rx_del + 18.0) return .{ .kind = .row_delete, .node_idx = node_idx };
-        if (x >= rx_ren and x < rx_ren + 18.0) return .{ .kind = .row_rename, .node_idx = node_idx };
-        if (node.is_dir and x >= rx_new and x < rx_new + 18.0) return .{ .kind = .row_new_file, .node_idx = node_idx };
-        return null;
-    }
-
-    fn finishSidebarClick(self: *App, x: f32, y: f32) void {
-        const pressed = self.pressed_sidebar_btn orelse return;
-        const over = self.hitSidebarAction(x, y);
-        self.clearPointerPress();
-        const hit = over orelse return;
-        if (!std.meta.eql(hit, pressed)) return;
-        switch (hit.kind) {
-            .open_folder => self.executeCommand(.open_folder),
-            .header_new_file => self.beginSidebarNewFile(.{ .selection = self.selected_sidebar_node }),
-            .header_new_folder => self.beginSidebarNewFolder(.{ .selection = self.selected_sidebar_node }),
-            .header_refresh => self.requestWorkspaceRefresh(true),
-            .header_close_folder => self.closeFolder(),
-            .row_delete => if (hit.node_idx) |idx| {
-                if (idx < self.tree.nodes.items.len) {
-                    const node = self.tree.nodes.items[idx];
-                    self.beginSidebarDelete(node.full_path, node.is_dir);
-                }
-            },
-            .row_rename => if (hit.node_idx) |idx| {
-                if (idx < self.tree.nodes.items.len) {
-                    self.beginSidebarInlineRename(idx);
-                }
-            },
-            .row_new_file => if (hit.node_idx) |idx| {
-                if (idx < self.tree.nodes.items.len and self.tree.nodes.items[idx].is_dir) {
-                    self.beginSidebarNewFile(.{ .node = idx });
-                }
-            },
-        }
-    }
-
-    fn finishMiddleTabClick(self: *App, x: f32, y: f32) void {
-        const close_id = self.middle_pressed_tab_doc orelse return;
-        self.middle_pressed_tab_doc = null;
-        const m = self.settings.metrics();
-        if (y >= m.titlebar_height) return;
-        self.updateTabLayout();
-        switch (self.tab_bar.hitTest(x, y)) {
-            .tab, .close => |idx| {
-                const id = self.docs.items[idx].id;
-                if (id == close_id) self.closeDocById(id, false) catch {};
-            },
-            else => {},
-        }
-    }
-
-    fn clearPointerPress(self: *App) void {
-        self.dragging_divider_id = null;
-        self.dragging_sidebar_edge = false;
-        self.selecting_editor = false;
-        self.pressed_sidebar_btn = null;
-        self.middle_pressed_tab_doc = null;
-        self.terminal_link_press = null;
-        if (self.terminal_press != null) {
-            self.terminal_press = null;
-            platform.c.sweep_window_invalidate();
-        }
-        if (self.scrollbars.dragging != .none) {
-            self.scrollbars.dragging = .none;
-            platform.c.sweep_window_request_animation_frame();
-            platform.c.sweep_window_invalidate();
-        }
-        if (self.tab_bar.clearPress()) {
-            platform.c.sweep_window_invalidate();
-        }
-    }
-
-    fn onCancelInput(ctx: ?*anyopaque) callconv(.c) void {
-        const self: *App = @ptrCast(@alignCast(ctx.?));
-        defer self.resumeWorkspaceIndex();
-        self.editor_chord_deadline = null;
-        self.column_selection = null;
-        self.dismissCompletion();
-        self.clearPointerPress();
-        self.context_menu.close();
-        self.setTerminalHover(null);
-        self.clearTerminalLinkHover();
-        self.dismissTabPath();
-        if (self.tab_bar.setHover(.none)) platform.c.sweep_window_invalidate();
-    }
-
-    fn openFocusedContextMenu(self: *App) void {
-        const m = self.settings.metrics();
-        if (self.sidebar_focused and self.tree.root_path != null) {
-            const node = self.selected_sidebar_node;
-            const anchor = m.titlebar_height + 34;
-            if (node) |idx| {
-                if (idx < self.tree.nodes.items.len) {
-                    const row = std.mem.indexOfScalar(usize, self.tree.visible_indices.items, idx);
-                    const y = if (row) |i| anchor + @as(f32, @floatFromInt(i + 1)) * 24 - self.sidebar_scroll else anchor;
-                    self.openSidebarContextMenu(20, std.math.clamp(y, anchor, @max(anchor, self.client_h - 8)), idx);
-                    return;
-                }
-            }
-            self.openSidebarContextMenu(20, anchor, null);
-            return;
-        }
-        const leaf = self.panes.focusedLeaf() orelse return;
-        if (leaf.kind == .terminal) {
-            self.openTerminalContextMenu(leaf.bounds.x + terminal_pad_x, leaf.bounds.y + terminal_header_h);
-            return;
-        }
-        const doc = self.docForLeaf(leaf) orelse return;
-        const vp = self.editorViewportRect(leaf);
-        const lc = doc.table.offsetToLineCol(doc.cursors.primarySelection().head);
-        const lr = doc.table.lineRange(lc.line);
-        const plen = @min(doc.cursors.primarySelection().head - lr.start, 4096);
-        var vis_c: usize = plen;
-        if (plen > 0) {
-            self.line_buf.resize(self.gpa, plen) catch {};
-            if (self.line_buf.items.len >= plen) {
-                _ = doc.table.copyRange(lr.start, lr.start + plen, self.line_buf.items[0..plen]);
-                vis_c = visual_col.visualColAtByte(self.line_buf.items[0..plen], plen, doc.tab_size);
-            }
-        }
-        const code_x = vp.x + self.gutterWidth(doc) + m.code_padding_left;
-        const x = code_x + @as(f32, @floatFromInt(vis_c)) * self.ed_cell_w - doc.scroll_x;
-        const y = vp.y + 4 + @as(f32, @floatFromInt(lc.line + 1)) * self.ed_cell_h - doc.scroll_y;
-        self.openEditorContextMenu(
-            std.math.clamp(x, code_x, @max(code_x, vp.x + vp.width - 8)),
-            std.math.clamp(y, vp.y + 4, @max(vp.y + 4, vp.y + vp.height - 8)),
-        );
-    }
-
-    fn finishTitlebarClick(self: *App, x: f32, y: f32) void {
-        const pressed = self.tab_bar.pressed;
-        if (pressed == .none) return;
-        self.updateTabLayout();
-        const over = self.tab_bar.hitTest(x, y);
-        const close_id = self.tab_bar.pressed_doc;
-        self.clearPointerPress();
-        if (!std.meta.eql(over, pressed)) return;
-        switch (over) {
-            .close => |idx| {
-                const id = self.docs.items[idx].id;
-                if (close_id == id) self.closeDocById(id, false) catch {};
-            },
-            else => {},
-        }
-    }
-
-    fn openPointerContextMenu(self: *App, x: f32, y: f32) void {
-        const m = self.settings.metrics();
-        if (y < m.titlebar_height) {
-            self.updateTabLayout();
-            switch (self.tab_bar.hitTest(x, y)) {
-                .tab, .close => |idx| self.openTabContextMenu(x, y, self.docs.items[idx].id),
-                else => {},
-            }
-            return;
-        }
-        if (self.effectiveSidebarWidth() > 10 and self.sidebarRect().contains(x, y) and self.tree.root_path != null) {
-            const was_inserting = (self.sidebar_inline_kind == .new_file or self.sidebar_inline_kind == .new_folder);
-            const ins_vis = self.sidebar_inline_insert_vis_idx;
-            if (self.sidebar_inline_kind != .none) self.cancelSidebarInline();
-            self.sidebar_focused = true;
-            const row_y = y - (m.titlebar_height + 34) + self.sidebar_scroll;
-            if (y >= m.titlebar_height + 34 and row_y >= 0) {
-                const raw_row: usize = @intFromFloat(@floor(row_y / 24));
-                const vis_row_opt: ?usize = if (was_inserting) blk: {
-                    if (raw_row == ins_vis) break :blk null;
-                    break :blk if (raw_row > ins_vis) raw_row - 1 else raw_row;
-                } else raw_row;
-                if (vis_row_opt) |row| {
-                    if (row < self.tree.visible_indices.items.len) {
-                        const idx = self.tree.visible_indices.items[row];
-                        self.selected_sidebar_node = idx;
-                        self.openSidebarContextMenu(x, y, idx);
-                        return;
-                    }
-                }
-            }
-            self.selected_sidebar_node = null;
-            self.openSidebarContextMenu(x, y, null);
-            return;
-        }
-        const id = self.panes.hitTestPane(x, y) orelse return;
-        const leaf = self.panes.findLeaf(id) orelse return;
-        self.sidebar_focused = false;
-        self.panes.focused_pane_id = id;
-        if (leaf.kind == .terminal) {
-            self.openTerminalContextMenu(x, y);
-        } else if (self.docForLeaf(leaf)) |doc| {
-            if (self.editorViewportRect(leaf).contains(x, y)) {
-                const offset = self.editorOffsetAt(doc, leaf, x, y);
-                for (doc.cursors.items.items) |selection| {
-                    if (offset >= selection.start() and offset < selection.end()) break;
-                } else {
-                    doc.cursors.setSingle(self.gpa, Selection.caret(offset)) catch {};
-                    self.resetCursorBlink();
-                }
-            }
-            self.updateWindowTitle();
-            self.openEditorContextMenu(x, y);
-        }
-    }
-
-    fn onMouseButton(ctx: ?*anyopaque, btn: u32, down: bool, clicks: u32, x: f32, y: f32, mods: u32) callconv(.c) void {
-        const self: *App = @ptrCast(@alignCast(ctx.?));
-        defer self.resumeWorkspaceIndex();
-        if (down) self.dismissTabPath();
-        if (btn == 0) {
-            if (!down and self.completion_pressed != null) {
-                const pressed = self.completion_pressed.?;
-                self.completion_pressed = null;
-                if (self.completion_popup) |popup| {
-                    if (popup.rowAt(x, y)) |row| {
-                        if (popup.first + row == pressed) {
-                            if (self.completionEditor()) |doc| {
-                                self.lsp.selected = pressed;
-                                self.acceptCompletion(doc);
-                            }
-                        }
-                    }
-                }
-                platform.c.sweep_window_invalidate();
-                return;
-            }
-            if (down) {
-                if (self.completion_popup) |popup| {
-                    if (popup.bounds.contains(x, y)) {
-                        if (popup.rowAt(x, y)) |row| {
-                            const idx = popup.first + row;
-                            self.completion_pressed = idx;
-                            if (self.lsp.selected != idx) {
-                                self.lsp.selected = idx;
-                                self.lsp.resolveSelected(self.gpa);
-                            }
-                        } else {
-                            self.completion_pressed = null;
-                        }
-                        platform.c.sweep_window_invalidate();
-                        return;
-                    }
-                    if (popup.containsAny(x, y)) return;
-                }
-            }
-        }
-        if (down) {
-            self.dismissCompletion();
-            self.clearHover();
-        }
-        const m = self.settings.metrics();
-
-        if (btn == 1) {
-            if (!down and !self.context_menu.contains(x, y)) {
-                self.context_menu.close();
-                self.openPointerContextMenu(x, y);
-            }
-            return;
-        }
-        if (self.context_menu.is_open) {
-            if (down) {
-                if (self.context_menu.contains(x, y)) {
-                    self.context_menu.handleMouseDown(btn, x, y);
-                } else {
-                    self.context_menu.close();
-                }
-            } else if (self.context_menu.handleMouseUp(btn, x, y)) |act| {
-                self.executeContextMenuAction(act);
-            }
-            return;
-        }
-        if (!down) {
-            if (btn == 0) {
-                if (self.terminal_link_press) |pressed| {
-                    self.clearPointerPress();
-                    const pane = if (self.panes.hitTestPane(x, y)) |id| self.panes.findLeaf(id) else null;
-                    const over = self.updateTerminalLinkHover(pane, x, y);
-                    if (std.meta.eql(over, @as(?TerminalLinkHit, pressed))) {
-                        if (!platform.c.sweep_open_web_url(&self.terminal_link_uri, pressed.link.uri_len)) {
-                            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Could not open link", "Check your default browser.");
-                        }
-                    }
-                    platform.c.sweep_window_invalidate();
-                    return;
-                }
-                if (self.terminal_press) |pressed| {
-                    self.clearPointerPress();
-                    if (std.meta.eql(self.hitTerminalButton(x, y), @as(?TerminalButtonHit, pressed))) {
-                        switch (pressed.button) {
-                            .profiles => {
-                                self.panes.focused_pane_id = pressed.pane_id;
-                                self.openShellMenu(false);
-                            },
-                            .kill => {
-                                self.setTerminalHover(null);
-                                self.killTerminalPane(pressed.pane_id);
-                            },
-                            .close => {
-                                self.setTerminalHover(null);
-                                self.hideTerminalPane(pressed.pane_id);
-                            },
-                        }
-                    }
-                    return;
-                }
-                self.finishTitlebarClick(x, y);
-                self.finishSidebarClick(x, y);
-                self.clearPointerPress();
-            } else if (btn == 2) {
-                self.finishMiddleTabClick(x, y);
-            }
-            return;
-        }
-
-        // Middle-click tab closes on release
-        if (btn == 2 and y < m.titlebar_height) {
-            self.updateTabLayout();
-            switch (self.tab_bar.hitTest(x, y)) {
-                .tab, .close => |idx| self.middle_pressed_tab_doc = self.docs.items[idx].id,
-                else => self.middle_pressed_tab_doc = null,
-            }
-            return;
-        }
-
-        if (btn != 0) return;
-
-        // Clicking outside an active inline input box commits non-empty input or cancels empty input
-        if (self.sidebar_inline_kind != .none) {
-            var keep_inline = false;
-            if (self.sidebarRect().contains(x, y) and y >= m.titlebar_height + 34.0) {
-                const rel_y_check = y - (m.titlebar_height + 34.0) + self.sidebar_scroll;
-                if (rel_y_check >= 0) {
-                    const vis_row: usize = @intFromFloat(@floor(rel_y_check / 24.0));
-                    if (self.sidebar_inline_kind == .rename) {
-                        if (self.sidebar_inline_target_node) |tn| {
-                            if (vis_row < self.tree.visible_indices.items.len and self.tree.visible_indices.items[vis_row] == tn) {
-                                keep_inline = true;
-                            }
-                        }
-                    } else if (vis_row == self.sidebar_inline_insert_vis_idx) {
-                        keep_inline = true;
-                    }
-                }
-            }
-            if (keep_inline) return;
-            self.commitSidebarInline();
-        }
-
-        // Titlebar hits
-        if (y < m.titlebar_height) {
-            self.sidebar_focused = false;
-            self.updateTabLayout();
-            const hit = self.tab_bar.hitTest(x, y);
-            switch (hit) {
-                .tab => |idx| {
-                    self.tab_bar.beginDrag(self.docs.items[idx].id, idx, x);
-                    self.selectTab(idx);
-                },
-                .close => |idx| {
-                    self.tab_bar.pressed = hit;
-                    self.tab_bar.pressed_doc = self.docs.items[idx].id;
-                    _ = self.tab_bar.setHover(hit);
-                    platform.c.sweep_window_invalidate();
-                },
-                .none => {},
-            }
-            return;
-        }
-
-        // Scrollbar thumb / track hit-testing (before sidebar rows or editor selection)
-        if (self.scrollbarHitAt(x, y)) |sb| {
-            self.beginScrollbarInteraction(sb);
-            return;
-        }
-
-        // Sidebar edge drag
-        const sb_w = self.effectiveSidebarWidth();
-        if (self.settings.show_sidebar and sb_w > 10.0 and @abs(x - sb_w) <= 4.0) {
-            self.dragging_sidebar_edge = true;
-            return;
-        }
-
-        // Sidebar clicks (header actions, Open Folder CTA, inline row actions, tree selection)
-        if (sb_w > 10.0 and self.sidebarRect().contains(x, y)) {
-            self.sidebar_focused = true;
-            if (self.hitSidebarAction(x, y)) |hit| {
-                self.pressed_sidebar_btn = hit;
-                if (hit.node_idx) |idx| self.selected_sidebar_node = idx;
-                platform.c.sweep_window_invalidate();
-                return;
-            }
-            if (self.tree.root_path == null) return;
-
-            if (self.sidebarVisibleRowAt(y)) |vis_i| {
-                if (vis_i < self.tree.visible_indices.items.len) {
-                    const node_idx = self.tree.visible_indices.items[vis_i];
-                    const node = self.tree.nodes.items[node_idx];
-                    self.selected_sidebar_node = node_idx;
-
-                    if (node.is_dir) {
-                        self.last_toggled_dir_idx = node_idx;
-                        self.dir_expand_start_ms = platform.timeMs();
-                        self.tree.toggleDir(self.gpa, node_idx) catch {};
-                        if (platform.c.sweep_animations_enabled()) {
-                            platform.c.sweep_window_request_animation_frame();
-                        }
-                        platform.c.sweep_window_invalidate();
-                    } else {
-                        self.openFile(node.full_path) catch {};
-                    }
-                } else {
-                    self.selected_sidebar_node = null;
-                    platform.c.sweep_window_invalidate();
-                }
-            } else {
-                self.selected_sidebar_node = null;
-                platform.c.sweep_window_invalidate();
-            }
-            return;
-        }
-
-        self.sidebar_focused = false;
-        self.editor_chord_deadline = null;
-        self.column_selection = null;
-        if (self.hitTerminalButton(x, y)) |hit| {
-            self.terminal_press = hit;
-            self.terminal_hover = hit;
-            platform.c.sweep_window_invalidate();
-            return;
-        }
-
-        // Divider drag
-        if (self.panes.hitTestDivider(x, y, 4.0)) |bid| {
-            self.dragging_divider_id = bid;
-            return;
-        }
-
-        // Pane click
-        if (self.panes.hitTestPane(x, y)) |pid| {
-            self.panes.focused_pane_id = pid;
-            self.scheduleSession();
-            const leaf = self.panes.findLeaf(pid) orelse return;
-            if (leaf.kind == .terminal and clicks == 1) {
-                self.terminal_link_press = self.updateTerminalLinkHover(leaf, x, y);
-            }
-            if (leaf.kind == .editor) {
-                const doc = (if (leaf.active_doc_id) |id| self.findDoc(id) else null) orelse self.activeEditorDoc() orelse return;
-                const off = self.editorOffsetAt(doc, leaf, x, y);
-                self.rememberCursor(doc);
-                if (clicks >= 3) {
-                    const line_idx = doc.table.offsetToLineCol(off).line;
-                    doc.cursors.selectLineAt(self.gpa, &doc.table, line_idx) catch {};
-                } else if (clicks == 2) {
-                    doc.cursors.selectWordAt(self.gpa, &doc.table, off) catch {};
-                } else if ((mods & platform.c.SWEEP_MOD_ALT) != 0) {
-                    doc.cursors.addCursor(self.gpa, Selection.caret(off)) catch {};
-                } else if ((mods & platform.c.SWEEP_MOD_CTRL) != 0 and (mods & platform.c.SWEEP_MOD_SHIFT) == 0) {
-                    doc.cursors.setSingle(self.gpa, Selection.caret(off)) catch {};
-                    if (self.lsp_enabled and lsp_mod.supports(doc.path orelse "")) {
-                        self.lsp.requestDefinition(self.gpa, doc, self.tree.root_path, off, true);
-                    }
-                } else if ((mods & platform.c.SWEEP_MOD_SHIFT) != 0) {
-                    const anchor = doc.cursors.primarySelection().anchor;
-                    doc.cursors.setSingle(self.gpa, .{ .anchor = anchor, .head = off }) catch {};
-                } else {
-                    doc.cursors.setSingle(self.gpa, Selection.caret(off)) catch {};
-                    self.selecting_editor = true;
-                }
-                self.resetCursorBlink();
-            }
-            platform.c.sweep_window_invalidate();
-        }
-    }
-
-    fn onMouseMove(ctx: ?*anyopaque, x: f32, y: f32, mods: u32) callconv(.c) u32 {
-        const self: *App = @ptrCast(@alignCast(ctx.?));
-        if (self.completion_popup) |popup| {
-            const hover = if (popup.rowAt(x, y)) |row| popup.first + row else null;
-            if (self.completion_hover != hover) {
-                self.completion_hover = hover;
-                platform.c.sweep_window_invalidate();
-            }
-            if (popup.containsAny(x, y)) {
-                self.clearTerminalLinkHover();
-                return platform.c.SWEEP_CURSOR_ARROW;
-            }
-        }
-        const m = self.settings.metrics();
-
-        if (self.context_menu.handleMouseMove(x, y)) {
-            self.setTerminalHover(null);
-            self.clearTerminalLinkHover();
-            return platform.c.SWEEP_CURSOR_ARROW;
-        }
-
-        if (self.scrollbars.dragging != .none) {
-            if (self.scrollInfoFor(self.scrollbars.dragging)) |info| {
-                const pos = if (info.o == .vertical) y else x;
-                const val = scrollbar_mod.pointerToScroll(info.m, info.o, pos, self.scrollbars.drag_grab_offset);
-                self.setScrollForTarget(self.scrollbars.dragging, val, .absolute);
-                self.scrollbars.notifyScroll(platform.tickMs());
-                platform.c.sweep_window_invalidate();
-            }
-            return platform.c.SWEEP_CURSOR_ARROW;
-        }
-
-        if (self.tab_bar.drag_id != null) {
-            self.updateTabLayout();
-            if (self.tab_bar.dragMove(self.docs.items, x, platform.c.sweep_animations_enabled())) {
-                self.scheduleSession();
-                platform.c.sweep_window_invalidate();
-            }
-            return platform.c.SWEEP_CURSOR_ARROW;
-        }
-
-        if (self.dragging_sidebar_edge) {
-            self.settings.sidebar_width = std.math.clamp(x, 140.0, 480.0);
-            self.sidebar_anim_width = self.settings.sidebar_width;
-            self.sidebar_anim_active = false;
-            self.syncPlatformThemeAndMetrics();
-            self.layoutWorkspace();
-            platform.c.sweep_window_invalidate();
-            return platform.c.SWEEP_CURSOR_SIZE_WE;
-        }
-
-        if (self.dragging_divider_id) |bid| {
-            if (self.panes.findBranch(bid)) |branch| {
-                const wr = self.workspaceRect();
-                switch (branch.kind.branch.axis) {
-                    .horizontal => branch.kind.branch.ratio = std.math.clamp((x - wr.x) / @max(wr.width, 1.0), 0.15, 0.85),
-                    .vertical => branch.kind.branch.ratio = std.math.clamp((y - wr.y) / @max(wr.height, 1.0), 0.15, 0.85),
-                }
-                self.scheduleSession();
-                self.layoutWorkspace();
-                platform.c.sweep_window_invalidate();
-                return if (branch.kind.branch.axis == .horizontal) platform.c.SWEEP_CURSOR_SIZE_WE else platform.c.SWEEP_CURSOR_SIZE_NS;
-            }
-        }
-
-        if (self.selecting_editor) {
-            if (self.panes.focusedLeaf()) |leaf| {
-                if (leaf.kind == .editor) {
-                    const doc = (if (leaf.active_doc_id) |id| self.findDoc(id) else null) orelse self.activeEditorDoc() orelse return platform.c.SWEEP_CURSOR_IBEAM;
-                    const off = self.editorOffsetAt(doc, leaf, x, y);
-                    const anchor = doc.cursors.primarySelection().anchor;
-                    doc.cursors.setSingle(self.gpa, .{ .anchor = anchor, .head = off }) catch {};
-                    platform.c.sweep_window_invalidate();
-                }
-            }
-            return platform.c.SWEEP_CURSOR_IBEAM;
-        }
-
-        // Hover updates (tabs, scrollbars, sidebar header/rows & inline row actions)
-        var tab_hit: tab_bar_mod.Hit = .none;
-        if (y >= 0 and y < m.titlebar_height) {
-            self.updateTabLayout();
-            tab_hit = self.tab_bar.hitTest(x, y);
-        }
-
-        var new_sb_row: ?usize = null;
-        var new_sb_action: ?SidebarActionKind = null;
-        const sb_w = self.effectiveSidebarWidth();
-        if (sb_w > 10.0 and self.sidebarRect().contains(x, y)) {
-            const full_w = @max(m.sidebar_width, 140.0);
-            const slide_x = sb_w - full_w;
-            if (self.tree.root_path == null) {
-                if (y >= m.titlebar_height + 16.0 and y <= m.titlebar_height + 44.0) {
-                    new_sb_action = .open_folder;
-                }
-            } else if (y < m.titlebar_height + 32.0) {
-                if (self.hitSidebarAction(x, y)) |hit| new_sb_action = hit.kind;
-            } else {
-                const rel_y = y - (m.titlebar_height + 34.0) + self.sidebar_scroll;
-                if (rel_y >= 0) {
-                    const raw_row: usize = @intFromFloat(@floor(rel_y / 24.0));
-                    const inserting = (self.sidebar_inline_kind == .new_file or self.sidebar_inline_kind == .new_folder);
-                    const vis_i_opt: ?usize = if (inserting) blk: {
-                        if (raw_row == self.sidebar_inline_insert_vis_idx) break :blk null;
-                        break :blk if (raw_row > self.sidebar_inline_insert_vis_idx) raw_row - 1 else raw_row;
-                    } else raw_row;
-                    if (vis_i_opt) |vis_i| {
-                        if (vis_i < self.tree.visible_indices.items.len) {
-                            new_sb_row = vis_i;
-                            const node = self.tree.nodes.items[self.tree.visible_indices.items[vis_i]];
-                            const rx_del = slide_x + full_w - 26.0;
-                            const rx_ren = rx_del - 20.0;
-                            const rx_new = rx_ren - 20.0;
-                            if (x >= rx_del and x < rx_del + 18.0) new_sb_action = .row_delete else if (x >= rx_ren and x < rx_ren + 18.0) new_sb_action = .row_rename else if (node.is_dir and x >= rx_new and x < rx_new + 18.0) new_sb_action = .row_new_file;
-                        }
-                    }
-                }
-            }
-        }
-
-        var hover_dirty = false;
-        if (self.tab_bar.setHover(tab_hit)) hover_dirty = true;
-        if (self.tab_bar.updatePathHover(self.docs.items, tab_hit, platform.tickMs())) {
-            self.rescheduleLspWake();
-            if (self.tab_bar.path_visible != null) {
-                if (!platform.c.sweep_animations_enabled()) _ = self.tab_bar.tickPath(0, false);
-                platform.c.sweep_window_request_animation_frame();
-                hover_dirty = true;
-            }
-        }
-        const sb_target = if (self.scrollbarHitAt(x, y)) |sb| sb.target else scrollbar_mod.Target.none;
-        if (self.scrollbars.setHovered(sb_target, platform.tickMs())) {
-            hover_dirty = true;
-            platform.c.sweep_window_request_animation_frame();
-        }
-        if (new_sb_row != self.hovered_sidebar_row) {
-            self.hovered_sidebar_row = new_sb_row;
-            self.sidebar_hover_alpha = if (new_sb_row != null and platform.c.sweep_animations_enabled()) 0.25 else if (new_sb_row != null) 1.0 else 0.0;
-            if (new_sb_row != null and platform.c.sweep_animations_enabled()) {
-                platform.c.sweep_window_request_animation_frame();
-            }
-            hover_dirty = true;
-        }
-        if (new_sb_action != self.hovered_sidebar_action) {
-            self.hovered_sidebar_action = new_sb_action;
-            hover_dirty = true;
-        }
-        if (hover_dirty) platform.c.sweep_window_invalidate();
-
-        const pane = if (self.panes.hitTestPane(x, y)) |id| self.panes.findLeaf(id) else null;
-        const terminal_hit = if (pane) |leaf| terminalButtonAt(leaf, x, y) else null;
-        self.setTerminalHover(terminal_hit);
-        const over_link = self.updateTerminalLinkHover(if (terminal_hit == null and self.terminal_press == null) pane else null, x, y);
-        if (terminal_hit != null or self.terminal_press != null) return platform.c.SWEEP_CURSOR_ARROW;
-
-        if (sb_target != .none) return platform.c.SWEEP_CURSOR_ARROW;
-
-        if (self.settings.show_sidebar and sb_w > 10.0 and @abs(x - sb_w) <= 4.0 and y >= m.titlebar_height) {
-            return platform.c.SWEEP_CURSOR_SIZE_WE;
-        }
-
-        if (self.panes.hitTestDivider(x, y, 4.0)) |bid| {
-            if (self.panes.findBranch(bid)) |branch| {
-                return if (branch.kind.branch.axis == .horizontal) platform.c.SWEEP_CURSOR_SIZE_WE else platform.c.SWEEP_CURSOR_SIZE_NS;
-            }
-        }
-
-        if (over_link != null) return platform.c.SWEEP_CURSOR_HAND;
-
-        if (pane) |leaf| {
-            if (leaf.kind == .editor and y >= leaf.bounds.y + (if (self.multiplePanesVisible()) m.pane_header_height else 0)) {
-                if (self.lsp_enabled and self.completion_popup == null and (self.active_dialog == .none or self.active_dialog == .find_replace) and !self.selecting_editor) {
-                    if (self.hover_bounds) |hb| {
-                        if (hb.contains(x, y)) return platform.c.SWEEP_CURSOR_ARROW;
-                    }
-                    if (self.docForLeaf(leaf)) |doc| {
-                        const off = self.editorOffsetAt(doc, leaf, x, y);
-                        if ((mods & platform.c.SWEEP_MOD_CTRL) != 0) {
-                            return platform.c.SWEEP_CURSOR_HAND;
-                        }
-                        if (self.hover_dwell_doc_id != doc.id or self.hover_dwell_offset != off) {
-                            const keep_existing = if (self.lsp.hoverFor(doc)) |hi|
-                                (off >= hi.range.start and off <= hi.range.end)
-                            else
-                                false;
-                            if (!keep_existing and self.hover_active_offset != off) {
-                                self.clearHover();
-                                self.hover_dwell_doc_id = doc.id;
-                                self.hover_dwell_offset = off;
-                                self.hover_dwell_deadline = platform.tickMs() + 380;
-                                self.rescheduleLspWake();
-                            }
-                        }
-                    }
-                }
-                return platform.c.SWEEP_CURSOR_IBEAM;
-            }
-        }
-        if (self.hover_dwell_deadline != null or self.hover_active_offset != null or self.lsp.hover_info != null) {
-            self.clearHover();
-            platform.c.sweep_window_invalidate();
-        }
-        return platform.c.SWEEP_CURSOR_ARROW;
-    }
-
-    fn onDropFile(ctx: ?*anyopaque, path_utf8: [*c]const u8, len: usize) callconv(.c) void {
-        onCancelInput(ctx);
-        const self: *App = @ptrCast(@alignCast(ctx.?));
-        if (path_utf8 == null or len == 0) return;
-        const p = path_utf8[0..len];
-        if (platform.c.sweep_path_is_dir(p.ptr, p.len)) {
-            self.openFolder(p, .explicit) catch {};
-        } else {
-            self.openFile(p) catch {};
-        }
     }
 
     fn onPtyOutput(ctx: ?*anyopaque, token: u32, bytes: [*c]const u8, len: usize) callconv(.c) void {
