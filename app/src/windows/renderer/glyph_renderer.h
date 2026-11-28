@@ -34,6 +34,7 @@ private:
     static constexpr UINT maxPages = 256;
     static constexpr UINT maxGlyphs = 4096;
     static constexpr UINT cacheSlots = 8192;
+    static constexpr UINT rasterSize = 512;
 
     struct UploadPage {
         SweepComPtr<ID3D12Resource> resource;
@@ -69,6 +70,7 @@ private:
         float offsetY = 0;
         uint32_t tag = 0;
         uint32_t phase = 0;
+        UINT tile = 0;
         UINT64 hash = 0;
         bool occupied = false;
 
@@ -101,6 +103,7 @@ private:
     UINT pendingOffset = 0;
     UINT pendingQuads = 0;
     float scale = 1.0f;
+    D3D12_RECT textClip = {};
     bool passOpen = false;
     ID3D12Resource* passBuffer = nullptr;
 

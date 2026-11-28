@@ -64,7 +64,7 @@ HRESULT GlyphRenderer::initialize(ID3D12Device* device, ID2D1Factory* d2dFactory
     if (FAILED(hr)) return hr;
     hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&imagingFactory));
     if (FAILED(hr)) return hr;
-    hr = imagingFactory->CreateBitmap(512, 512, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &rasterBitmap);
+    hr = imagingFactory->CreateBitmap(rasterSize, rasterSize, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &rasterBitmap);
     if (FAILED(hr)) return hr;
     const auto props = D2D1::RenderTargetProperties(
         D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -233,6 +233,7 @@ HRESULT GlyphRenderer::beginPass(ID3D12Resource* buffer, D3D12_CPU_DESCRIPTOR_HA
     commands->SetGraphicsRoot32BitConstants(0, 12, constants, 0);
     D3D12_VIEWPORT vp = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f };
     commands->RSSetViewports(1, &vp);
+    textClip = clip;
     commands->RSSetScissorRects(1, &clip);
     commands->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
@@ -258,6 +259,7 @@ HRESULT GlyphRenderer::endPass(ID3D12CommandQueue* queue) {
 HRESULT GlyphRenderer::setClip(D3D12_RECT clip) {
     if (!passOpen) return E_UNEXPECTED;
     flushQuads();
+    textClip = clip;
     commands->RSSetScissorRects(1, &clip);
     return S_OK;
 }
@@ -461,31 +463,45 @@ HRESULT GlyphRenderer::drawText(const FontManager& fonts, IDWriteTextFormat* fmt
     hash ^= (static_cast<UINT64>(wBits) << 32) | hBits;
     hash = (hash ^ ((static_cast<UINT64>(phase) << 16) | keyTag)) * 1099511628211ull;
 
-    UINT slot = static_cast<UINT>(hash % cacheSlots);
-    while (glyphs[slot].occupied) {
-        const auto& c = glyphs[slot];
-        if (c.hash == hash && c.length == len && c.layoutWidth == rasterW && c.layoutHeight == rasterH &&
-            c.tag == keyTag && c.phase == phase && memcmp(c.bytes(), utf8, len) == 0) {
-            break;
+    const auto tileHash = [hash](UINT tile) { return hash ^ (static_cast<UINT64>(tile) * 0x9E3779B97F4A7C15ull); };
+    const auto findTile = [&](UINT tile) {
+        const UINT64 key = tileHash(tile);
+        UINT slot = static_cast<UINT>(key % cacheSlots);
+        while (glyphs[slot].occupied) {
+            const auto& c = glyphs[slot];
+            if (c.hash == key && c.tile == tile && c.length == len && c.layoutWidth == rasterW &&
+                c.layoutHeight == rasterH && c.tag == keyTag && c.phase == phase && memcmp(c.bytes(), utf8, len) == 0) {
+                break;
+            }
+            slot = (slot + 1) % cacheSlots;
         }
-        slot = (slot + 1) % cacheSlots;
-    }
+        return slot;
+    };
+    const auto emit = [&](const Glyph& g) {
+        const Quad q = {
+            { left + g.offsetX, top + g.offsetY, left + g.offsetX + g.width, top + g.offsetY + g.height },
+            { static_cast<float>(g.x) / atlasSize, static_cast<float>(g.y) / atlasSize,
+              static_cast<float>(g.x + g.width) / atlasSize, static_cast<float>(g.y + g.height) / atlasSize },
+            packColor(rgb, alpha),
+            7,
+        };
+        return appendQuad(q);
+    };
+    const UINT single = findTile(0);
+    if (glyphs[single].occupied) return emit(glyphs[single]);
 
-    if (!glyphs[slot].occupied) {
-        D2D1_RECT_F ink = {};
-        SweepComPtr<IDWriteTextLayout> layout;
-        HRESULT hr = fonts.measureText(fmt, utf8, len, ligatures, layoutMaxW, layoutMaxH, ink, layout);
-        if (FAILED(hr)) return hr;
+    D2D1_RECT_F ink = {};
+    SweepComPtr<IDWriteTextLayout> layout;
+    const HRESULT measured = fonts.measureText(fmt, utf8, len, ligatures, layoutMaxW, layoutMaxH, ink, layout);
+    if (FAILED(measured)) return measured;
 
-        const float offsetX = floorf(ink.left * scale + phaseX * 0.25f) - 1.0f;
-        const float offsetY = floorf(ink.top * scale) - 1.0f;
-        const float bw = ceilf(ink.right * scale + phaseX * 0.25f) + 1.0f - offsetX;
-        const float bh = ceilf(ink.bottom * scale) + 1.0f - offsetY;
-        if (bw <= 0.0f || bh <= 0.0f) return S_OK;
-        if (bw > 512.0f || bh > 512.0f) return S_OK;
+    const float inkX = floorf(ink.left * scale + phaseX * 0.25f) - 1.0f;
+    const float inkY = floorf(ink.top * scale) - 1.0f;
+    const float bw = ceilf(ink.right * scale + phaseX * 0.25f) + 1.0f - inkX;
+    const float bh = ceilf(ink.bottom * scale) + 1.0f - inkY;
+    if (bw <= 0.0f || bh <= 0.0f) return S_OK;
 
-        const UINT w = static_cast<UINT>(bw);
-        const UINT h = static_cast<UINT>(bh);
+    const auto drawTile = [&](UINT tile, UINT slot, float offsetX, float offsetY, UINT w, UINT h) -> HRESULT {
         UINT nextX = shelfX, nextY = shelfY, nextH = shelfHeight;
         if (nextX + w + 2 > atlasSize) {
             nextX = 0;
@@ -498,7 +514,7 @@ HRESULT GlyphRenderer::drawText(const FontManager& fonts, IDWriteTextFormat* fmt
             nextX = 0;
             nextY = 0;
             nextH = 0;
-            slot = static_cast<UINT>(hash % cacheSlots);
+            slot = static_cast<UINT>(tileHash(tile) % cacheSlots);
         }
 
         Glyph g;
@@ -512,7 +528,8 @@ HRESULT GlyphRenderer::drawText(const FontManager& fonts, IDWriteTextFormat* fmt
         }
         g.occupied = true;
         g.length = static_cast<UINT>(len);
-        g.hash = hash;
+        g.hash = tileHash(tile);
+        g.tile = tile;
         g.width = w;
         g.height = h;
         g.x = nextX + 1;
@@ -535,7 +552,7 @@ HRESULT GlyphRenderer::drawText(const FontManager& fonts, IDWriteTextFormat* fmt
             D2D1_DRAW_TEXT_OPTIONS_NO_SNAP
         );
         rasterTarget->PopAxisAlignedClip();
-        hr = rasterTarget->EndDraw();
+        HRESULT hr = rasterTarget->EndDraw();
         if (SUCCEEDED(hr)) hr = uploadGlyph(g);
         if (FAILED(hr)) {
             if (g.text) HeapFree(GetProcessHeap(), 0, g.text);
@@ -548,17 +565,29 @@ HRESULT GlyphRenderer::drawText(const FontManager& fonts, IDWriteTextFormat* fmt
         shelfHeight = nextH > h + 2 ? nextH : h + 2;
         glyphCount++;
         keyBytes += static_cast<UINT>(len);
-    }
-
-    const auto& g = glyphs[slot];
-    Quad q = {
-        { left + g.offsetX, top + g.offsetY, left + g.offsetX + g.width, top + g.offsetY + g.height },
-        { static_cast<float>(g.x) / atlasSize, static_cast<float>(g.y) / atlasSize,
-          static_cast<float>(g.x + g.width) / atlasSize, static_cast<float>(g.y + g.height) / atlasSize },
-        packColor(rgb, alpha),
-        7,
+        return emit(glyphs[slot]);
     };
-    return appendQuad(q);
+
+    const UINT width = static_cast<UINT>(bw);
+    const UINT height = static_cast<UINT>(bh);
+    if (width <= rasterSize && height <= rasterSize) return drawTile(0, single, inkX, inkY, width, height);
+
+    // Rasterize the same shaped layout in tiles so ligatures and combining marks survive tile edges.
+    UINT tile = 1;
+    for (UINT dy = 0; dy < height; dy += rasterSize) {
+        const float ty = inkY + dy;
+        const UINT h = height - dy < rasterSize ? height - dy : rasterSize;
+        for (UINT dx = 0; dx < width; dx += rasterSize, ++tile) {
+            const float tx = inkX + dx;
+            const UINT w = width - dx < rasterSize ? width - dx : rasterSize;
+            if (left + tx + w <= textClip.left || left + tx >= textClip.right ||
+                top + ty + h <= textClip.top || top + ty >= textClip.bottom) continue;
+            const UINT slot = findTile(tile);
+            const HRESULT hr = glyphs[slot].occupied ? emit(glyphs[slot]) : drawTile(tile, slot, tx, ty, w, h);
+            if (FAILED(hr)) return hr;
+        }
+    }
+    return S_OK;
 }
 
 void GlyphRenderer::clearGlyphCache() {
