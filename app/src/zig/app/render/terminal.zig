@@ -3,7 +3,7 @@ const platform = @import("../../windows/platform.zig");
 const theme = @import("../../workspace/theme.zig");
 const settings_mod = @import("../../workspace/settings.zig");
 const pane_tree = @import("../../workspace/pane_tree.zig");
-const app_mod = @import("../application.zig");
+const app_mod = @import("../state.zig");
 
 const App = app_mod.App;
 const PaneSlot = pane_tree.PaneSlot;

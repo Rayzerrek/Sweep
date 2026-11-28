@@ -6,7 +6,13 @@ const theme = @import("../../workspace/theme.zig");
 const commands = @import("../../workspace/commands.zig");
 const file_tree = @import("../../workspace/file_tree.zig");
 const format_save = @import("../format_save.zig");
-const app_mod = @import("../application.zig");
+const app_mod = @import("../state.zig");
+const lifecycle_save = @import("../lifecycle/save.zig");
+const lifecycle_terminal = @import("../lifecycle/terminal.zig");
+const lifecycle_workspace = @import("../lifecycle/workspace.zig");
+const ui_commands = @import("commands.zig");
+const ui_layout = @import("layout.zig");
+const ui_lsp = @import("lsp_bridge.zig");
 const input_pointer = @import("../input/pointer.zig");
 
 const App = app_mod.App;
@@ -35,25 +41,6 @@ pub fn makeUserSettingsStruct(app: *const App) platform.UserSettings {
     us.transparent_background = app.settings.transparent_background;
     @memcpy(&us.font_family, &app.settings.font_family);
     return us;
-}
-
-pub fn currentChromeStruct(app: *const App) platform.ChromePalette {
-    const cp = app.currentChromePalette();
-    return .{
-        .window_bg = cp.window_bg,
-        .titlebar_bg = cp.titlebar_bg,
-        .sidebar_bg = cp.sidebar_bg,
-        .border = cp.border,
-        .pane_bg = cp.pane_bg,
-        .pane_header_bg = cp.pane_header_bg,
-        .active_tab_bg = cp.active_tab_bg,
-        .active_tab_border = cp.active_tab_border,
-        .inactive_tab_hover_bg = cp.inactive_tab_hover_bg,
-        .text_primary = cp.text_primary,
-        .text_muted = cp.text_muted,
-        .accent = cp.accent,
-        .is_dark = cp.is_dark,
-    };
 }
 
 pub fn filterCommandPaletteItems(app: *App, query: []const u8) !void {
@@ -105,11 +92,11 @@ pub fn filterQuickOpenItems(app: *App, raw_query: []const u8) !void {
 }
 
 pub fn prepareForModal(app: *App, close_existing_dialog: bool) void {
-    defer app.resumeWorkspaceIndex();
+    defer lifecycle_workspace.resumeWorkspaceIndex(app);
     app.editor_chord_deadline = null;
     input_pointer.clearPointerPress(app);
-    app.dismissCompletion();
-    app.clearHover();
+    ui_lsp.dismissCompletion(app);
+    ui_lsp.clearHover(app);
     app.context_menu.close();
     if (close_existing_dialog and app.active_dialog != .none) {
         app.active_dialog = .none;
@@ -136,7 +123,7 @@ pub fn openCommandPalette(app: *App) void {
         .items = app.dialog_items.items.ptr,
         .item_count = app.dialog_items.items.len,
         .settings = makeUserSettingsStruct(app),
-        .palette = currentChromeStruct(app),
+        .palette = ui_layout.currentChromeStruct(app),
         .find_replace_mode = false,
         .find_case_sensitive = false,
         .find_whole_word = false,
@@ -158,7 +145,7 @@ pub fn openQuickOpen(app: *App) void {
         .items = if (app.dialog_items.items.len > 0) app.dialog_items.items.ptr else null,
         .item_count = app.dialog_items.items.len,
         .settings = makeUserSettingsStruct(app),
-        .palette = currentChromeStruct(app),
+        .palette = ui_layout.currentChromeStruct(app),
         .find_replace_mode = false,
         .find_case_sensitive = false,
         .find_whole_word = false,
@@ -187,7 +174,7 @@ pub fn openGoToLine(app: *App) void {
         .items = null,
         .item_count = 0,
         .settings = makeUserSettingsStruct(app),
-        .palette = currentChromeStruct(app),
+        .palette = ui_layout.currentChromeStruct(app),
         .find_replace_mode = false,
         .find_case_sensitive = false,
         .find_whole_word = false,
@@ -222,7 +209,7 @@ pub fn openFindReplace(app: *App, replace_mode: bool) void {
         .items = null,
         .item_count = 0,
         .settings = makeUserSettingsStruct(app),
-        .palette = currentChromeStruct(app),
+        .palette = ui_layout.currentChromeStruct(app),
         .find_replace_mode = replace_mode,
         .find_case_sensitive = doc.search.options.case_sensitive,
         .find_whole_word = doc.search.options.whole_word,
@@ -232,7 +219,7 @@ pub fn openFindReplace(app: *App, replace_mode: bool) void {
 }
 
 pub fn openSettings(app: *App) void {
-    app.ensureShellProfilesLoaded();
+    lifecycle_terminal.ensureShellProfilesLoaded(app);
     openDialog(app, .settings, .{
         .kind = platform.c.SWEEP_DIALOG_SETTINGS,
         .selected = 0,
@@ -243,7 +230,7 @@ pub fn openSettings(app: *App) void {
         .items = null,
         .item_count = 0,
         .settings = makeUserSettingsStruct(app),
-        .palette = currentChromeStruct(app),
+        .palette = ui_layout.currentChromeStruct(app),
         .find_replace_mode = false,
         .find_case_sensitive = false,
         .find_whole_word = false,
@@ -263,7 +250,7 @@ pub fn openQuickInput(app: *App, kind: ActiveDialog, title: []const u8, desc: []
         .items = null,
         .item_count = 0,
         .settings = makeUserSettingsStruct(app),
-        .palette = currentChromeStruct(app),
+        .palette = ui_layout.currentChromeStruct(app),
         .find_replace_mode = false,
         .find_case_sensitive = false,
         .find_whole_word = false,
@@ -285,7 +272,7 @@ pub fn openConfirmCloseDialog(app: *App, file_name: []const u8) void {
         .items = null,
         .item_count = 0,
         .settings = makeUserSettingsStruct(app),
-        .palette = currentChromeStruct(app),
+        .palette = ui_layout.currentChromeStruct(app),
         .find_replace_mode = false,
         .find_case_sensitive = false,
         .find_whole_word = false,
@@ -305,19 +292,19 @@ pub fn onDialogEvent(
     us: platform.UserSettings,
 ) callconv(.c) void {
     const app: *App = @ptrCast(@alignCast(ctx.?));
-    defer app.resumeWorkspaceIndex();
+    defer lifecycle_workspace.resumeWorkspaceIndex(app);
     const t1 = if (text_ptr != null and len > 0) text_ptr[0..len] else "";
     const t2 = if (text2_ptr != null and len2 > 0) text2_ptr[0..len2] else "";
 
     switch (ev) {
-        platform.c.SWEEP_DIALOG_EV_TRUST_FOLDER => app.acceptWorkspaceTrust(t1),
+        platform.c.SWEEP_DIALOG_EV_TRUST_FOLDER => ui_commands.acceptWorkspaceTrust(app, t1),
         platform.c.SWEEP_DIALOG_EV_CANCEL => {
             if (app.active_dialog == .find_replace) {
                 if (app.activeEditorDoc()) |d| d.search.clear();
             }
             app.pending_close_doc_id = null;
             app.pending_quit_after_close = false;
-            app.cancelQuitDiscards();
+            lifecycle_save.cancelQuitDiscards(app);
             app.active_dialog = .none;
             platform.c.sweep_window_invalidate();
         },
@@ -351,18 +338,18 @@ pub fn onDialogEvent(
             switch (dlg) {
                 .command_palette => {
                     const cmd: CommandId = @fromBackingInt(@intCast(value));
-                    app.executeCommand(cmd);
+                    ui_commands.executeCommand(app, cmd);
                 },
                 .quick_open => {
                     if (value < app.tree.nodes.items.len) {
                         const node = app.tree.nodes.items[value];
-                        app.openFile(node.full_path) catch {};
+                        lifecycle_workspace.openFile(app, node.full_path) catch {};
                         const parsed = fuzzy.splitPathAndLine(t1);
                         if (parsed.line) |ln| {
                             if (app.activeEditorDoc()) |doc| {
                                 const off = doc.table.lineColToOffset(ln -| 1, 0);
                                 doc.cursors.setSingle(app.gpa, Selection.caret(off)) catch {};
-                                if (app.panes.focusedLeaf()) |l| app.ensureCaretVisible(doc, l);
+                                if (app.panes.focusedLeaf()) |l| ui_layout.ensureCaretVisible(app, doc, l);
                             }
                         }
                     }
@@ -375,8 +362,8 @@ pub fn onDialogEvent(
                                 const col: usize = if (it.next()) |cs| (std.fmt.parseInt(usize, cs, 10) catch 1) -| 1 else 0;
                                 const off = doc.table.lineColToOffset(ln -| 1, col);
                                 doc.cursors.setSingle(app.gpa, Selection.caret(off)) catch {};
-                                if (app.panes.focusedLeaf()) |l| app.ensureCaretVisible(doc, l);
-                                app.resetCursorBlink();
+                                if (app.panes.focusedLeaf()) |l| ui_layout.ensureCaretVisible(app, doc, l);
+                                ui_layout.resetCursorBlink(app);
                             } else |_| {}
                         }
                     }
@@ -386,7 +373,7 @@ pub fn onDialogEvent(
                     const old_path = app.sidebar_target_path.items;
                     if (new_name.len > 0 and old_path.len > 0 and !std.mem.eql(u8, new_name, app_mod.baseName(old_path))) {
                         if (!file_tree.isSafeRelativeName(new_name, false)) {
-                            app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Invalid Name", "Name cannot contain path separators or traversal segments.");
+                            ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Invalid Name", "Name cannot contain path separators or traversal segments.");
                             platform.c.sweep_window_invalidate();
                             return;
                         }
@@ -401,20 +388,20 @@ pub fn onDialogEvent(
                                 for (app.docs.items) |d| {
                                     if (d.path) |dp| {
                                         if (std.ascii.eqlIgnoreCase(dp, old_path)) {
-                                            app.setDocumentPath(d, new_path) catch {};
+                                            lifecycle_workspace.setDocumentPath(app, d, new_path) catch {};
                                         } else if (app.sidebar_target_is_dir and dp.len > old_path.len and (dp[old_path.len] == '\\' or dp[old_path.len] == '/') and std.ascii.eqlIgnoreCase(dp[0..old_path.len], old_path)) {
                                             if (std.fmt.allocPrint(app.gpa, "{s}{s}", .{ new_path, dp[old_path.len..] })) |updated| {
                                                 defer app.gpa.free(updated);
-                                                app.setDocumentPath(d, updated) catch {};
+                                                lifecycle_workspace.setDocumentPath(app, d, updated) catch {};
                                             } else |_| {}
                                         }
                                     }
                                 }
-                                app.updateWindowTitle();
-                                app.refreshFileTree(null) catch {};
-                                app.showToast(platform.c.SWEEP_NOTICE_SUCCESS, "Renamed", new_name);
+                                ui_layout.updateWindowTitle(app);
+                                lifecycle_workspace.refreshFileTree(app, null) catch {};
+                                ui_layout.showToast(app, platform.c.SWEEP_NOTICE_SUCCESS, "Renamed", new_name);
                             } else {
-                                app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Rename Failed", new_name);
+                                ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Rename Failed", new_name);
                             }
                         } else |_| {}
                     }
@@ -455,19 +442,19 @@ pub fn onDialogEvent(
                 else => .auto,
             };
             if (new_theme != app.settings.theme) {
-                if (new_theme == .auto) app.refreshSystemAppearance();
-                app.saveThemeChoice(new_theme);
+                if (new_theme == .auto) ui_layout.refreshSystemAppearance(app);
+                ui_layout.saveThemeChoice(app, new_theme);
             }
 
             for (app.docs.items) |d| {
-                d.tab_size = app.effectiveTabSize(d.language);
+                d.tab_size = lifecycle_workspace.effectiveTabSize(app, d.language);
                 d.insert_spaces = app.settings.insert_spaces;
                 d.auto_closing_brackets = app.settings.auto_closing_brackets;
                 d.auto_indent = app.settings.auto_indent;
             }
-            app.syncPlatformThemeAndMetrics();
-            if (font_changed) app.applyFontSettings() else app.layoutWorkspace();
-            app.resetCursorBlink();
+            ui_layout.syncPlatformThemeAndMetrics(app);
+            if (font_changed) ui_layout.applyFontSettings(app) else ui_layout.layoutWorkspace(app);
+            ui_layout.resetCursorBlink(app);
             platform.c.sweep_window_invalidate();
         },
         platform.c.SWEEP_DIALOG_EV_FIND_NEXT,
@@ -491,9 +478,9 @@ pub fn onDialogEvent(
                 null;
 
             if (match_opt) |mr| {
-                app.rememberCursor(doc);
+                ui_layout.rememberCursor(app, doc);
                 doc.cursors.setSingle(app.gpa, .{ .anchor = mr.start, .head = mr.end }) catch {};
-                if (app.panes.focusedLeaf()) |l| app.ensureCaretVisible(doc, l);
+                if (app.panes.focusedLeaf()) |l| ui_layout.ensureCaretVisible(app, doc, l);
             }
             const cur: u32 = if (doc.search.active_match) |idx| @intCast(idx + 1) else 0;
             platform.c.sweep_dialog_update_match_status(cur, @intCast(doc.search.matches.items.len));
@@ -501,9 +488,9 @@ pub fn onDialogEvent(
         },
         platform.c.SWEEP_DIALOG_EV_FIND_SELECT_ALL => {
             app.active_dialog = .none;
-            const doc = app.focusedEditorDocument() orelse return;
+            const doc = ui_lsp.focusedEditorDocument(app) orelse return;
             doc.search.setQuery(app.gpa, t1) catch return;
-            app.selectFindMatches(doc);
+            ui_layout.selectFindMatches(app, doc);
         },
         platform.c.SWEEP_DIALOG_EV_REPLACE, platform.c.SWEEP_DIALOG_EV_REPLACE_ALL => {
             const doc = app.activeEditorDoc() orelse return;
@@ -520,10 +507,10 @@ pub fn onDialogEvent(
             } else {
                 _ = doc.replaceAll(app.gpa, t2, now) catch 0;
             }
-            if (doc.table.revision != revision) app.markDocChanged(doc);
+            if (doc.table.revision != revision) ui_lsp.markDocChanged(app, doc);
             const cur: u32 = if (doc.search.active_match) |idx| @intCast(idx + 1) else 0;
             platform.c.sweep_dialog_update_match_status(cur, @intCast(doc.search.matches.items.len));
-            app.updateWindowTitle();
+            ui_layout.updateWindowTitle(app);
             platform.c.sweep_window_invalidate();
         },
         platform.c.SWEEP_DIALOG_EV_SAVE_CLOSE, platform.c.SWEEP_DIALOG_EV_DISCARD_CLOSE => {
@@ -541,14 +528,14 @@ pub fn onDialogEvent(
                                 const match = std.ascii.eqlIgnoreCase(dp, target) or
                                     (app.sidebar_target_is_dir and dp.len > target.len and (dp[target.len] == '\\' or dp[target.len] == '/') and std.ascii.eqlIgnoreCase(dp[0..target.len], target));
                                 if (match and !d.isDirty()) {
-                                    app.closeDocById(d.id, true) catch {};
+                                    lifecycle_workspace.closeDocById(app, d.id, true) catch {};
                                 }
                             }
                         }
-                        app.refreshFileTree(null) catch {};
-                        app.showToast(platform.c.SWEEP_NOTICE_SUCCESS, "Deleted", app_mod.baseName(target));
+                        lifecycle_workspace.refreshFileTree(app, null) catch {};
+                        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_SUCCESS, "Deleted", app_mod.baseName(target));
                     } else {
-                        app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Delete Failed", app_mod.baseName(target));
+                        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Delete Failed", app_mod.baseName(target));
                     }
                 }
                 platform.c.sweep_window_invalidate();
@@ -560,18 +547,18 @@ pub fn onDialogEvent(
                     if (app.findDoc(did)) |doc| {
                         const after: format_save.After = if (app.pending_quit_after_close) .quit else .close_tab;
                         app.pending_quit_after_close = false;
-                        app.saveDocument(doc, false, after);
+                        lifecycle_save.saveDocument(app, doc, false, after);
                         return;
                     }
                 } else if (app.pending_quit_after_close) {
                     app.quit_discarded.append(app.gpa, did) catch {
                         app.pending_quit_after_close = false;
-                        app.cancelQuitDiscards();
+                        lifecycle_save.cancelQuitDiscards(app);
                         return;
                     };
-                    if (app.findSaveJob(did)) |job| job.discarded = true;
+                    if (lifecycle_save.findSaveJob(app, did)) |job| job.discarded = true;
                 }
-                if (!app.pending_quit_after_close) app.closeDocById(did, true) catch {};
+                if (!app.pending_quit_after_close) lifecycle_workspace.closeDocById(app, did, true) catch {};
             }
             if (app.pending_quit_after_close) {
                 app.pending_quit_after_close = false;

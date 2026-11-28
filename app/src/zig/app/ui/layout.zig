@@ -7,7 +7,9 @@ const pane_tree = @import("../../workspace/pane_tree.zig");
 const term_sess = @import("../../terminal/terminal_session.zig");
 const scrollbar_mod = @import("../scrollbar.zig");
 const motion = @import("../motion.zig");
-const app_mod = @import("../application.zig");
+const app_mod = @import("../state.zig");
+const lifecycle_startup = @import("../lifecycle/startup.zig");
+const lifecycle_workspace = @import("../lifecycle/workspace.zig");
 
 const App = app_mod.App;
 const Document = doc_mod.Document;
@@ -49,6 +51,25 @@ pub fn currentChromePalette(app: *const App) theme.ChromePalette {
     return currentAppearance(app).chrome;
 }
 
+pub fn currentChromeStruct(app: *const App) platform.ChromePalette {
+    const cp = currentChromePalette(app);
+    return .{
+        .window_bg = cp.window_bg,
+        .titlebar_bg = cp.titlebar_bg,
+        .sidebar_bg = cp.sidebar_bg,
+        .border = cp.border,
+        .pane_bg = cp.pane_bg,
+        .pane_header_bg = cp.pane_header_bg,
+        .active_tab_bg = cp.active_tab_bg,
+        .active_tab_border = cp.active_tab_border,
+        .inactive_tab_hover_bg = cp.inactive_tab_hover_bg,
+        .text_primary = cp.text_primary,
+        .text_muted = cp.text_muted,
+        .accent = cp.accent,
+        .is_dark = cp.is_dark,
+    };
+}
+
 pub fn saveThemeChoice(app: *App, choice: theme.Choice) void {
     app.settings.theme = choice;
     const mode: i32 = switch (choice) {
@@ -70,7 +91,7 @@ pub fn setTheme(app: *App, choice: theme.Choice) void {
 
 pub fn syncPlatformThemeAndMetrics(app: *const App) void {
     const t = currentAppearance(app).terminal;
-    const chrome = app.currentChromeStruct();
+    const chrome = currentChromeStruct(app);
     platform.c.sweep_window_set_chrome_palette(chrome);
     if (app.active_dialog != .none) {
         platform.c.sweep_dialog_set_palette(chrome);
@@ -242,7 +263,7 @@ pub fn setScrollForTarget(app: *App, t: scrollbar_mod.Target, value: f32, mode: 
     const v = std.math.clamp(pos, 0, info.m.max_scroll);
     if (offsets.target.* != v) {
         offsets.target.* = v;
-        if (t != .sidebar_v) app.scheduleSession();
+        if (t != .sidebar_v) lifecycle_startup.scheduleSession(app);
     }
     if (mode == .absolute or mode == .hold or !platform.c.sweep_animations_enabled()) {
         offsets.current.* = v;
@@ -299,7 +320,7 @@ pub fn updateTabLayout(app: *App) void {
 
 pub fn selectTab(app: *App, idx: usize) void {
     app.sidebar_focused = false;
-    app.assignDocToFocusedEditorPane(app.docs.items[idx].id);
+    lifecycle_workspace.assignDocToFocusedEditorPane(app, app.docs.items[idx].id);
     updateWindowTitle(app);
     platform.c.sweep_window_invalidate();
 }
@@ -353,7 +374,7 @@ pub fn showToast(_: *const App, kind: u32, title: []const u8, msg: []const u8) v
 }
 
 pub fn resetCursorBlink(app: *App) void {
-    app.scheduleSession();
+    lifecycle_startup.scheduleSession(app);
     app.cursor_visible = true;
     if (app.settings.cursor_blink) {
         platform.c.sweep_window_schedule_cursor_wake(530);

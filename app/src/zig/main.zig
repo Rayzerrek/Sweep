@@ -18,9 +18,9 @@ pub fn main() void {
     }
 
     const gpa = std.heap.c_allocator;
-    const app = app_mod.App.init(gpa) catch std.process.exit(1);
-    defer app.deinit();
+    const app = app_mod.init(gpa) catch std.process.exit(1);
+    defer app_mod.deinit(app);
 
-    const exit_code = app.run(smoke_test) catch 1;
+    const exit_code = app_mod.run(app, smoke_test) catch 1;
     if (exit_code != 0) std.process.exit(@intCast(@as(u32, @bitCast(exit_code)) & 0xFF));
 }

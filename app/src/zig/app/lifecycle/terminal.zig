@@ -6,7 +6,10 @@ const term_sess = @import("../../terminal/terminal_session.zig");
 const shell_profiles = @import("../../terminal/shell_profile.zig");
 const custom_shell = @import("../../terminal/custom_shell.zig");
 const shell_settings = @import("../shell_settings.zig");
-const app_mod = @import("../application.zig");
+const app_mod = @import("../state.zig");
+const lifecycle_startup = @import("startup.zig");
+const lifecycle_workspace = @import("workspace.zig");
+const ui_layout = @import("../ui/layout.zig");
 
 const App = app_mod.App;
 const PaneSlot = pane_tree.PaneSlot;
@@ -60,7 +63,7 @@ fn restoreHiddenTerminals(app: *App) !bool {
         restored = true;
     }
     if (restored) {
-        app.layoutWorkspace();
+        ui_layout.layoutWorkspace(app);
         platform.c.sweep_window_invalidate();
     }
     return restored;
@@ -83,9 +86,9 @@ pub fn ensureShellProfilesLoaded(app: *App) void {
     app.ui_shells = shell_settings.Store.load(app.gpa) catch .{ .writable = false };
     rebuildShellProfiles(app);
     if (!app.ui_shells.writable) {
-        app.showToast(platform.c.SWEEP_NOTICE_WARNING, "Saved shell profiles could not be loaded", "Check %LOCALAPPDATA%\\Sweep\\shell-profiles.json.");
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_WARNING, "Saved shell profiles could not be loaded", "Check %LOCALAPPDATA%\\Sweep\\shell-profiles.json.");
     } else if (app.shell_profiles_omitted) {
-        app.showToast(platform.c.SWEEP_NOTICE_WARNING, "Some Lua shell profiles were skipped", "Check for duplicate names or more than 10 custom profiles.");
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_WARNING, "Some Lua shell profiles were skipped", "Check for duplicate names or more than 10 custom profiles.");
     }
 }
 
@@ -139,11 +142,11 @@ pub fn shellCatalog(app: *App) *shell_profiles.Catalog {
 
 pub fn openNewTerminalSplit(app: *App, requested: ?shell_profiles.Profile) void {
     const profile = requested orelse defaultShell(app) orelse {
-        app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Terminal unavailable", "No installed shell profile was found.");
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Terminal unavailable", "No installed shell profile was found.");
         return;
     };
     spawnTerminal(app, profile) catch {
-        app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Could not open terminal", profile.label());
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Could not open terminal", profile.label());
     };
 }
 
@@ -157,7 +160,7 @@ pub fn defaultShell(app: *App) ?shell_profiles.Profile {
 
 fn spawnTerminal(app: *App, profile: shell_profiles.Profile) !void {
     const api_ptr = ensureGhostty(app) orelse {
-        app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Terminal unavailable", "ghostty-vt.dll could not be loaded");
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Terminal unavailable", "ghostty-vt.dll could not be loaded");
         return;
     };
 
@@ -178,12 +181,12 @@ fn spawnTerminal(app: *App, profile: shell_profiles.Profile) !void {
         _ = app.panes.closePane(app.gpa, pane_id);
         app.panes.focused_pane_id = old_focus;
         app.panes.zoomed_pane_id = old_zoom;
-        app.layoutWorkspaceImpl(false);
+        ui_layout.layoutWorkspaceImpl(app, false);
     }
-    app.layoutWorkspaceImpl(false);
+    ui_layout.layoutWorkspaceImpl(app, false);
     const pane = app.panes.focusedLeaf() orelse unreachable;
-    sess.* = try TerminalSession.init(tid, pane_id, tok, api_ptr, app.terminalGrid(pane.bounds), profile, app.tree.root_path, app.currentAppearance().terminal);
-    app.resizeTerminalPanes();
+    sess.* = try TerminalSession.init(tid, pane_id, tok, api_ptr, ui_layout.terminalGrid(app, pane.bounds), profile, app.tree.root_path, ui_layout.currentAppearance(app).terminal);
+    ui_layout.resizeTerminalPanes(app);
     app.terminals.appendAssumeCapacity(sess);
     platform.c.sweep_window_invalidate();
 }
@@ -211,9 +214,9 @@ fn clearTerminalPointerForPane(app: *App, pid: u32) void {
 fn detachOrReplaceTerminalLeaf(app: *App, pid: u32) void {
     if (!app.panes.closePane(app.gpa, pid)) {
         if (app.panes.findLeaf(pid)) |leaf| {
-            const doc_id: ?u32 = if (app.firstUsableDoc()) |d|
+            const doc_id: ?u32 = if (lifecycle_startup.firstUsableDoc(app)) |d|
                 d.id
-            else if (app.newScratchDoc()) |d|
+            else if (lifecycle_workspace.newScratchDoc(app)) |d|
                 d.id
             else |_|
                 null;
@@ -222,7 +225,7 @@ fn detachOrReplaceTerminalLeaf(app: *App, pid: u32) void {
             leaf.terminal_id = null;
         }
     }
-    app.scheduleSession();
+    lifecycle_startup.scheduleSession(app);
 }
 
 pub fn hideTerminalPane(app: *App, pid: u32) void {
@@ -234,7 +237,7 @@ pub fn hideTerminalPane(app: *App, pid: u32) void {
     }
     clearTerminalPointerForPane(app, pid);
     detachOrReplaceTerminalLeaf(app, pid);
-    app.layoutWorkspace();
+    ui_layout.layoutWorkspace(app);
     platform.c.sweep_window_invalidate();
 }
 
@@ -245,7 +248,7 @@ pub fn killTerminalPane(app: *App, pid: u32) void {
     clearTerminalPointerForPane(app, pid);
     detachOrReplaceTerminalLeaf(app, pid);
     if (tid) |id| destroyTerminalById(app, id);
-    app.layoutWorkspace();
+    ui_layout.layoutWorkspace(app);
     platform.c.sweep_window_invalidate();
 }
 
@@ -281,8 +284,8 @@ fn closePane(app: *App, pid: u32) void {
         return;
     }
     if (app.panes.closePane(app.gpa, pid)) {
-        app.scheduleSession();
-        app.layoutWorkspace();
+        lifecycle_startup.scheduleSession(app);
+        ui_layout.layoutWorkspace(app);
         platform.c.sweep_window_invalidate();
     }
 }
@@ -369,7 +372,7 @@ pub fn onPtyStarted(ctx: ?*anyopaque, token: u32, error_code: u32) callconv(.c) 
             } else {
                 destroyTerminalById(app, term.id);
             }
-            app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Could not open terminal", detail);
+            ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Could not open terminal", detail);
         }
         return;
     }

@@ -5,20 +5,25 @@ const format_save = @import("../format_save.zig");
 const formatter = @import("../formatter.zig");
 const session_mod = @import("../session.zig");
 const workspace_trust = @import("../workspace_trust.zig");
-const app_mod = @import("../application.zig");
+const app_mod = @import("../state.zig");
+const lifecycle_startup = @import("startup.zig");
+const lifecycle_workspace = @import("workspace.zig");
+const ui_dialogs = @import("../ui/dialogs.zig");
+const ui_layout = @import("../ui/layout.zig");
+const ui_lsp = @import("../ui/lsp_bridge.zig");
 
 const App = app_mod.App;
 const Document = doc_mod.Document;
 
 pub fn saveDocument(app: *App, doc: *Document, force_dialog: bool, after: format_save.After) void {
     beginSave(app, doc, force_dialog, after) catch |err| {
-        app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Save Failed", @errorName(err));
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Save Failed", @errorName(err));
         finishSave(app, doc.id, after, false);
     };
 }
 
 fn beginSave(app: *App, doc: *Document, force_dialog: bool, after: format_save.After) !void {
-    if (!app.ensureDocLoaded(doc)) {
+    if (!lifecycle_startup.ensureDocLoaded(app, doc)) {
         finishSave(app, doc.id, after, false);
         return;
     }
@@ -28,7 +33,7 @@ fn beginSave(app: *App, doc: *Document, force_dialog: bool, after: format_save.A
         }
     }
     if (force_dialog or doc.path == null) {
-        app.prepareForModal(false);
+        ui_dialogs.prepareForModal(app, false);
         var path_buf: [4096]u8 = undefined;
         var out_len: usize = 0;
         const ok = platform.c.sweep_save_file_dialog(
@@ -42,7 +47,7 @@ fn beginSave(app: *App, doc: *Document, force_dialog: bool, after: format_save.A
             finishSave(app, doc.id, after, false);
             return;
         }
-        try app.setDocumentPath(doc, path_buf[0..out_len]);
+        try lifecycle_workspace.setDocumentPath(app, doc, path_buf[0..out_len]);
         doc.disk_digest = null;
     }
     const path = doc.path.?;
@@ -71,17 +76,17 @@ fn beginSave(app: *App, doc: *Document, force_dialog: bool, after: format_save.A
 
 pub fn formatDocument(app: *App, doc: *Document) void {
     const path = doc.path orelse {
-        app.showToast(platform.c.SWEEP_NOTICE_WARNING, "Format Document", "Save the document with a supported file extension first.");
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_WARNING, "Format Document", "Save the document with a supported file extension first.");
         return;
     };
     if (!formatter.supports(path) or doc.usesLargeFileMode()) {
-        app.showToast(platform.c.SWEEP_NOTICE_WARNING, "Format Document", "No compatible formatter, or the document is too large.");
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_WARNING, "Format Document", "No compatible formatter, or the document is too large.");
         return;
     }
     if (findSaveJob(app, doc.id) != null or doc.table.totalBytes() == 0) return;
     startFormatJob(app, doc, path, null, .none, false) catch |err| switch (err) {
-        error.WorkspaceRestricted => app.showToast(platform.c.SWEEP_NOTICE_INFO, "Format Document Restricted", "External tools require a trusted folder. See Workspace: Show Trust Status."),
-        else => app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Format Document", "Could not start formatter."),
+        error.WorkspaceRestricted => ui_layout.showToast(app, platform.c.SWEEP_NOTICE_INFO, "Format Document Restricted", "External tools require a trusted folder. See Workspace: Show Trust Status."),
+        else => ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Format Document", "Could not start formatter."),
     };
 }
 
@@ -150,9 +155,9 @@ pub fn onFormatterDone(ctx: ?*anyopaque, completed: ?*anyopaque) callconv(.c) vo
         const path = doc.path orelse "";
         if (job.repeat_revision != null or !saveSnapshotMatches(doc, path, job)) {
             if (job.save_requested) {
-                app.showToast(platform.c.SWEEP_NOTICE_WARNING, "Save Canceled", "Document changed during formatting. Save again.");
+                ui_layout.showToast(app, platform.c.SWEEP_NOTICE_WARNING, "Save Canceled", "Document changed during formatting. Save again.");
             } else {
-                app.showToast(platform.c.SWEEP_NOTICE_WARNING, "Format Canceled", "Document changed during formatting.");
+                ui_layout.showToast(app, platform.c.SWEEP_NOTICE_WARNING, "Format Canceled", "Document changed during formatting.");
             }
             finishSave(app, doc.id, job.after, false);
             return;
@@ -174,14 +179,14 @@ pub fn onFormatterDone(ctx: ?*anyopaque, completed: ?*anyopaque) callconv(.c) vo
             if (changed) {
                 bytes = formatted;
                 afterFormatEdit(app, doc);
-                if (!job.save_requested) app.markDocChanged(doc) else app.scheduleSession();
+                if (!job.save_requested) ui_lsp.markDocChanged(app, doc) else lifecycle_startup.scheduleSession(app);
             }
         }
         if (job.save_requested) {
             finishSave(app, doc.id, job.after, persistDocument(app, doc, path, bytes, warning));
         } else {
-            app.updateWindowTitle();
-            if (warning) |message| app.showToast(platform.c.SWEEP_NOTICE_WARNING, "Format Document", message);
+            ui_layout.updateWindowTitle(app);
+            if (warning) |message| ui_layout.showToast(app, platform.c.SWEEP_NOTICE_WARNING, "Format Document", message);
             platform.c.sweep_window_invalidate();
         }
         return;
@@ -189,9 +194,9 @@ pub fn onFormatterDone(ctx: ?*anyopaque, completed: ?*anyopaque) callconv(.c) vo
 }
 
 fn afterFormatEdit(app: *App, doc: *Document) void {
-    if (app.focusedEditorDocument() == doc) {
-        app.dismissCompletion();
-        if (app.panes.focusedLeaf()) |pane| app.ensureCaretVisible(doc, pane);
+    if (ui_lsp.focusedEditorDocument(app) == doc) {
+        ui_lsp.dismissCompletion(app);
+        if (app.panes.focusedLeaf()) |pane| ui_layout.ensureCaretVisible(app, doc, pane);
     }
     if (doc.search.query.items.len != 0) {
         doc.search.findAll(app.gpa, &doc.table, doc.cursors.primarySelection().head) catch {};
@@ -204,7 +209,7 @@ fn afterFormatEdit(app: *App, doc: *Document) void {
 
 fn persistDocument(app: *App, doc: *Document, target_path: []const u8, bytes: []const u8, warning: ?[]const u8) bool {
     platform.writeFile(target_path, bytes) catch |err| {
-        app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Save Failed", @errorName(err));
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Save Failed", @errorName(err));
         platform.c.sweep_window_invalidate();
         return false;
     };
@@ -212,16 +217,16 @@ fn persistDocument(app: *App, doc: *Document, target_path: []const u8, bytes: []
     if (app.restore_session) doc.disk_digest = session_mod.digest(bytes);
     if (doc.recovery_key != null) {
         // Only rememberSession deletes the snapshot, after session.json drops it.
-        if (!app.flushSession()) app.scheduleSession();
+        if (!lifecycle_startup.flushSession(app)) lifecycle_startup.scheduleSession(app);
     } else {
-        app.scheduleSession();
+        lifecycle_startup.scheduleSession(app);
     }
     app.lsp.saved(app.gpa, doc);
-    app.updateWindowTitle();
+    ui_layout.updateWindowTitle(app);
     if (warning) |message| {
-        app.showToast(platform.c.SWEEP_NOTICE_WARNING, "Saved", message);
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_WARNING, "Saved", message);
     } else {
-        app.showToast(platform.c.SWEEP_NOTICE_SUCCESS, "Saved", doc.display_name);
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_SUCCESS, "Saved", doc.display_name);
     }
     platform.c.sweep_window_invalidate();
     return true;
@@ -230,7 +235,7 @@ fn persistDocument(app: *App, doc: *Document, target_path: []const u8, bytes: []
 fn finishSave(app: *App, doc_id: u32, after: format_save.After, saved: bool) void {
     switch (after) {
         .none => {},
-        .close_tab => if (saved) app.closeDocById(doc_id, true) catch {},
+        .close_tab => if (saved) lifecycle_workspace.closeDocById(app, doc_id, true) catch {},
         .quit => if (saved) platform.c.sweep_window_close() else cancelQuitDiscards(app),
     }
 }
@@ -238,5 +243,5 @@ fn finishSave(app: *App, doc_id: u32, after: format_save.After, saved: bool) voi
 pub fn cancelQuitDiscards(app: *App) void {
     if (app.quit_discarded.items.len == 0) return;
     app.quit_discarded.clearRetainingCapacity();
-    app.scheduleSession();
+    lifecycle_startup.scheduleSession(app);
 }

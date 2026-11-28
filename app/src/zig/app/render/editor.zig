@@ -7,7 +7,8 @@ const settings_mod = @import("../../workspace/settings.zig");
 const pane_tree = @import("../../workspace/pane_tree.zig");
 const scrollbar_mod = @import("../scrollbar.zig");
 const intellisense_ui = @import("../intellisense_ui.zig");
-const app_mod = @import("../application.zig");
+const app_mod = @import("../state.zig");
+const ui_layout = @import("../ui/layout.zig");
 
 const App = app_mod.App;
 const PaneSlot = pane_tree.PaneSlot;
@@ -47,7 +48,7 @@ pub fn render(
     defer platform.popClip();
 
     const total_lines = doc.table.lineCount();
-    const gutter_w = app.gutterWidth(doc);
+    const gutter_w = ui_layout.gutterWidth(app, doc);
     const code_x = b.x + gutter_w + m.code_padding_left;
 
     const first_vis_line: usize = @intFromFloat(@max(0.0, @floor(doc.scroll_y / app.ed_cell_h)));
@@ -208,8 +209,8 @@ pub fn render(
     const h_t = scrollbar_mod.Target{ .editor_h = pane.id };
     const v_hover = app.scrollbars.hoverFor(v_t);
     const h_hover = app.scrollbars.hoverFor(h_t);
-    const vm = app.editorVMetrics(pane, doc, v_hover);
-    const hm = app.editorHMetrics(pane, doc, h_hover);
+    const vm = ui_layout.editorVMetrics(app, pane, doc, v_hover);
+    const hm = ui_layout.editorHMetrics(app, pane, doc, h_hover);
     scrollbar_mod.render(vm, .vertical, cp, v_hover, app.scrollbars.isDragging(v_t), app.scrollbars.activity_t);
     scrollbar_mod.render(hm, .horizontal, cp, h_hover, app.scrollbars.isDragging(h_t), app.scrollbars.activity_t);
 }

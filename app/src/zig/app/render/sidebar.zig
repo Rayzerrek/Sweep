@@ -4,7 +4,8 @@ const theme = @import("../../workspace/theme.zig");
 const settings_mod = @import("../../workspace/settings.zig");
 const motion = @import("../motion.zig");
 const scrollbar_mod = @import("../scrollbar.zig");
-const app_mod = @import("../application.zig");
+const app_mod = @import("../state.zig");
+const ui_layout = @import("../ui/layout.zig");
 
 const App = app_mod.App;
 
@@ -13,7 +14,7 @@ pub fn headerActionX(width: f32, action: u8) f32 {
 }
 
 pub fn render(app: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette, m: settings_mod.UiMetrics) void {
-    const sr = app.sidebarRect();
+    const sr = ui_layout.sidebarRect(app);
     if (sr.width <= 0.5) return;
     const full_w = @max(m.sidebar_width, 140.0);
     const slide_x = sr.width - full_w;
@@ -185,7 +186,7 @@ pub fn render(app: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette, m: se
     }
 
     const sb_hover = app.scrollbars.hoverFor(.sidebar_v);
-    const sb_m = app.sidebarScrollMetrics(sb_hover);
+    const sb_m = ui_layout.sidebarScrollMetrics(app, sb_hover);
     scrollbar_mod.render(sb_m, .vertical, cp, sb_hover, app.scrollbars.isDragging(.sidebar_v), app.scrollbars.activity_t);
 }
 

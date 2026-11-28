@@ -6,7 +6,14 @@ const file_tree = @import("../../workspace/file_tree.zig");
 const pane_tree = @import("../../workspace/pane_tree.zig");
 const file_index = @import("../file_index.zig");
 const session_mod = @import("../session.zig");
-const app_mod = @import("../application.zig");
+const app_mod = @import("../state.zig");
+const lifecycle_save = @import("save.zig");
+const lifecycle_startup = @import("startup.zig");
+const ui_commands = @import("../ui/commands.zig");
+const ui_dialogs = @import("../ui/dialogs.zig");
+const ui_layout = @import("../ui/layout.zig");
+const ui_lsp = @import("../ui/lsp_bridge.zig");
+const ui_sidebar = @import("../ui/sidebar.zig");
 
 const App = app_mod.App;
 const Document = doc_mod.Document;
@@ -45,7 +52,7 @@ pub fn reportOpenError(app: *App, err: anyerror) void {
     if (app.initial_layout_pending) {
         app.startup_open_error = message;
     } else {
-        app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Open Failed", message);
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Open Failed", message);
     }
 }
 
@@ -61,7 +68,7 @@ pub fn newScratchDoc(app: *App) !*Document {
     applyDocSettings(app, doc);
     try app.docs.append(app.gpa, doc);
     assignDocToFocusedEditorPane(app, doc.id);
-    if (!app.initial_layout_pending) app.updateWindowTitle();
+    if (!app.initial_layout_pending) ui_layout.updateWindowTitle(app);
     return doc;
 }
 
@@ -71,7 +78,7 @@ pub fn openFile(app: *App, path: []const u8) !void {
         app.sidebar_focused = false;
         assignDocToFocusedEditorPane(app, doc.id);
         if (!app.initial_layout_pending) {
-            app.updateWindowTitle();
+            ui_layout.updateWindowTitle(app);
             platform.c.sweep_window_invalidate();
         }
         return;
@@ -103,21 +110,21 @@ pub fn openFile(app: *App, path: []const u8) !void {
     app.sidebar_focused = false;
     assignDocToFocusedEditorPane(app, doc.id);
     if (!app.initial_layout_pending) {
-        app.updateWindowTitle();
-        app.resetCursorBlink();
+        ui_layout.updateWindowTitle(app);
+        ui_layout.resetCursorBlink(app);
         platform.c.sweep_window_invalidate();
     }
 }
 
 pub fn openFolder(app: *App, dir_path: []const u8, source: OpenFolderSource) !void {
-    if (!app.initial_layout_pending) app.stopWorkspaceTools(null);
+    if (!app.initial_layout_pending) ui_commands.stopWorkspaceTools(app, null);
     try app.tree.setRoot(app.gpa, dir_path);
-    app.dismissWorkspaceTrustPrompt();
+    ui_commands.dismissWorkspaceTrustPrompt(app);
     const prompt_was_pending = app.trust_prompt_pending;
     app.trust_prompt_pending = source == .explicit;
-    defer if (!prompt_was_pending) app.queueWorkspaceTrustPrompt();
+    defer if (!prompt_was_pending) ui_commands.queueWorkspaceTrustPrompt(app);
     cancelWorkspaceIndex(app);
-    if (app.sidebar_inline_kind != .none) app.cancelSidebarInline();
+    if (app.sidebar_inline_kind != .none) ui_sidebar.cancelSidebarInline(app);
     app.context_menu.close();
     app.pressed_sidebar_btn = null;
     app.last_toggled_dir_idx = null;
@@ -126,10 +133,10 @@ pub fn openFolder(app: *App, dir_path: []const u8, source: OpenFolderSource) !vo
     app.selected_sidebar_node = null;
     app.sidebar_scroll = 0;
     app.target_sidebar_scroll = 0;
-    app.scheduleSession();
+    lifecycle_startup.scheduleSession(app);
     app.workspace_index_initial = true;
     if (!app.initial_layout_pending) {
-        app.startSidebarToggle(true);
+        ui_layout.startSidebarToggle(app, true);
         platform.c.sweep_window_invalidate();
         if (watchWorkspace(app)) return;
     }
@@ -140,15 +147,15 @@ pub fn openFolder(app: *App, dir_path: []const u8, source: OpenFolderSource) !vo
 pub fn closeFolder(app: *App) void {
     if (app.tree.root_path == null) return;
     app.trust_prompt_pending = false;
-    app.dismissWorkspaceTrustPrompt();
+    ui_commands.dismissWorkspaceTrustPrompt(app);
     _ = platform.c.sweep_window_watch_workspace(null, 0, null);
     cancelWorkspaceIndex(app);
-    app.cancelSidebarInline();
+    ui_sidebar.cancelSidebarInline(app);
     app.context_menu.close();
     app.pressed_sidebar_btn = null;
-    app.stopWorkspaceTools(null);
+    ui_commands.stopWorkspaceTools(app, null);
     app.tree.clear(app.gpa);
-    app.scheduleSession();
+    lifecycle_startup.scheduleSession(app);
     app.selected_sidebar_node = null;
     app.hovered_sidebar_row = null;
     app.hovered_sidebar_action = null;
@@ -174,10 +181,10 @@ fn installFileTree(app: *App, next: *FileTree, extra_expand_rel: ?[]const u8) !v
     app.hovered_sidebar_row = null;
     app.hovered_sidebar_action = null;
     app.last_toggled_dir_idx = null;
-    const scroll_max = app.sidebarScrollMetrics(0).max_scroll;
+    const scroll_max = ui_layout.sidebarScrollMetrics(app, 0).max_scroll;
     app.sidebar_scroll = @min(app.sidebar_scroll, scroll_max);
     app.target_sidebar_scroll = @min(app.target_sidebar_scroll, scroll_max);
-    if (app.active_dialog == .quick_open) app.updateQuickOpenItems(app.quick_open_query.items);
+    if (app.active_dialog == .quick_open) ui_dialogs.updateQuickOpenItems(app, app.quick_open_query.items);
     platform.c.sweep_window_invalidate();
 }
 
@@ -223,7 +230,7 @@ pub fn requestWorkspaceRefresh(app: *App, manual: bool) void {
 }
 
 fn reportWorkspaceIndexError(app: *App) void {
-    app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Workspace Index", "Could not index the workspace.");
+    ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Workspace Index", "Could not index the workspace.");
 }
 
 fn sidebarUsesTreeIndices(app: *const App) bool {
@@ -272,11 +279,11 @@ pub fn onWorkspaceIndexWake(ctx: ?*anyopaque) callconv(.c) void {
 
 pub fn assignDocToFocusedEditorPane(app: *App, doc_id: u32) void {
     const doc = app.findDoc(doc_id) orelse return;
-    if (!app.ensureDocLoaded(doc)) return;
-    defer app.scheduleSession();
+    if (!lifecycle_startup.ensureDocLoaded(app, doc)) return;
+    defer lifecycle_startup.scheduleSession(app);
     app.editor_chord_deadline = null;
     app.column_selection = null;
-    if (!app.initial_layout_pending) app.dismissCompletion();
+    if (!app.initial_layout_pending) ui_lsp.dismissCompletion(app);
     if (app.panes.focusedLeaf()) |leaf| {
         if (leaf.kind == .editor) {
             leaf.active_doc_id = doc_id;
@@ -295,19 +302,19 @@ pub fn assignDocToFocusedEditorPane(app: *App, doc_id: u32) void {
 }
 
 pub fn setDocumentPath(app: *App, doc: *Document, path: []const u8) !void {
-    app.dismissCompletion();
+    ui_lsp.dismissCompletion(app);
     app.lsp.forget(app.gpa, doc);
     if (app.lsp_focused_doc == doc.id) app.lsp_focused_doc = null;
     try doc.setFilePath(app.gpa, path);
-    if (app.findSaveJob(doc.id)) |job| job.repeat_revision = null;
+    if (lifecycle_save.findSaveJob(app, doc.id)) |job| job.repeat_revision = null;
     doc.tab_size = effectiveTabSize(app, doc.language);
-    app.scheduleSession();
+    lifecycle_startup.scheduleSession(app);
 }
 
 pub fn closeDocById(app: *App, doc_id: u32, force: bool) !void {
     const doc = app.findDoc(doc_id) orelse return;
     if (!force) {
-        if (app.findSaveJob(doc_id)) |job| {
+        if (lifecycle_save.findSaveJob(app, doc_id)) |job| {
             if (job.after != .none or !doc.isDirty()) {
                 if (job.after == .none) job.after = .close_tab;
                 return;
@@ -316,7 +323,7 @@ pub fn closeDocById(app: *App, doc_id: u32, force: bool) !void {
     }
     if (!force and doc.isDirty()) {
         app.pending_close_doc_id = doc_id;
-        app.openConfirmCloseDialog(doc.display_name);
+        ui_dialogs.openConfirmCloseDialog(app, doc.display_name);
         return;
     }
     // Keep a local slice because newScratchDoc -> assignDocToFocusedEditorPane reuses app.render_leaves.
@@ -324,7 +331,7 @@ pub fn closeDocById(app: *App, doc_id: u32, force: bool) !void {
     defer leaves.deinit(app.gpa);
     try app.panes.collectLeaves(app.gpa, &leaves);
     const old_recovery = doc.recovery_key;
-    app.dismissCompletion();
+    ui_lsp.dismissCompletion(app);
     app.lsp.forget(app.gpa, doc);
     var replacement_idx: usize = 0;
     for (app.docs.items, 0..) |d, idx| {
@@ -341,18 +348,18 @@ pub fn closeDocById(app: *App, doc_id: u32, force: bool) !void {
         if (leaf.kind != .editor or leaf.active_doc_id != doc_id) continue;
         if (replacement == null) {
             const next = app.docs.items[@min(replacement_idx, app.docs.items.len - 1)];
-            const loaded = if (app.ensureDocLoaded(next)) next else app.firstUsableDoc() orelse try newScratchDoc(app);
+            const loaded = if (lifecycle_startup.ensureDocLoaded(app, next)) next else lifecycle_startup.firstUsableDoc(app) orelse try newScratchDoc(app);
             replacement = loaded.id;
         }
         leaf.active_doc_id = replacement;
     }
     if (old_recovery) |key| {
         app.obsolete_recovery.append(app.gpa, key) catch {};
-        if (!app.flushSession()) app.scheduleSession();
+        if (!lifecycle_startup.flushSession(app)) lifecycle_startup.scheduleSession(app);
     } else {
-        app.scheduleSession();
+        lifecycle_startup.scheduleSession(app);
     }
-    app.updateWindowTitle();
+    ui_layout.updateWindowTitle(app);
     platform.c.sweep_window_invalidate();
 }
 
@@ -375,6 +382,6 @@ pub fn closeDocsMatching(app: *App, keep_id: u32, mode: CloseMode) void {
     }
     for (ids.items) |id| closeDocById(app, id, true) catch {};
     if (kept_dirty > 0) {
-        app.showToast(platform.c.SWEEP_NOTICE_INFO, "Unsaved tabs kept open", "Save or close them individually");
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_INFO, "Unsaved tabs kept open", "Save or close them individually");
     }
 }

@@ -4,7 +4,9 @@ const theme = @import("../../workspace/theme.zig");
 const settings_mod = @import("../../workspace/settings.zig");
 const pane_tree = @import("../../workspace/pane_tree.zig");
 const intellisense_ui = @import("../intellisense_ui.zig");
-const app_mod = @import("../application.zig");
+const app_mod = @import("../state.zig");
+const ui_layout = @import("../ui/layout.zig");
+const ui_lsp = @import("../ui/lsp_bridge.zig");
 const render_sidebar = @import("sidebar.zig");
 const render_editor = @import("editor.zig");
 const render_terminal = @import("terminal.zig");
@@ -14,8 +16,8 @@ const Rect = pane_tree.Rect;
 const SidebarActionKind = app_mod.SidebarActionKind;
 
 pub fn render(app: *App) void {
-    const appearance = app.currentAppearance();
-    const cp = app.currentChromePalette();
+    const appearance = ui_layout.currentAppearance(app);
+    const cp = ui_layout.currentChromePalette(app);
     const sp = appearance.syntax;
     const m = app.settings.metrics();
 
@@ -31,25 +33,25 @@ pub fn render(app: *App) void {
 
     renderTitlebar(app, cp, m);
 
-    if (app.effectiveSidebarWidth() > 0.5) {
+    if (ui_layout.effectiveSidebarWidth(app) > 0.5) {
         render_sidebar.render(app, cp, sp, m);
     }
 
     app.render_leaves.clearRetainingCapacity();
     app.panes.collectLeaves(app.gpa, &app.render_leaves) catch return;
 
-    const multi = app.multiplePanesVisible();
+    const multi = ui_layout.multiplePanesVisible(app);
     var focused_vp: ?Rect = null;
     for (app.render_leaves.items) |leaf| {
         if (app.panes.zoomed_pane_id) |zid| {
             if (leaf.id != zid) continue;
         }
         const focused = leaf.id == app.panes.focused_pane_id;
-        if (focused) app.observeLspFocus(leaf.active_doc_id, leaf.kind == .editor);
+        if (focused) ui_lsp.observeLspFocus(app, leaf.active_doc_id, leaf.kind == .editor);
         if (leaf.kind == .editor) {
             if (focused) {
                 app.session_editor_focus = leaf.id;
-                focused_vp = app.editorViewportRect(leaf);
+                focused_vp = ui_layout.editorViewportRect(app, leaf);
             }
             render_editor.render(app, leaf, focused, multi, cp, sp, m);
         } else {
@@ -83,7 +85,7 @@ fn renderTitlebar(app: *App, cp: theme.ChromePalette, m: settings_mod.UiMetrics)
         platform.drawLine(0, m.titlebar_height - 0.5, app.client_w, m.titlebar_height - 0.5, 1.0, false, cp.border, 130);
     }
 
-    app.updateTabLayout();
+    ui_layout.updateTabLayout(app);
     app.tab_bar.render(app.docs.items, cp, has_backdrop, win_active);
     platform.c.sweep_window_set_caption_drag_region(app.tab_bar.captionStart(), 138.0, m.titlebar_height);
 }
@@ -96,14 +98,14 @@ fn renderIntelliSenseOverlays(
     m: settings_mod.UiMetrics,
 ) void {
     app.completion_popup = null;
-    const cdoc = app.completionEditor() orelse {
+    const cdoc = ui_lsp.completionEditor(app) orelse {
         app.completion_was_open = false;
         app.completion_sel_init = false;
         app.hover_bounds = null;
         return;
     };
     const vp = focused_vp orelse return;
-    const code_x = vp.x + app.gutterWidth(cdoc) + m.code_padding_left;
+    const code_x = vp.x + ui_layout.gutterWidth(app, cdoc) + m.code_padding_left;
     app.completion_popup = intellisense_ui.layoutCompletion(
         &app.lsp,
         cdoc,
@@ -207,7 +209,7 @@ fn renderPointerTooltip(app: *const App, cp: theme.ChromePalette) void {
             .header_close_folder => "Close Folder",
             else => return,
         };
-        const sidebar = app.sidebarRect();
+        const sidebar = ui_layout.sidebarRect(app);
         const i = std.mem.indexOfScalar(SidebarActionKind, &app_mod.sidebar_header_actions, kind).?;
         drawPointerTooltip(app, .{ .x = render_sidebar.headerActionX(sidebar.width, @intCast(i)), .y = sidebar.y + 6, .width = 20, .height = 20 }, label, "", cp, 520);
     } else if (platform.c.sweep_window_is_active()) {

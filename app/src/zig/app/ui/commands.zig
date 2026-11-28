@@ -4,7 +4,16 @@ const doc_mod = @import("../../editor/document.zig");
 const commands = @import("../../workspace/commands.zig");
 const lsp_mod = @import("../lsp.zig");
 const workspace_trust = @import("../workspace_trust.zig");
-const app_mod = @import("../application.zig");
+const app_mod = @import("../state.zig");
+const lifecycle_save = @import("../lifecycle/save.zig");
+const lifecycle_startup = @import("../lifecycle/startup.zig");
+const lifecycle_terminal = @import("../lifecycle/terminal.zig");
+const lifecycle_workspace = @import("../lifecycle/workspace.zig");
+const ui_dialogs = @import("dialogs.zig");
+const ui_layout = @import("layout.zig");
+const ui_lsp = @import("lsp_bridge.zig");
+const ui_menus = @import("menus.zig");
+const ui_sidebar = @import("sidebar.zig");
 
 const App = app_mod.App;
 const Document = doc_mod.Document;
@@ -14,55 +23,55 @@ pub fn executeCommand(app: *App, cmd: CommandId) void {
     const now = platform.tickMs();
     const doc_opt = app.activeEditorDoc();
     switch (cmd) {
-        .new_file => _ = app.newScratchDoc() catch {},
+        .new_file => _ = lifecycle_workspace.newScratchDoc(app) catch {},
         .open_file => {
-            app.prepareForModal(false);
+            ui_dialogs.prepareForModal(app, false);
             var buf: [4096]u8 = undefined;
             var len: usize = 0;
             if (platform.c.sweep_open_file_dialog(&buf, buf.len, &len) and len > 0) {
-                app.openFile(buf[0..len]) catch {};
+                lifecycle_workspace.openFile(app, buf[0..len]) catch {};
             }
         },
         .open_folder => {
-            app.prepareForModal(false);
+            ui_dialogs.prepareForModal(app, false);
             var buf: [4096]u8 = undefined;
             var len: usize = 0;
             if (platform.c.sweep_open_folder_dialog(&buf, buf.len, &len) and len > 0) {
-                app.openFolder(buf[0..len], .explicit) catch {};
+                lifecycle_workspace.openFolder(app, buf[0..len], .explicit) catch {};
             }
         },
         .save_file => if (doc_opt) |d| {
-            app.saveDocument(d, false, .none);
+            lifecycle_save.saveDocument(app, d, false, .none);
         },
         .save_file_as => if (doc_opt) |d| {
-            app.saveDocument(d, true, .none);
+            lifecycle_save.saveDocument(app, d, true, .none);
         },
         .close_tab => if (doc_opt) |d| {
-            app.closeDocById(d.id, false) catch {};
+            lifecycle_workspace.closeDocById(app, d.id, false) catch {};
         },
-        .quick_open => app.openQuickOpen(),
-        .goto_line => app.openGoToLine(),
-        .find => app.openFindReplace(false),
-        .find_replace => app.openFindReplace(true),
+        .quick_open => ui_dialogs.openQuickOpen(app),
+        .goto_line => ui_dialogs.openGoToLine(app),
+        .find => ui_dialogs.openFindReplace(app, false),
+        .find_replace => ui_dialogs.openFindReplace(app, true),
         .toggle_sidebar => {
-            app.startSidebarToggle(!app.settings.show_sidebar);
+            ui_layout.startSidebarToggle(app, !app.settings.show_sidebar);
         },
-        .toggle_terminal => app.toggleTerminal() catch {},
-        .split_terminal => app.openNewTerminalSplit(null),
-        .kill_terminal => app.killFocusedTerminal(),
-        .open_terminal_profile => app.openShellMenu(false),
-        .select_default_terminal_profile => app.openShellMenu(true),
+        .toggle_terminal => lifecycle_terminal.toggleTerminal(app) catch {},
+        .split_terminal => lifecycle_terminal.openNewTerminalSplit(app, null),
+        .kill_terminal => lifecycle_terminal.killFocusedTerminal(app),
+        .open_terminal_profile => ui_menus.openShellMenu(app, false),
+        .select_default_terminal_profile => ui_menus.openShellMenu(app, true),
         .split_editor_right => {
             const did = if (doc_opt) |d| d.id else null;
             _ = app.panes.splitPane(app.gpa, app.panes.focused_pane_id, .horizontal, 0.5, .editor, did, null) catch {};
-            app.scheduleSession();
-            app.layoutWorkspace();
+            lifecycle_startup.scheduleSession(app);
+            ui_layout.layoutWorkspace(app);
         },
         .split_editor_down => {
             const did = if (doc_opt) |d| d.id else null;
             _ = app.panes.splitPane(app.gpa, app.panes.focused_pane_id, .vertical, 0.5, .editor, did, null) catch {};
-            app.scheduleSession();
-            app.layoutWorkspace();
+            lifecycle_startup.scheduleSession(app);
+            ui_layout.layoutWorkspace(app);
         },
         .toggle_zoom_pane => {
             if (app.panes.zoomed_pane_id != null) {
@@ -70,141 +79,141 @@ pub fn executeCommand(app: *App, cmd: CommandId) void {
             } else {
                 app.panes.zoomed_pane_id = app.panes.focused_pane_id;
             }
-            app.layoutWorkspace();
+            ui_layout.layoutWorkspace(app);
         },
-        .close_pane => app.closeFocusedPane(),
+        .close_pane => lifecycle_terminal.closeFocusedPane(app),
         .next_tab => cycleTab(app, 1),
         .prev_tab => cycleTab(app, -1),
-        .open_settings => app.openSettings(),
-        .toggle_theme => app.setTheme(if (app.currentAppearance().chrome.is_dark) .light else .dark),
-        .theme_auto => app.setTheme(.auto),
-        .theme_dark => app.setTheme(.dark),
-        .theme_light => app.setTheme(.light),
+        .open_settings => ui_dialogs.openSettings(app),
+        .toggle_theme => ui_layout.setTheme(app, if (ui_layout.currentAppearance(app).chrome.is_dark) .light else .dark),
+        .theme_auto => ui_layout.setTheme(app, .auto),
+        .theme_dark => ui_layout.setTheme(app, .dark),
+        .theme_light => ui_layout.setTheme(app, .light),
         .focus_next_region => cycleRegionFocus(app, false),
         .toggle_line_numbers => app.settings.show_line_numbers = !app.settings.show_line_numbers,
         .toggle_cursor_blink => {
             app.settings.cursor_blink = !app.settings.cursor_blink;
-            app.resetCursorBlink();
+            ui_layout.resetCursorBlink(app);
         },
         .select_next_occurrence => if (doc_opt) |d| {
-            app.rememberCursor(d);
+            ui_layout.rememberCursor(app, d);
             _ = d.selectNextOccurrence(app.gpa) catch {};
-            if (app.panes.focusedLeaf()) |leaf| app.ensureCaretVisible(d, leaf);
+            if (app.panes.focusedLeaf()) |leaf| ui_layout.ensureCaretVisible(app, d, leaf);
         },
         .toggle_line_comment => if (doc_opt) |d| {
             d.toggleLineComment(app.gpa, now) catch {};
-            app.markDocChanged(d);
+            ui_lsp.markDocChanged(app, d);
         },
         .move_line_up => if (doc_opt) |d| {
             d.moveLinesUp(app.gpa, now) catch {};
-            app.markDocChanged(d);
+            ui_lsp.markDocChanged(app, d);
         },
         .move_line_down => if (doc_opt) |d| {
             d.moveLinesDown(app.gpa, now) catch {};
-            app.markDocChanged(d);
+            ui_lsp.markDocChanged(app, d);
         },
         .duplicate_line, .copy_line_up => if (doc_opt) |d| {
             const revision = d.table.revision;
             if (cmd == .copy_line_up) d.duplicateLinesUp(app.gpa, now) catch {} else d.duplicateLines(app.gpa, now) catch {};
             if (d.table.revision != revision) {
-                app.markDocChanged(d);
-                app.updateWindowTitle();
+                ui_lsp.markDocChanged(app, d);
+                ui_layout.updateWindowTitle(app);
             }
-            app.revealEditorSelection(d);
+            ui_layout.revealEditorSelection(app, d);
         },
-        .format_document => if (doc_opt) |d| app.formatDocument(d),
+        .format_document => if (doc_opt) |d| lifecycle_save.formatDocument(app, d),
         .delete_line => if (doc_opt) |d| {
             d.deleteLines(app.gpa, now) catch {};
-            app.markDocChanged(d);
+            ui_lsp.markDocChanged(app, d);
         },
         .undo => if (doc_opt) |d| {
             _ = d.undo(app.gpa) catch {};
-            app.markDocChanged(d);
-            app.updateWindowTitle();
+            ui_lsp.markDocChanged(app, d);
+            ui_layout.updateWindowTitle(app);
         },
         .redo => if (doc_opt) |d| {
             _ = d.redo(app.gpa) catch {};
-            app.markDocChanged(d);
-            app.updateWindowTitle();
+            ui_lsp.markDocChanged(app, d);
+            ui_layout.updateWindowTitle(app);
         },
         .zoom_in => {
             if (app.settings.editor_font_size < 32) {
                 app.settings.editor_font_size += 1;
-                app.applyFontSettings();
+                ui_layout.applyFontSettings(app);
             }
         },
         .zoom_out => {
             if (app.settings.editor_font_size > 9) {
                 app.settings.editor_font_size -= 1;
-                app.applyFontSettings();
+                ui_layout.applyFontSettings(app);
             }
         },
         .zoom_reset => {
             app.settings.editor_font_size = 14;
-            app.applyFontSettings();
+            ui_layout.applyFontSettings(app);
         },
-        .new_file_in_workspace => app.beginSidebarNewFile(.{ .selection = app.selected_sidebar_node }),
-        .new_folder_in_workspace => app.beginSidebarNewFolder(.{ .selection = app.selected_sidebar_node }),
+        .new_file_in_workspace => ui_sidebar.beginSidebarNewFile(app, .{ .selection = app.selected_sidebar_node }),
+        .new_folder_in_workspace => ui_sidebar.beginSidebarNewFolder(app, .{ .selection = app.selected_sidebar_node }),
         .rename_file => {
-            if (app.currentSelectedOrActiveTarget()) |tgt| {
-                app.beginSidebarRename(tgt.path, tgt.is_dir);
+            if (ui_sidebar.currentSelectedOrActiveTarget(app)) |tgt| {
+                ui_sidebar.beginSidebarRename(app, tgt.path, tgt.is_dir);
             }
         },
         .delete_file => {
-            if (app.currentSelectedOrActiveTarget()) |tgt| {
-                app.beginSidebarDelete(tgt.path, tgt.is_dir);
+            if (ui_sidebar.currentSelectedOrActiveTarget(app)) |tgt| {
+                ui_sidebar.beginSidebarDelete(app, tgt.path, tgt.is_dir);
             }
         },
         .reveal_in_explorer => {
-            if (app.currentSelectedOrActiveTarget()) |tgt| {
+            if (ui_sidebar.currentSelectedOrActiveTarget(app)) |tgt| {
                 _ = platform.c.sweep_reveal_in_explorer(tgt.path.ptr, tgt.path.len);
             } else if (app.tree.root_path) |r| {
                 _ = platform.c.sweep_reveal_in_explorer(r.ptr, r.len);
             }
         },
-        .collapse_folders => app.collapseAllFolders(),
+        .collapse_folders => ui_sidebar.collapseAllFolders(app),
         .trigger_suggest => {
-            if (app.completionEditor()) |doc| {
+            if (ui_lsp.completionEditor(app)) |doc| {
                 if (app.lsp_enabled and lsp_mod.supports(doc.path orelse "") and doc.cursors.items.items.len == 1 and doc.cursors.primarySelection().isEmpty()) {
                     app.completion_wake = null;
-                    app.dismissCompletion();
+                    ui_lsp.dismissCompletion(app);
                     app.lsp.requestExplicit(app.gpa, doc, app.tree.root_path) catch {};
-                    app.reportLspFailure();
+                    ui_lsp.reportLspFailure(app);
                 }
             }
         },
         .trigger_parameter_hints => {
-            if (app.completionEditor()) |doc| {
+            if (ui_lsp.completionEditor(app)) |doc| {
                 if (app.lsp_enabled and lsp_mod.supports(doc.path orelse "") and doc.cursors.items.items.len == 1) {
                     app.lsp.requestSignatureHelp(app.gpa, doc, app.tree.root_path, null, false);
                 }
             }
         },
         .show_hover => {
-            if (app.completionEditor()) |doc| {
+            if (ui_lsp.completionEditor(app)) |doc| {
                 if (app.lsp_enabled and doc.cursors.items.items.len == 1) {
                     const off = doc.cursors.primarySelection().head;
                     app.hover_active_offset = off;
-                    app.triggerHoverAt(doc, off);
+                    ui_lsp.triggerHoverAt(app, doc, off);
                 }
             }
         },
         .goto_definition => {
-            if (app.completionEditor()) |doc| {
+            if (ui_lsp.completionEditor(app)) |doc| {
                 if (app.lsp_enabled and lsp_mod.supports(doc.path orelse "")) {
                     app.lsp.requestDefinition(app.gpa, doc, app.tree.root_path, doc.cursors.primarySelection().head, true);
                 }
             }
         },
-        .next_problem => app.jumpDiagnostic(true),
-        .prev_problem => app.jumpDiagnostic(false),
+        .next_problem => ui_lsp.jumpDiagnostic(app, true),
+        .prev_problem => ui_lsp.jumpDiagnostic(app, false),
         .toggle_line_ending => {
             if (doc_opt) |d| {
                 const next_eol: doc_mod.LineEnding = if (d.table.line_ending == .lf) .crlf else .lf;
                 d.convertLineEndings(app.gpa, next_eol, now) catch {};
-                app.markDocChanged(d);
-                app.updateWindowTitle();
-                app.showToast(platform.c.SWEEP_NOTICE_INFO, "Line Endings", next_eol.label());
+                ui_lsp.markDocChanged(app, d);
+                ui_layout.updateWindowTitle(app);
+                ui_layout.showToast(app, platform.c.SWEEP_NOTICE_INFO, "Line Endings", next_eol.label());
             }
         },
         .trust_workspace => workspaceTrustAction(app, doc_opt, true),
@@ -213,10 +222,10 @@ pub fn executeCommand(app: *App, cmd: CommandId) void {
         .restart_lsp => {
             if (app.lsp_enabled) {
                 resetLanguageServers(app);
-                if (app.focusedEditorDocument()) |doc| {
-                    app.observeLspFocus(doc.id, true);
+                if (ui_lsp.focusedEditorDocument(app)) |doc| {
+                    ui_lsp.observeLspFocus(app, doc.id, true);
                 }
-                app.showToast(platform.c.SWEEP_NOTICE_INFO, "Language Servers Restarted", "LSP sessions will reinitialize on demand.");
+                ui_layout.showToast(app, platform.c.SWEEP_NOTICE_INFO, "Language Servers Restarted", "LSP sessions will reinitialize on demand.");
             }
         },
     }
@@ -245,7 +254,7 @@ pub fn onWorkspaceTrustPrompt(ctx: ?*anyopaque) callconv(.c) void {
     app.trust.ensureLoaded(app.gpa);
     if (app.trust.isTrusted(folder)) return;
 
-    app.openDialog(.workspace_trust, .{
+    ui_dialogs.openDialog(app, .workspace_trust, .{
         .kind = platform.c.SWEEP_DIALOG_WORKSPACE_TRUST,
         .selected = 0,
         .title = platform.text("Trust this folder?"),
@@ -254,8 +263,8 @@ pub fn onWorkspaceTrustPrompt(ctx: ?*anyopaque) callconv(.c) void {
         .replace_text = platform.text(""),
         .items = null,
         .item_count = 0,
-        .settings = app.makeUserSettingsStruct(),
-        .palette = app.currentChromeStruct(),
+        .settings = ui_dialogs.makeUserSettingsStruct(app),
+        .palette = ui_layout.currentChromeStruct(app),
         .find_replace_mode = false,
         .find_case_sensitive = false,
         .find_whole_word = false,
@@ -277,7 +286,7 @@ pub fn acceptWorkspaceTrust(app: *App, shown_folder: []const u8) void {
 
 fn approveWorkspaceFolder(app: *App, folder: []const u8) bool {
     app.trust.approve(app.gpa, folder) catch {
-        app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Could Not Save Trust", "The folder remains restricted.");
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Could Not Save Trust", "The folder remains restricted.");
         return false;
     };
     app.lsp_focused_doc = null;
@@ -288,7 +297,7 @@ fn workspaceTrustAction(app: *App, doc: ?*Document, approve: ?bool) void {
     const path = if (doc) |d| d.path else null;
     var scratch: workspace_trust.PathBuffer = undefined;
     const folder = workspace_trust.effectiveFolder(app.tree.root_path, path, &scratch) catch {
-        app.showToast(platform.c.SWEEP_NOTICE_INFO, "Workspace Restricted", "Open an existing folder or saved file to manage trust.");
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_INFO, "Workspace Restricted", "Open an existing folder or saved file to manage trust.");
         return;
     };
     app.trust.ensureLoaded(app.gpa);
@@ -298,7 +307,7 @@ fn workspaceTrustAction(app: *App, doc: ?*Document, approve: ?bool) void {
         } else {
             stopWorkspaceTools(app, folder);
             app.trust.revoke(app.gpa, folder) catch {
-                app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Could Not Save Revocation", "The folder is restricted for this window, but the revocation could not be saved.");
+                ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Could Not Save Revocation", "The folder is restricted for this window, but the revocation could not be saved.");
                 return;
             };
         }
@@ -309,7 +318,7 @@ fn workspaceTrustAction(app: *App, doc: ?*Document, approve: ?bool) void {
         "Folder Trusted; Active File Restricted"
     else
         "Workspace Trusted";
-    app.showToast(platform.c.SWEEP_NOTICE_INFO, title, folder);
+    ui_layout.showToast(app, platform.c.SWEEP_NOTICE_INFO, title, folder);
 }
 
 pub fn stopWorkspaceTools(app: *App, folder: ?[]const u8) void {
@@ -321,13 +330,13 @@ pub fn stopWorkspaceTools(app: *App, folder: ?[]const u8) void {
 }
 
 pub fn resetLanguageServers(app: *App) void {
-    app.dismissCompletion();
-    app.clearHover();
+    ui_lsp.dismissCompletion(app);
+    ui_lsp.clearHover(app);
     app.lsp.restartAll(app.gpa);
     app.lsp_focused_doc = null;
     app.lsp_warm_pending = false;
     app.lsp_warm_deadline = null;
-    app.rescheduleLspWake();
+    ui_lsp.rescheduleLspWake(app);
 }
 
 pub fn cycleTab(app: *App, delta: isize) void {
@@ -342,11 +351,11 @@ pub fn cycleTab(app: *App, delta: isize) void {
     }
     const n: isize = @intCast(app.docs.items.len);
     const next_idx: usize = @intCast(@mod(@as(isize, @intCast(cur)) + delta, n));
-    app.selectTab(next_idx);
+    ui_layout.selectTab(app, next_idx);
 }
 
 pub fn cycleRegionFocus(app: *App, reverse: bool) void {
-    const has_sidebar = app.effectiveSidebarWidth() > 0.5 and app.tree.root_path != null;
+    const has_sidebar = ui_layout.effectiveSidebarWidth(app) > 0.5 and app.tree.root_path != null;
     app.render_leaves.clearRetainingCapacity();
     app.panes.collectLeaves(app.gpa, &app.render_leaves) catch return;
 
@@ -388,6 +397,6 @@ pub fn cycleRegionFocus(app: *App, reverse: bool) void {
         const pane_idx = next_slot - @intFromBool(has_sidebar);
         app.panes.focused_pane_id = visible_ids[pane_idx];
     }
-    app.resetCursorBlink();
+    ui_layout.resetCursorBlink(app);
     platform.c.sweep_window_invalidate();
 }

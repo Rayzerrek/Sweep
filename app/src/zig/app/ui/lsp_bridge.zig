@@ -3,7 +3,10 @@ const platform = @import("../../windows/platform.zig");
 const doc_mod = @import("../../editor/document.zig");
 const lsp_mod = @import("../lsp.zig");
 const snippet_mod = @import("../snippet.zig");
-const app_mod = @import("../application.zig");
+const app_mod = @import("../state.zig");
+const lifecycle_startup = @import("../lifecycle/startup.zig");
+const lifecycle_workspace = @import("../lifecycle/workspace.zig");
+const ui_layout = @import("layout.zig");
 
 const App = app_mod.App;
 const Document = doc_mod.Document;
@@ -63,7 +66,7 @@ pub fn clearHover(app: *App) void {
 }
 
 pub fn markDocChanged(app: *App, doc: *Document) void {
-    app.scheduleSession();
+    lifecycle_startup.scheduleSession(app);
     clearHover(app);
     if (!app.lsp_enabled or !lsp_mod.supports(doc.path orelse "")) return;
     if (doc.usesLargeFileMode()) {
@@ -95,7 +98,7 @@ pub fn jumpDiagnostic(app: *App, forward: bool) void {
     const doc = app.activeEditorDoc() orelse return;
     const diags = app.lsp.diagnosticsFor(doc);
     if (diags.len == 0) {
-        app.showToast(platform.c.SWEEP_NOTICE_INFO, "Problems", "No diagnostics in current file");
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_INFO, "Problems", "No diagnostics in current file");
         return;
     }
     const head = doc.cursors.primarySelection().head;
@@ -121,10 +124,10 @@ pub fn jumpDiagnostic(app: *App, forward: bool) void {
     }
     const target = diags[chosen];
     doc.cursors.setSingle(app.gpa, Selection.caret(@min(target.start, doc.table.totalBytes()))) catch {};
-    if (app.panes.focusedLeaf()) |leaf| app.ensureCaretVisible(doc, leaf);
+    if (app.panes.focusedLeaf()) |leaf| ui_layout.ensureCaretVisible(app, doc, leaf);
     app.hover_active_offset = target.start;
     app.lsp.dismissHover();
-    app.resetCursorBlink();
+    ui_layout.resetCursorBlink(app);
     platform.c.sweep_window_invalidate();
 }
 
@@ -277,9 +280,9 @@ pub fn onLspMessage(ctx: ?*anyopaque, token: u32, bytes: [*c]const u8, len: usiz
         var def = def_val;
         defer def.deinit(app.gpa);
         if (def.empty_explicit) {
-            app.showToast(platform.c.SWEEP_NOTICE_INFO, "Definition", "No definition found");
+            ui_layout.showToast(app, platform.c.SWEEP_NOTICE_INFO, "Definition", "No definition found");
         } else if (def.path.len > 0) {
-            app.openFile(def.path) catch {};
+            lifecycle_workspace.openFile(app, def.path) catch {};
             if (app.activeEditorDoc()) |doc| {
                 // Only move the caret if opening the target actually activated it.
                 if (doc.path) |p| {
@@ -287,8 +290,8 @@ pub fn onLspMessage(ctx: ?*anyopaque, token: u32, bytes: [*c]const u8, len: usiz
                         const target_off = lsp_mod.utf16ToOffset(&doc.table, def.line, def.character) orelse
                             doc.table.lineColToOffset(def.line, def.character);
                         doc.cursors.setSingle(app.gpa, Selection.caret(target_off)) catch {};
-                        if (app.panes.focusedLeaf()) |leaf| app.ensureCaretVisible(doc, leaf);
-                        app.resetCursorBlink();
+                        if (app.panes.focusedLeaf()) |leaf| ui_layout.ensureCaretVisible(app, doc, leaf);
+                        ui_layout.resetCursorBlink(app);
                         platform.c.sweep_window_invalidate();
                     }
                 }
@@ -301,7 +304,7 @@ pub fn onLspMessage(ctx: ?*anyopaque, token: u32, bytes: [*c]const u8, len: usiz
 pub fn reportLspFailure(app: *App) void {
     const message = app.lsp.failureMessage();
     if (app.lsp.takeFailure()) |server| {
-        app.showToast(platform.c.SWEEP_NOTICE_WARNING, server.label(), if (message.len != 0) message else "Check the language server installation and PATH.");
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_WARNING, server.label(), if (message.len != 0) message else "Check the language server installation and PATH.");
     }
 }
 
@@ -354,7 +357,7 @@ pub fn acceptCompletion(app: *App, doc: *Document) void {
         platform.tickMs(),
     ) catch {
         dismissCompletion(app);
-        app.showToast(platform.c.SWEEP_NOTICE_WARNING, "Completion unavailable", "Could not apply the selected edit.");
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_WARNING, "Completion unavailable", "Could not apply the selected edit.");
         return;
     };
     const inside_parens = exp.inside_call_parens;
@@ -363,9 +366,9 @@ pub fn acceptCompletion(app: *App, doc: *Document) void {
     if (inside_parens) {
         app.lsp.requestSignatureHelp(app.gpa, doc, app.tree.root_path, "(", false);
     }
-    app.updateWindowTitle();
-    if (app.panes.focusedLeaf()) |pane| app.ensureCaretVisible(doc, pane);
-    app.resetCursorBlink();
+    ui_layout.updateWindowTitle(app);
+    if (app.panes.focusedLeaf()) |pane| ui_layout.ensureCaretVisible(app, doc, pane);
+    ui_layout.resetCursorBlink(app);
     platform.c.sweep_window_invalidate();
 }
 

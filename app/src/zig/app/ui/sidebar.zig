@@ -1,7 +1,10 @@
 const std = @import("std");
 const platform = @import("../../windows/platform.zig");
 const file_tree = @import("../../workspace/file_tree.zig");
-const app_mod = @import("../application.zig");
+const app_mod = @import("../state.zig");
+const lifecycle_workspace = @import("../lifecycle/workspace.zig");
+const ui_commands = @import("commands.zig");
+const ui_layout = @import("layout.zig");
 const ui_dialogs = @import("dialogs.zig");
 
 const App = app_mod.App;
@@ -22,10 +25,10 @@ pub fn findNodeByPath(app: *const App, path: []const u8) ?usize {
 
 pub fn beginSidebarInlineNew(app: *App, kind: SidebarInlineKind, target: file_tree.CreateTarget) void {
     if (app.tree.root_path == null) {
-        if (kind == .new_file) _ = app.newScratchDoc() catch {} else app.executeCommand(.open_folder);
+        if (kind == .new_file) _ = lifecycle_workspace.newScratchDoc(app) catch {} else ui_commands.executeCommand(app, .open_folder);
         return;
     }
-    if (!app.settings.show_sidebar) app.startSidebarToggle(true);
+    if (!app.settings.show_sidebar) ui_layout.startSidebarToggle(app, true);
 
     if (target == .root) {
         app.selected_sidebar_node = null;
@@ -57,13 +60,13 @@ pub fn beginSidebarInlineNew(app: *App, kind: SidebarInlineKind, target: file_tr
     app.sidebar_inline_anchor = 0;
     app.sidebar_focused = true;
     ensureSidebarVisRowVisible(app, insert_vis);
-    app.resetCursorBlink();
+    ui_layout.resetCursorBlink(app);
     platform.c.sweep_window_invalidate();
 }
 
 pub fn beginSidebarInlineRename(app: *App, node_idx: usize) void {
     if (node_idx >= app.tree.nodes.items.len) return;
-    if (!app.settings.show_sidebar) app.startSidebarToggle(true);
+    if (!app.settings.show_sidebar) ui_layout.startSidebarToggle(app, true);
 
     const node = app.tree.nodes.items[node_idx];
     app.sidebar_inline_kind = .rename;
@@ -90,12 +93,12 @@ pub fn beginSidebarInlineRename(app: *App, node_idx: usize) void {
             break;
         }
     }
-    app.resetCursorBlink();
+    ui_layout.resetCursorBlink(app);
     platform.c.sweep_window_invalidate();
 }
 
 pub fn ensureSidebarVisRowVisible(app: *App, vis_idx: usize) void {
-    const view_h = app.sidebarScrollMetrics(0).viewport_len;
+    const view_h = ui_layout.sidebarScrollMetrics(app, 0).viewport_len;
     const row_top = @as(f32, @floatFromInt(vis_idx)) * 24.0;
     var v = app.target_sidebar_scroll;
     if (row_top < v) {
@@ -103,7 +106,7 @@ pub fn ensureSidebarVisRowVisible(app: *App, vis_idx: usize) void {
     } else if (row_top + 24.0 > v + view_h) {
         v = row_top + 24.0 - view_h;
     }
-    app.setScrollForTarget(.sidebar_v, v, .absolute);
+    ui_layout.setScrollForTarget(app, .sidebar_v, v, .absolute);
 }
 
 pub fn cancelSidebarInline(app: *App) void {
@@ -128,7 +131,7 @@ pub fn commitSidebarInline(app: *App) void {
 
     if (kind == .rename) {
         if (!file_tree.isSafeRelativeName(raw_text, false)) {
-            app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Invalid Name", "Name cannot contain path separators or traversal segments.");
+            ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Invalid Name", "Name cannot contain path separators or traversal segments.");
             platform.c.sweep_window_invalidate();
             return;
         }
@@ -149,21 +152,21 @@ pub fn commitSidebarInline(app: *App) void {
                             for (app.docs.items) |d| {
                                 if (d.path) |dp| {
                                     if (std.ascii.eqlIgnoreCase(dp, old_path)) {
-                                        app.setDocumentPath(d, new_path) catch {};
+                                        lifecycle_workspace.setDocumentPath(app, d, new_path) catch {};
                                     } else if (is_dir and dp.len > old_path.len and (dp[old_path.len] == '\\' or dp[old_path.len] == '/') and std.ascii.eqlIgnoreCase(dp[0..old_path.len], old_path)) {
                                         if (std.fmt.allocPrint(app.gpa, "{s}{s}", .{ new_path, dp[old_path.len..] })) |updated| {
                                             defer app.gpa.free(updated);
-                                            app.setDocumentPath(d, updated) catch {};
+                                            lifecycle_workspace.setDocumentPath(app, d, updated) catch {};
                                         } else |_| {}
                                     }
                                 }
                             }
-                            app.updateWindowTitle();
-                            app.refreshFileTree(null) catch {};
+                            ui_layout.updateWindowTitle(app);
+                            lifecycle_workspace.refreshFileTree(app, null) catch {};
                             app.selected_sidebar_node = findNodeByPath(app, new_path);
-                            app.showToast(platform.c.SWEEP_NOTICE_SUCCESS, "Renamed", app_mod.baseName(new_path));
+                            ui_layout.showToast(app, platform.c.SWEEP_NOTICE_SUCCESS, "Renamed", app_mod.baseName(new_path));
                         } else {
-                            app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Rename Failed", raw_text);
+                            ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Rename Failed", raw_text);
                         }
                     } else |_| {}
                 }
@@ -174,7 +177,7 @@ pub fn commitSidebarInline(app: *App) void {
     }
 
     if (!file_tree.isSafeRelativeName(raw_text, true)) {
-        app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Invalid Path", "Path must stay inside the workspace.");
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Invalid Path", "Path must stay inside the workspace.");
         platform.c.sweep_window_invalidate();
         return;
     }
@@ -192,7 +195,7 @@ pub fn commitSidebarInline(app: *App) void {
             _ = platform.c.sweep_create_dir(pdir.ptr, pdir.len);
         }
         platform.writeFile(full_path, "") catch |err| {
-            app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Create Failed", @errorName(err));
+            ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Create Failed", @errorName(err));
             return;
         };
         var expand_rel: ?[]const u8 = null;
@@ -201,10 +204,10 @@ pub fn commitSidebarInline(app: *App) void {
                 expand_rel = std.fs.path.dirname(full_path[root.len + 1 ..]);
             }
         }
-        app.refreshFileTree(expand_rel) catch {};
+        lifecycle_workspace.refreshFileTree(app, expand_rel) catch {};
         app.selected_sidebar_node = findNodeByPath(app, full_path);
-        app.openFile(full_path) catch {};
-        app.showToast(platform.c.SWEEP_NOTICE_SUCCESS, "Created File", app_mod.baseName(full_path));
+        lifecycle_workspace.openFile(app, full_path) catch {};
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_SUCCESS, "Created File", app_mod.baseName(full_path));
     } else if (kind == .new_folder) {
         if (platform.c.sweep_create_dir(full_path.ptr, full_path.len)) {
             var expand_rel: ?[]const u8 = null;
@@ -213,11 +216,11 @@ pub fn commitSidebarInline(app: *App) void {
                     expand_rel = full_path[root.len + 1 ..];
                 }
             }
-            app.refreshFileTree(expand_rel) catch {};
+            lifecycle_workspace.refreshFileTree(app, expand_rel) catch {};
             app.selected_sidebar_node = findNodeByPath(app, full_path);
-            app.showToast(platform.c.SWEEP_NOTICE_SUCCESS, "Created Folder", app_mod.baseName(full_path));
+            ui_layout.showToast(app, platform.c.SWEEP_NOTICE_SUCCESS, "Created Folder", app_mod.baseName(full_path));
         } else {
-            app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Create Folder Failed", raw_text);
+            ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Create Folder Failed", raw_text);
         }
     }
     platform.c.sweep_window_invalidate();
@@ -245,7 +248,7 @@ pub fn inlineInsertText(app: *App, text: []const u8) void {
         app.sidebar_inline_cursor = c + 1;
         app.sidebar_inline_anchor = app.sidebar_inline_cursor;
     }
-    app.resetCursorBlink();
+    ui_layout.resetCursorBlink(app);
     platform.c.sweep_window_invalidate();
 }
 
@@ -307,7 +310,7 @@ pub fn handleSidebarInlineKey(app: *App, vk: u32, ctrl: bool, shift: bool, alt: 
             },
             else => return false,
         }
-        app.resetCursorBlink();
+        ui_layout.resetCursorBlink(app);
         platform.c.sweep_window_invalidate();
         return true;
     }
@@ -369,7 +372,7 @@ pub fn handleSidebarInlineKey(app: *App, vk: u32, ctrl: bool, shift: bool, alt: 
         },
         else => return false,
     }
-    app.resetCursorBlink();
+    ui_layout.resetCursorBlink(app);
     platform.c.sweep_window_invalidate();
     return true;
 }
@@ -407,7 +410,7 @@ pub fn beginSidebarDelete(app: *App, path: []const u8, is_dir: bool) void {
         .items = null,
         .item_count = 0,
         .settings = ui_dialogs.makeUserSettingsStruct(app),
-        .palette = ui_dialogs.currentChromeStruct(app),
+        .palette = ui_layout.currentChromeStruct(app),
         .find_replace_mode = false,
         .find_case_sensitive = false,
         .find_whole_word = false,

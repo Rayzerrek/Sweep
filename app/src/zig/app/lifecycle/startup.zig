@@ -4,7 +4,10 @@ const doc_mod = @import("../../editor/document.zig");
 const pane_tree = @import("../../workspace/pane_tree.zig");
 const config_mod = @import("../config.zig");
 const session_mod = @import("../session.zig");
-const app_mod = @import("../application.zig");
+const app_mod = @import("../state.zig");
+const ui_commands = @import("../ui/commands.zig");
+const ui_layout = @import("../ui/layout.zig");
+const ui_lsp = @import("../ui/lsp_bridge.zig");
 const lifecycle_workspace = @import("workspace.zig");
 
 const App = app_mod.App;
@@ -37,7 +40,7 @@ pub fn loadStartupState(app: *App, show_sidebar: bool, smoke_test: bool) !void {
     app.sidebar_anim_width = if (app.settings.show_sidebar) app.settings.sidebar_width else 0;
     app.sidebar_spring.snap(app.sidebar_anim_width);
     app.sidebar_anim_active = false;
-    if (app.docs.items.len == 0) _ = try app.newScratchDoc();
+    if (app.docs.items.len == 0) _ = try lifecycle_workspace.newScratchDoc(app);
 }
 
 pub fn loadStartupWorker(app: *App, show_sidebar: bool) void {
@@ -73,8 +76,8 @@ fn processStartupArgs(app: *App) !bool {
         const path = platform.absolutePath(app.gpa, arg) catch continue;
         defer app.gpa.free(path);
         switch (platform.c.sweep_path_kind(path.ptr, path.len)) {
-            platform.c.SWEEP_PATH_DIRECTORY => try app.openFolder(path, .explicit),
-            platform.c.SWEEP_PATH_FILE => try app.openFile(path),
+            platform.c.SWEEP_PATH_DIRECTORY => try lifecycle_workspace.openFolder(app, path, .explicit),
+            platform.c.SWEEP_PATH_FILE => try lifecycle_workspace.openFile(app, path),
             else => {},
         }
     }
@@ -87,7 +90,7 @@ fn restoreSession(app: *App, restore_workspace: bool) !void {
     const state = saved.value;
     if (restore_workspace) {
         if (state.folder) |folder| {
-            if (platform.c.sweep_path_is_dir(folder.ptr, folder.len)) app.openFolder(folder, .restore) catch {};
+            if (platform.c.sweep_path_is_dir(folder.ptr, folder.len)) lifecycle_workspace.openFolder(app, folder, .restore) catch {};
         }
     }
 
@@ -102,8 +105,8 @@ fn restoreSession(app: *App, restore_workspace: bool) !void {
         if (try restoreTab(app, tab, id, restore_workspace)) |doc| app.docs.appendAssumeCapacity(doc);
     }
     if (!restore_workspace) {
-        if (app.focusedEditorDocument() == null and app.docs.items.len != 0) {
-            app.assignDocToFocusedEditorPane(app.docs.items[0].id);
+        if (ui_lsp.focusedEditorDocument(app) == null and app.docs.items.len != 0) {
+            lifecycle_workspace.assignDocToFocusedEditorPane(app, app.docs.items[0].id);
         }
         return;
     }
@@ -123,7 +126,7 @@ fn restoreSession(app: *App, restore_workspace: bool) !void {
         for (leaves.items) |leaf| {
             if (leaf.active_doc_id) |id| break :blk id;
         }
-        const doc = firstUsableDoc(app) orelse try app.newScratchDoc();
+        const doc = firstUsableDoc(app) orelse try lifecycle_workspace.newScratchDoc(app);
         break :blk doc.id;
     };
     for (leaves.items) |leaf| {
@@ -364,7 +367,7 @@ pub fn flushSession(app: *App) bool {
     app.session_deadline = null;
     platform.c.sweep_window_schedule_session_wake(0);
     rememberSession(app) catch |err| {
-        if (!app.session_write_warned) app.showToast(platform.c.SWEEP_NOTICE_WARNING, "Session recovery not updated", @errorName(err));
+        if (!app.session_write_warned) ui_layout.showToast(app, platform.c.SWEEP_NOTICE_WARNING, "Session recovery not updated", @errorName(err));
         app.session_write_warned = true;
         return false;
     };
@@ -393,7 +396,7 @@ pub fn onSessionWake(ctx: ?*anyopaque) callconv(.c) void {
     }
     app.session_deadline = null;
     rememberSession(app) catch |err| {
-        if (!app.session_write_warned) app.showToast(platform.c.SWEEP_NOTICE_WARNING, "Session recovery not updated", @errorName(err));
+        if (!app.session_write_warned) ui_layout.showToast(app, platform.c.SWEEP_NOTICE_WARNING, "Session recovery not updated", @errorName(err));
         app.session_write_warned = true;
         return;
     };
@@ -407,33 +410,33 @@ pub fn finishInitialLayout(app: *App) void {
     if (app.workspace_index) |job| {
         if (job.ready()) lifecycle_workspace.onWorkspaceIndexWake(app) else platform.c.sweep_window_schedule_workspace_index_wake(true);
     }
-    app.layoutWorkspace();
+    ui_layout.layoutWorkspace(app);
     for (app.docs.items) |doc| {
         if (doc.pending_view) |view| {
             restoreDocView(app, doc, view);
             if (view.scroll_y == null) {
-                if (app.panes.focusedLeaf()) |pane| app.ensureCaretVisible(doc, pane);
+                if (app.panes.focusedLeaf()) |pane| ui_layout.ensureCaretVisible(app, doc, pane);
             }
         }
     }
     if (!app.session_layout_restored) {
         if (app.panes.focusedLeaf()) |pane| {
-            if (app.activeEditorDoc()) |doc| app.ensureCaretVisible(doc, pane);
+            if (app.activeEditorDoc()) |doc| ui_layout.ensureCaretVisible(app, doc, pane);
         }
     }
-    app.updateWindowTitle();
-    app.resetCursorBlink();
-    if (app.config_failed) app.showToast(platform.c.SWEEP_NOTICE_WARNING, "Lua configuration ignored", "Check %LOCALAPPDATA%\\Sweep\\config.lua.");
+    ui_layout.updateWindowTitle(app);
+    ui_layout.resetCursorBlink(app);
+    if (app.config_failed) ui_layout.showToast(app, platform.c.SWEEP_NOTICE_WARNING, "Lua configuration ignored", "Check %LOCALAPPDATA%\\Sweep\\config.lua.");
     if (app.startup_open_error) |msg| {
-        app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Open Failed", msg);
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Open Failed", msg);
         app.startup_open_error = null;
     }
     if (app.session_restore_failed) {
-        app.showToast(platform.c.SWEEP_NOTICE_WARNING, "Session recovery could not be loaded", "Sweep left the existing recovery files in %LOCALAPPDATA%\\Sweep.");
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_WARNING, "Session recovery could not be loaded", "Sweep left the existing recovery files in %LOCALAPPDATA%\\Sweep.");
     } else if (app.session_conflict) {
-        app.showToast(platform.c.SWEEP_NOTICE_WARNING, "Unsaved changes opened as a recovered copy", "The original file changed, is unavailable, or is already open.");
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_WARNING, "Unsaved changes opened as a recovered copy", "The original file changed, is unavailable, or is already open.");
     } else if (app.restore_session and app.session_lock == null) {
-        app.showToast(platform.c.SWEEP_NOTICE_WARNING, "Session recovery unavailable", "Only one Sweep window can own the session store at a time.");
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_WARNING, "Session recovery unavailable", "Only one Sweep window can own the session store at a time.");
     }
-    app.queueWorkspaceTrustPrompt();
+    ui_commands.queueWorkspaceTrustPrompt(app);
 }

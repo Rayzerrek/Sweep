@@ -3,18 +3,21 @@ const platform = @import("../../windows/platform.zig");
 const doc_mod = @import("../../editor/document.zig");
 const visual_col = @import("../../editor/visual_col.zig");
 const lsp_mod = @import("../lsp.zig");
-const app_mod = @import("../application.zig");
+const app_mod = @import("../state.zig");
+const lifecycle_startup = @import("../lifecycle/startup.zig");
+const lifecycle_workspace = @import("../lifecycle/workspace.zig");
+const ui_commands = @import("../ui/commands.zig");
+const ui_dialogs = @import("../ui/dialogs.zig");
+const ui_layout = @import("../ui/layout.zig");
+const ui_lsp = @import("../ui/lsp_bridge.zig");
+const ui_menus = @import("../ui/menus.zig");
+const ui_sidebar = @import("../ui/sidebar.zig");
 const pointer = @import("pointer.zig");
 
 const App = app_mod.App;
 const Document = doc_mod.Document;
 
-pub const ColumnSelection = struct {
-    anchor_line: usize,
-    anchor_col: usize,
-    line: usize,
-    col: usize,
-};
+const ColumnSelection = app_mod.ColumnSelection;
 
 fn handleEditorShortcut(app: *App, doc: *Document, vk: u32, ctrl: bool, shift: bool, alt: bool) bool {
     const now = platform.tickMs();
@@ -29,17 +32,17 @@ fn handleEditorShortcut(app: *App, doc: *Document, vk: u32, ctrl: bool, shift: b
                 'U' => doc.setLineComment(app.gpa, now, false) catch {},
                 'X' => doc.trimTrailingWhitespace(app.gpa, now) catch {},
                 'D' => {
-                    app.rememberCursor(doc);
+                    ui_layout.rememberCursor(app, doc);
                     _ = doc.cursors.skipNextOccurrence(app.gpa, &doc.table) catch false;
                 },
-                'I' => app.executeCommand(.show_hover),
+                'I' => ui_commands.executeCommand(app, .show_hover),
                 else => {},
             };
             if (doc.table.revision != revision) {
-                app.markDocChanged(doc);
-                app.updateWindowTitle();
+                ui_lsp.markDocChanged(app, doc);
+                ui_layout.updateWindowTitle(app);
             }
-            app.revealEditorSelection(doc);
+            ui_layout.revealEditorSelection(app, doc);
             return true;
         }
     }
@@ -51,12 +54,12 @@ fn handleEditorShortcut(app: *App, doc: *Document, vk: u32, ctrl: bool, shift: b
                 return true;
             },
             'L' => {
-                app.rememberCursor(doc);
+                ui_layout.rememberCursor(app, doc);
                 doc.cursors.selectLines(app.gpa, &doc.table) catch {};
             },
             'U' => doc.cursor_undo.undo(app.gpa, revision, &doc.cursors) catch {},
             0x71 => {
-                app.rememberCursor(doc);
+                ui_layout.rememberCursor(app, doc);
                 _ = doc.cursors.selectAllWords(app.gpa, &doc.table) catch 0;
             },
             0xDB => doc.outdentLines(app.gpa, now) catch {},
@@ -72,16 +75,16 @@ fn handleEditorShortcut(app: *App, doc: *Document, vk: u32, ctrl: bool, shift: b
         switch (vk) {
             'K' => doc.deleteLines(app.gpa, now) catch {},
             'L' => {
-                app.rememberCursor(doc);
+                ui_layout.rememberCursor(app, doc);
                 _ = doc.selectAllOccurrences(app.gpa) catch 0;
             },
             'Z' => {
-                app.executeCommand(.redo);
+                ui_commands.executeCommand(app, .redo);
                 return true;
             },
             0x0D => doc.insertLineAbove(app.gpa, now) catch {},
             0xDC => {
-                app.rememberCursor(doc);
+                ui_layout.rememberCursor(app, doc);
                 doc.cursors.jumpToBracket(&doc.table);
             },
             else => return false,
@@ -90,21 +93,21 @@ fn handleEditorShortcut(app: *App, doc: *Document, vk: u32, ctrl: bool, shift: b
         switch (vk) {
             'A' => doc.toggleBlockComment(app.gpa, now) catch {},
             'F' => {
-                app.executeCommand(.format_document);
+                ui_commands.executeCommand(app, .format_document);
                 return true;
             },
             'I' => {
-                app.rememberCursor(doc);
+                ui_layout.rememberCursor(app, doc);
                 doc.cursors.insertCursorsAtLineEnds(app.gpa, &doc.table) catch {};
             },
             0x26, 0x28 => {
-                app.executeCommand(if (vk == 0x26) .copy_line_up else .duplicate_line);
+                ui_commands.executeCommand(app, if (vk == 0x26) .copy_line_up else .duplicate_line);
                 return true;
             },
             else => return false,
         }
     } else if (ctrl and alt and !shift and (vk == 0x26 or vk == 0x28)) {
-        app.rememberCursor(doc);
+        ui_layout.rememberCursor(app, doc);
         doc.cursors.addCursorVertical(app.gpa, &doc.table, if (vk == 0x26) -1 else 1) catch {};
     } else if (alt and !ctrl and !shift) {
         switch (vk) {
@@ -118,7 +121,7 @@ fn handleEditorShortcut(app: *App, doc: *Document, vk: u32, ctrl: bool, shift: b
                 if (app.active_dialog != .find_replace) return false;
                 platform.c.sweep_dialog_close();
                 app.active_dialog = .none;
-                app.selectFindMatches(doc);
+                ui_layout.selectFindMatches(app, doc);
                 return true;
             },
             else => return false,
@@ -126,16 +129,16 @@ fn handleEditorShortcut(app: *App, doc: *Document, vk: u32, ctrl: bool, shift: b
     } else return false;
 
     if (doc.table.revision != revision) {
-        app.markDocChanged(doc);
-        app.updateWindowTitle();
+        ui_lsp.markDocChanged(app, doc);
+        ui_layout.updateWindowTitle(app);
     }
-    app.revealEditorSelection(doc);
+    ui_layout.revealEditorSelection(app, doc);
     return true;
 }
 
 fn columnSelect(app: *App, doc: *Document, vk: u32) !void {
     const leaf = app.panes.focusedLeaf().?;
-    const viewport = app.editorViewportRect(leaf);
+    const viewport = ui_layout.editorViewportRect(app, leaf);
     const page: usize = @intFromFloat(@max(1, @floor(viewport.height / app.ed_cell_h) - 1));
     const primary = doc.cursors.primarySelection();
     const anchor = doc.table.offsetToLineCol(primary.anchor);
@@ -163,7 +166,7 @@ fn columnSelect(app: *App, doc: *Document, vk: u32) !void {
     for (first..last + 1) |line| width = @max(width, doc.table.lineRange(line).end - doc.table.lineRange(line).start);
     try app.line_buf.ensureTotalCapacity(app.gpa, width);
     try cursors.items.ensureTotalCapacity(app.gpa, last - first + 1);
-    app.rememberCursor(doc);
+    ui_layout.rememberCursor(app, doc);
     cursors.items.clearRetainingCapacity();
     for (first..last + 1) |line| {
         const start = doc.table.lineRange(line).start;
@@ -175,7 +178,7 @@ fn columnSelect(app: *App, doc: *Document, vk: u32) !void {
     }
     cursors.primary = selection.line - first;
     app.column_selection = selection;
-    app.revealEditorSelection(doc);
+    ui_layout.revealEditorSelection(app, doc);
 }
 
 fn columnSelectionLine(app: *App, doc: *const Document, line: usize) ![]const u8 {
@@ -186,20 +189,20 @@ fn columnSelectionLine(app: *App, doc: *const Document, line: usize) ![]const u8
 }
 
 fn scrollEditorShortcut(app: *App, doc: *Document, down: bool, page: bool) void {
-    const viewport = app.editorViewportRect(app.panes.focusedLeaf().?);
+    const viewport = ui_layout.editorViewportRect(app, app.panes.focusedLeaf().?);
     const step = if (page) @max(app.ed_cell_h, viewport.height - app.ed_cell_h) else app.ed_cell_h;
     const delta = if (down) step else -step;
-    doc.scroll_y = std.math.clamp(doc.scroll_y + delta, 0, app.maxScrollY(doc, viewport.height));
+    doc.scroll_y = std.math.clamp(doc.scroll_y + delta, 0, ui_layout.maxScrollY(app, doc, viewport.height));
     doc.target_scroll_y = doc.scroll_y;
-    app.scheduleSession();
+    lifecycle_startup.scheduleSession(app);
     platform.c.sweep_window_invalidate();
 }
 
 pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(.c) bool {
     const app: *App = @ptrCast(@alignCast(ctx.?));
     if (!down) return false;
-    defer app.resumeWorkspaceIndex();
-    app.dismissTabPath();
+    defer lifecycle_workspace.resumeWorkspaceIndex(app);
+    ui_layout.dismissTabPath(app);
 
     const ctrl = (mods & platform.c.SWEEP_MOD_CTRL) != 0;
     const shift = (mods & platform.c.SWEEP_MOD_SHIFT) != 0;
@@ -211,13 +214,13 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
     if (!column_key and vk != 0x10 and vk != 0x11 and vk != 0x12) app.column_selection = null;
 
     const explicit_completion = app.lsp_enabled and ctrl and !shift and !alt and vk == 0x20;
-    if (if (explicit_completion or app.lsp.items.items.len != 0) app.completionEditor() else null) |doc| {
+    if (if (explicit_completion or app.lsp.items.items.len != 0) ui_lsp.completionEditor(app) else null) |doc| {
         if (explicit_completion) {
             if (doc.path) |path| {
                 if (lsp_mod.supports(path) and doc.cursors.items.items.len == 1 and doc.cursors.primarySelection().isEmpty()) {
-                    app.dismissCompletion();
+                    ui_lsp.dismissCompletion(app);
                     app.lsp.requestExplicit(app.gpa, doc, app.tree.root_path) catch {};
-                    app.reportLspFailure();
+                    ui_lsp.reportLspFailure(app);
                     return true;
                 }
             }
@@ -229,14 +232,14 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
         if (completion_key and !ctrl and !shift and !alt and app.completion_popup != null and app.lsp.visible(doc)) {
             const rows = app.completion_popup.?.count;
             switch (vk) {
-                0x26, 0x28 => app.moveCompletionSelection(rows, vk == 0x28),
-                0x21, 0x22 => app.pageCompletionSelection(rows, vk == 0x22),
+                0x26, 0x28 => ui_lsp.moveCompletionSelection(app, rows, vk == 0x28),
+                0x21, 0x22 => ui_lsp.pageCompletionSelection(app, rows, vk == 0x22),
                 0x09, 0x0D => {
-                    app.acceptCompletion(doc);
+                    ui_lsp.acceptCompletion(app, doc);
                     return true;
                 },
                 0x1B => {
-                    app.dismissCompletion();
+                    ui_lsp.dismissCompletion(app);
                     return true;
                 },
                 else => unreachable,
@@ -250,16 +253,16 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
         else => false,
     };
     if (is_nav_or_chord) {
-        app.dismissCompletion();
+        ui_lsp.dismissCompletion(app);
         if (vk != 0x1B) app.lsp.dismissSignatureHelp();
-        app.clearHover();
+        ui_lsp.clearHover(app);
     }
 
     switch (app.context_menu.handleKey(vk)) {
         .not_open => {},
         .consumed => return true,
         .trigger => |act| {
-            app.executeContextMenuAction(act);
+            ui_menus.executeContextMenuAction(app, act);
             return true;
         },
     }
@@ -274,9 +277,9 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
     }
 
     if (app.sidebar_inline_kind != .none) {
-        if (app.handleSidebarInlineKey(vk, ctrl, shift, alt)) return true;
+        if (ui_sidebar.handleSidebarInlineKey(app, vk, ctrl, shift, alt)) return true;
     }
-    if (app.completionEditor()) |doc| {
+    if (ui_lsp.completionEditor(app)) |doc| {
         if (handleEditorShortcut(app, doc, vk, ctrl, shift, alt)) return true;
         if (column_key) {
             columnSelect(app, doc, vk) catch {};
@@ -285,50 +288,50 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
     } else app.editor_chord_deadline = null;
 
     if (!ctrl and !shift and !alt and vk == 0x70) { // F1
-        app.openCommandPalette();
+        ui_dialogs.openCommandPalette(app);
         return true;
     }
     if (!ctrl and !alt and vk == 0x75) { // F6 / Shift+F6: cycle Windows UI region focus
-        app.cycleRegionFocus(shift);
+        ui_commands.cycleRegionFocus(app, shift);
         return true;
     }
     // Global shortcuts
     if (ctrl and shift and !alt) {
         switch (vk) {
             'P' => {
-                app.openCommandPalette();
+                ui_dialogs.openCommandPalette(app);
                 return true;
             },
             'O' => {
-                app.executeCommand(.open_folder);
+                ui_commands.executeCommand(app, .open_folder);
                 return true;
             },
             'S' => {
-                app.executeCommand(.save_file_as);
+                ui_commands.executeCommand(app, .save_file_as);
                 return true;
             },
             'W' => {
-                app.executeCommand(.close_pane);
+                ui_commands.executeCommand(app, .close_pane);
                 return true;
             },
             'Q' => {
-                app.executeCommand(.kill_terminal);
+                ui_commands.executeCommand(app, .kill_terminal);
                 return true;
             },
             'E' => {
-                app.executeCommand(.toggle_zoom_pane);
+                ui_commands.executeCommand(app, .toggle_zoom_pane);
                 return true;
             },
             0x20 => {
-                app.executeCommand(.trigger_parameter_hints);
+                ui_commands.executeCommand(app, .trigger_parameter_hints);
                 return true;
             },
             0xC0 => {
-                app.executeCommand(.split_terminal);
+                ui_commands.executeCommand(app, .split_terminal);
                 return true;
             }, // Ctrl+Shift+`
             0x09 => {
-                app.executeCommand(.prev_tab);
+                ui_commands.executeCommand(app, .prev_tab);
                 return true;
             }, // Ctrl+Shift+Tab
             else => {},
@@ -338,87 +341,87 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
         switch (vk) {
             'N' => {
                 if (app.sidebar_focused and app.tree.root_path != null) {
-                    app.beginSidebarNewFile(.{ .selection = app.selected_sidebar_node });
+                    ui_sidebar.beginSidebarNewFile(app, .{ .selection = app.selected_sidebar_node });
                 } else {
-                    app.executeCommand(.new_file);
+                    ui_commands.executeCommand(app, .new_file);
                 }
                 return true;
             },
             'O' => {
-                app.executeCommand(.open_file);
+                ui_commands.executeCommand(app, .open_file);
                 return true;
             },
             'S' => {
-                app.executeCommand(.save_file);
+                ui_commands.executeCommand(app, .save_file);
                 return true;
             },
             'W', 0x73 => { // Ctrl+W or Ctrl+F4
-                app.executeCommand(.close_tab);
+                ui_commands.executeCommand(app, .close_tab);
                 return true;
             },
             'P' => {
-                app.executeCommand(.quick_open);
+                ui_commands.executeCommand(app, .quick_open);
                 return true;
             },
             'G' => {
-                app.executeCommand(.goto_line);
+                ui_commands.executeCommand(app, .goto_line);
                 return true;
             },
             'F' => {
-                app.executeCommand(.find);
+                ui_commands.executeCommand(app, .find);
                 return true;
             },
             'H' => {
-                app.executeCommand(.find_replace);
+                ui_commands.executeCommand(app, .find_replace);
                 return true;
             },
             'B' => {
-                app.executeCommand(.toggle_sidebar);
+                ui_commands.executeCommand(app, .toggle_sidebar);
                 return true;
             },
             0x20 => { // Ctrl+Space: trigger LSP completion
-                app.executeCommand(.trigger_suggest);
+                ui_commands.executeCommand(app, .trigger_suggest);
                 return true;
             },
             0xC0 => {
-                app.executeCommand(.toggle_terminal);
+                ui_commands.executeCommand(app, .toggle_terminal);
                 return true;
             }, // Ctrl+`
             0xDC => {
-                app.executeCommand(.split_editor_right);
+                ui_commands.executeCommand(app, .split_editor_right);
                 return true;
             }, // Ctrl+\
             0xBC => {
-                app.executeCommand(.open_settings);
+                ui_commands.executeCommand(app, .open_settings);
                 return true;
             }, // Ctrl+,
             0xBB => {
-                app.executeCommand(.zoom_in);
+                ui_commands.executeCommand(app, .zoom_in);
                 return true;
             }, // Ctrl+=
             0xBD => {
-                app.executeCommand(.zoom_out);
+                ui_commands.executeCommand(app, .zoom_out);
                 return true;
             }, // Ctrl+-
             '0' => {
-                app.executeCommand(.zoom_reset);
+                ui_commands.executeCommand(app, .zoom_reset);
                 return true;
             },
             '1'...'9' => {
                 const tab_idx = vk - '1';
                 if (tab_idx < app.docs.items.len) {
-                    app.assignDocToFocusedEditorPane(app.docs.items[tab_idx].id);
-                    app.updateWindowTitle();
+                    lifecycle_workspace.assignDocToFocusedEditorPane(app, app.docs.items[tab_idx].id);
+                    ui_layout.updateWindowTitle(app);
                     platform.c.sweep_window_invalidate();
                 }
                 return true;
             },
             0x09, 0x22 => { // Ctrl+Tab or Ctrl+PageDown
-                app.executeCommand(.next_tab);
+                ui_commands.executeCommand(app, .next_tab);
                 return true;
             },
             0x21 => { // Ctrl+PageUp
-                app.executeCommand(.prev_tab);
+                ui_commands.executeCommand(app, .prev_tab);
                 return true;
             },
             else => {},
@@ -427,22 +430,22 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
     if (alt and !ctrl and !shift) {
         switch (vk) {
             0x25 => {
-                if (app.panes.focusDirection(app.gpa, .left) catch false) app.scheduleSession();
+                if (app.panes.focusDirection(app.gpa, .left) catch false) lifecycle_startup.scheduleSession(app);
                 platform.c.sweep_window_invalidate();
                 return true;
             },
             0x26 => {
-                if (app.panes.focusDirection(app.gpa, .up) catch false) app.scheduleSession();
+                if (app.panes.focusDirection(app.gpa, .up) catch false) lifecycle_startup.scheduleSession(app);
                 platform.c.sweep_window_invalidate();
                 return true;
             },
             0x27 => {
-                if (app.panes.focusDirection(app.gpa, .right) catch false) app.scheduleSession();
+                if (app.panes.focusDirection(app.gpa, .right) catch false) lifecycle_startup.scheduleSession(app);
                 platform.c.sweep_window_invalidate();
                 return true;
             },
             0x28 => {
-                if (app.panes.focusDirection(app.gpa, .down) catch false) app.scheduleSession();
+                if (app.panes.focusDirection(app.gpa, .down) catch false) lifecycle_startup.scheduleSession(app);
                 platform.c.sweep_window_invalidate();
                 return true;
             },
@@ -451,26 +454,26 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
     }
 
     if (!ctrl and !alt and vk == 0x77) { // F8 / Shift+F8 next/prev diagnostic
-        app.executeCommand(if (shift) .prev_problem else .next_problem);
+        ui_commands.executeCommand(app, if (shift) .prev_problem else .next_problem);
         return true;
     }
     if (!ctrl and !shift and !alt and vk == 0x7B) { // F12 Go to Definition
-        app.executeCommand(.goto_definition);
+        ui_commands.executeCommand(app, .goto_definition);
         return true;
     }
 
     if (!ctrl and !alt and vk == 0x72) { // F3 / Shift+F3 find next/prev
-        if (app.completionEditor()) |d| {
+        if (ui_lsp.completionEditor(app)) |d| {
             if (d.search.query.items.len > 0) {
                 if (d.search.matches.items.len == 0) {
                     d.search.findAll(app.gpa, &d.table, d.cursors.primarySelection().head) catch {};
                 }
                 const match_opt = if (shift) d.search.prevMatch() else d.search.nextMatch();
                 if (match_opt) |mr| {
-                    app.rememberCursor(d);
+                    ui_layout.rememberCursor(app, d);
                     d.cursors.setSingle(app.gpa, .{ .anchor = mr.start, .head = mr.end }) catch {};
-                    if (app.panes.focusedLeaf()) |l| app.ensureCaretVisible(d, l);
-                    app.resetCursorBlink();
+                    if (app.panes.focusedLeaf()) |l| ui_layout.ensureCaretVisible(app, d, l);
+                    ui_layout.resetCursorBlink(app);
                     platform.c.sweep_window_invalidate();
                 }
             }
@@ -480,12 +483,12 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
 
     if (!ctrl and !shift and !alt) {
         if (vk == 0x71) { // F2
-            app.executeCommand(.rename_file);
+            ui_commands.executeCommand(app, .rename_file);
             return true;
         }
         if (app.sidebar_focused) {
             if (vk == 0x2E) { // Delete in sidebar
-                app.executeCommand(.delete_file);
+                ui_commands.executeCommand(app, .delete_file);
                 return true;
             }
             const vis = app.tree.visible_indices.items;
@@ -505,7 +508,7 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
                     else
                         @min(cur_vis + 1, vis.len - 1);
                     app.selected_sidebar_node = vis[next_vis];
-                    app.ensureSidebarVisRowVisible(next_vis);
+                    ui_sidebar.ensureSidebarVisRowVisible(app, next_vis);
                     platform.c.sweep_window_invalidate();
                     return true;
                 } else if (vk == 0x25 or vk == 0x27) { // Left / Right
@@ -538,7 +541,7 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
                                 app.dir_expand_start_ms = platform.timeMs();
                                 app.tree.toggleDir(app.gpa, sel) catch {};
                             } else {
-                                app.openFile(node.full_path) catch {};
+                                lifecycle_workspace.openFile(app, node.full_path) catch {};
                             }
                             platform.c.sweep_window_invalidate();
                             return true;
@@ -566,7 +569,7 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
     }
 
     // Editor pane key handling
-    const doc = app.completionEditor() orelse return false;
+    const doc = ui_lsp.completionEditor(app) orelse return false;
     const leaf = app.panes.focusedLeaf();
     const now = platform.tickMs();
 
@@ -575,23 +578,23 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
             0x23, 0x24, 0x25, 0x27 => true,
             else => false,
         };
-        if (moves_cursor or (!shift and vk == 'A')) app.rememberCursor(doc);
+        if (moves_cursor or (!shift and vk == 'A')) ui_layout.rememberCursor(app, doc);
         if (shift and !moves_cursor) return false;
         switch (vk) {
             'Z' => {
-                app.executeCommand(.undo);
+                ui_commands.executeCommand(app, .undo);
                 return true;
             },
             'Y' => {
-                app.executeCommand(.redo);
+                ui_commands.executeCommand(app, .redo);
                 return true;
             },
             'D' => {
-                app.executeCommand(.select_next_occurrence);
+                ui_commands.executeCommand(app, .select_next_occurrence);
                 return true;
             },
             0xBF => {
-                app.executeCommand(.toggle_line_comment);
+                ui_commands.executeCommand(app, .toggle_line_comment);
                 return true;
             }, // Ctrl+/
             'A' => {
@@ -610,8 +613,8 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
                 if (doc.cutText(app.gpa, now)) |txt| {
                     defer app.gpa.free(txt);
                     platform.writeClipboard(txt);
-                    app.markDocChanged(doc);
-                    app.updateWindowTitle();
+                    ui_lsp.markDocChanged(app, doc);
+                    ui_layout.updateWindowTitle(app);
                     platform.c.sweep_window_invalidate();
                 } else |_| {}
                 return true;
@@ -629,39 +632,39 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
             },
             0x25 => {
                 doc.cursors.moveWordLeft(&doc.table, shift);
-                app.resetCursorBlink();
+                ui_layout.resetCursorBlink(app);
                 platform.c.sweep_window_invalidate();
                 return true;
             },
             0x27 => {
                 doc.cursors.moveWordRight(&doc.table, shift);
-                app.resetCursorBlink();
+                ui_layout.resetCursorBlink(app);
                 platform.c.sweep_window_invalidate();
                 return true;
             },
             0x24 => {
                 doc.cursors.moveDocStart(app.gpa, shift) catch {};
-                if (leaf) |l| app.ensureCaretVisible(doc, l);
+                if (leaf) |l| ui_layout.ensureCaretVisible(app, doc, l);
                 platform.c.sweep_window_invalidate();
                 return true;
             },
             0x23 => {
                 doc.cursors.moveDocEnd(app.gpa, &doc.table, shift) catch {};
-                if (leaf) |l| app.ensureCaretVisible(doc, l);
+                if (leaf) |l| ui_layout.ensureCaretVisible(app, doc, l);
                 platform.c.sweep_window_invalidate();
                 return true;
             },
             0x08 => {
                 doc.backspace(app.gpa, true, now) catch {};
-                app.markDocChanged(doc);
-                app.updateWindowTitle();
+                ui_lsp.markDocChanged(app, doc);
+                ui_layout.updateWindowTitle(app);
                 platform.c.sweep_window_invalidate();
                 return true;
             },
             0x2E => {
                 doc.deleteForward(app.gpa, true, now) catch {};
-                app.markDocChanged(doc);
-                app.updateWindowTitle();
+                ui_lsp.markDocChanged(app, doc);
+                ui_layout.updateWindowTitle(app);
                 platform.c.sweep_window_invalidate();
                 return true;
             },
@@ -671,14 +674,14 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
 
     if (!ctrl and !alt) {
         switch (vk) {
-            0x1B, 0x21...0x28 => app.rememberCursor(doc),
+            0x1B, 0x21...0x28 => ui_layout.rememberCursor(app, doc),
             else => {},
         }
         switch (vk) {
             0x1B => { // Escape
                 if (app.lsp.sig_help != null or app.lsp.hover_info != null or app.hover_active_offset != null) {
                     app.lsp.dismissSignatureHelp();
-                    app.clearHover();
+                    ui_lsp.clearHover(app);
                 } else if (app.active_dialog == .find_replace) {
                     platform.c.sweep_dialog_close();
                     app.active_dialog = .none;
@@ -692,24 +695,24 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
             0x08 => {
                 const revision = doc.table.revision;
                 doc.backspace(app.gpa, false, now) catch return true;
-                if (doc.table.revision != revision) app.markDocChanged(doc);
+                if (doc.table.revision != revision) ui_lsp.markDocChanged(app, doc);
                 if (doc.table.revision != revision and doc.cursors.items.items.len == 1) {
                     if (app.lsp.is_incomplete or !app.lsp.retargetToCaret(doc)) {
                         const head = doc.cursors.primarySelection().head;
                         if (head > 0 and doc.path != null) {
-                            if (doc.table.byteAt(head - 1)) |b| app.scheduleCompletion(doc, &.{b});
+                            if (doc.table.byteAt(head - 1)) |b| ui_lsp.scheduleCompletion(app, doc, &.{b});
                         } else {
-                            app.dismissCompletion();
+                            ui_lsp.dismissCompletion(app);
                         }
                     } else {
                         app.lsp.resolveSelected(app.gpa);
                     }
                 } else {
-                    app.dismissCompletion();
+                    ui_lsp.dismissCompletion(app);
                 }
-                app.updateWindowTitle();
-                if (leaf) |l| app.ensureCaretVisible(doc, l);
-                app.resetCursorBlink();
+                ui_layout.updateWindowTitle(app);
+                if (leaf) |l| ui_layout.ensureCaretVisible(app, doc, l);
+                ui_layout.resetCursorBlink(app);
                 platform.c.sweep_window_invalidate();
                 return true;
             },
@@ -718,17 +721,17 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
                     if (doc.cutText(app.gpa, now)) |txt| {
                         defer app.gpa.free(txt);
                         platform.writeClipboard(txt);
-                        app.markDocChanged(doc);
-                        app.updateWindowTitle();
+                        ui_lsp.markDocChanged(app, doc);
+                        ui_layout.updateWindowTitle(app);
                         platform.c.sweep_window_invalidate();
                     } else |_| {}
                     return true;
                 }
                 doc.deleteForward(app.gpa, false, now) catch {};
-                app.markDocChanged(doc);
-                app.updateWindowTitle();
-                if (leaf) |l| app.ensureCaretVisible(doc, l);
-                app.resetCursorBlink();
+                ui_lsp.markDocChanged(app, doc);
+                ui_layout.updateWindowTitle(app);
+                if (leaf) |l| ui_layout.ensureCaretVisible(app, doc, l);
+                ui_layout.resetCursorBlink(app);
                 platform.c.sweep_window_invalidate();
                 return true;
             },
@@ -740,65 +743,65 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
             },
             0x0D => {
                 doc.insertNewline(app.gpa, now) catch {};
-                app.markDocChanged(doc);
-                app.updateWindowTitle();
-                if (leaf) |l| app.ensureCaretVisible(doc, l);
-                app.resetCursorBlink();
+                ui_lsp.markDocChanged(app, doc);
+                ui_layout.updateWindowTitle(app);
+                if (leaf) |l| ui_layout.ensureCaretVisible(app, doc, l);
+                ui_layout.resetCursorBlink(app);
                 platform.c.sweep_window_invalidate();
                 return true;
             },
             0x09 => {
                 if (shift) doc.outdentLines(app.gpa, now) catch {} else doc.indentOrTab(app.gpa, now) catch {};
-                app.markDocChanged(doc);
-                app.updateWindowTitle();
-                app.resetCursorBlink();
+                ui_lsp.markDocChanged(app, doc);
+                ui_layout.updateWindowTitle(app);
+                ui_layout.resetCursorBlink(app);
                 platform.c.sweep_window_invalidate();
                 return true;
             },
             0x25 => {
                 doc.cursors.moveLeft(&doc.table, shift);
-                app.resetCursorBlink();
+                ui_layout.resetCursorBlink(app);
                 platform.c.sweep_window_invalidate();
                 return true;
             },
             0x27 => {
                 doc.cursors.moveRight(&doc.table, shift);
-                app.resetCursorBlink();
+                ui_layout.resetCursorBlink(app);
                 platform.c.sweep_window_invalidate();
                 return true;
             },
             0x26 => {
                 doc.cursors.moveVertical(&doc.table, -1, shift);
-                if (leaf) |l| app.ensureCaretVisible(doc, l);
-                app.resetCursorBlink();
+                if (leaf) |l| ui_layout.ensureCaretVisible(app, doc, l);
+                ui_layout.resetCursorBlink(app);
                 platform.c.sweep_window_invalidate();
                 return true;
             },
             0x28 => {
                 doc.cursors.moveVertical(&doc.table, 1, shift);
-                if (leaf) |l| app.ensureCaretVisible(doc, l);
-                app.resetCursorBlink();
+                if (leaf) |l| ui_layout.ensureCaretVisible(app, doc, l);
+                ui_layout.resetCursorBlink(app);
                 platform.c.sweep_window_invalidate();
                 return true;
             },
             0x24 => {
                 doc.cursors.moveHome(&doc.table, shift);
-                app.resetCursorBlink();
+                ui_layout.resetCursorBlink(app);
                 platform.c.sweep_window_invalidate();
                 return true;
             },
             0x23 => {
                 doc.cursors.moveEnd(&doc.table, shift);
-                app.resetCursorBlink();
+                ui_layout.resetCursorBlink(app);
                 platform.c.sweep_window_invalidate();
                 return true;
             },
             0x21, 0x22 => {
-                const height = if (leaf) |l| app.editorViewportRect(l).height else app.client_h;
+                const height = if (leaf) |l| ui_layout.editorViewportRect(app, l).height else app.client_h;
                 const page: isize = @intFromFloat(@max(1, @floor(height / app.ed_cell_h) - 1));
                 doc.cursors.moveVertical(&doc.table, if (vk == 0x21) -page else page, shift);
-                if (leaf) |l| app.ensureCaretVisible(doc, l);
-                app.resetCursorBlink();
+                if (leaf) |l| ui_layout.ensureCaretVisible(app, doc, l);
+                ui_layout.resetCursorBlink(app);
                 platform.c.sweep_window_invalidate();
                 return true;
             },
@@ -815,7 +818,7 @@ pub fn onText(ctx: ?*anyopaque, utf8: [*c]const u8, len: usize) callconv(.c) voi
     const slice = utf8[0..len];
 
     if (app.sidebar_inline_kind != .none) {
-        app.inlineInsertText(slice);
+        ui_sidebar.inlineInsertText(app, slice);
         return;
     }
 
@@ -831,8 +834,8 @@ pub fn onText(ctx: ?*anyopaque, utf8: [*c]const u8, len: usize) callconv(.c) voi
     const doc = app.activeEditorDoc() orelse return;
     const prev_rev = doc.table.revision;
     doc.typeText(app.gpa, slice, platform.tickMs()) catch return;
-    if (doc.table.revision != prev_rev) app.markDocChanged(doc);
-    app.scheduleCompletion(doc, slice);
+    if (doc.table.revision != prev_rev) ui_lsp.markDocChanged(app, doc);
+    ui_lsp.scheduleCompletion(app, doc, slice);
     if (app.lsp_enabled and slice.len == 1 and doc.cursors.items.items.len == 1) {
         const ch = slice[0];
         if (ch == ')') {
@@ -841,9 +844,9 @@ pub fn onText(ctx: ?*anyopaque, utf8: [*c]const u8, len: usize) callconv(.c) voi
             app.lsp.requestSignatureHelp(app.gpa, doc, app.tree.root_path, slice, app.lsp.sig_help != null);
         }
     }
-    app.updateWindowTitle();
-    if (app.panes.focusedLeaf()) |l| app.ensureCaretVisible(doc, l);
-    app.resetCursorBlink();
+    ui_layout.updateWindowTitle(app);
+    if (app.panes.focusedLeaf()) |l| ui_layout.ensureCaretVisible(app, doc, l);
+    ui_layout.resetCursorBlink(app);
     platform.c.sweep_window_invalidate();
 }
 
@@ -851,12 +854,12 @@ pub fn onPaste(ctx: ?*anyopaque, utf8: [*c]const u8, len: usize) callconv(.c) vo
     const app: *App = @ptrCast(@alignCast(ctx.?));
     if (utf8 == null or len == 0) return;
     const slice = utf8[0..len];
-    app.dismissCompletion();
+    ui_lsp.dismissCompletion(app);
     app.lsp.dismissSignatureHelp();
-    app.clearHover();
+    ui_lsp.clearHover(app);
 
     if (app.sidebar_inline_kind != .none) {
-        app.inlineInsertText(slice);
+        ui_sidebar.inlineInsertText(app, slice);
         return;
     }
 
@@ -871,9 +874,9 @@ pub fn onPaste(ctx: ?*anyopaque, utf8: [*c]const u8, len: usize) callconv(.c) vo
 
     const doc = app.activeEditorDoc() orelse return;
     doc.pasteText(app.gpa, slice, platform.tickMs()) catch return;
-    app.markDocChanged(doc);
-    app.updateWindowTitle();
-    if (app.panes.focusedLeaf()) |l| app.ensureCaretVisible(doc, l);
-    app.resetCursorBlink();
+    ui_lsp.markDocChanged(app, doc);
+    ui_layout.updateWindowTitle(app);
+    if (app.panes.focusedLeaf()) |l| ui_layout.ensureCaretVisible(app, doc, l);
+    ui_layout.resetCursorBlink(app);
     platform.c.sweep_window_invalidate();
 }
