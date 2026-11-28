@@ -487,28 +487,41 @@ HRESULT GlyphRenderer::drawText(const FontManager& fonts, IDWriteTextFormat* fmt
         };
         return appendQuad(q);
     };
+    const auto isTiled = [](UINT w, UINT h) { return w > rasterSize || h > rasterSize; };
     const UINT single = findTile(0);
-    if (glyphs[single].occupied) return emit(glyphs[single]);
+    const auto& cached = glyphs[single];
+    if (cached.occupied && !isTiled(cached.width, cached.height)) return emit(cached);
 
     D2D1_RECT_F ink = {};
     SweepComPtr<IDWriteTextLayout> layout;
-    const HRESULT measured = fonts.measureText(fmt, utf8, len, ligatures, layoutMaxW, layoutMaxH, ink, layout);
-    if (FAILED(measured)) return measured;
-
-    const float inkX = floorf(ink.left * scale + phaseX * 0.25f) - 1.0f;
-    const float inkY = floorf(ink.top * scale) - 1.0f;
-    const float bw = ceilf(ink.right * scale + phaseX * 0.25f) + 1.0f - inkX;
-    const float bh = ceilf(ink.bottom * scale) + 1.0f - inkY;
-    if (bw <= 0.0f || bh <= 0.0f) return S_OK;
+    const auto shape = [&] { return fonts.measureText(fmt, utf8, len, ligatures, layoutMaxW, layoutMaxH, ink, layout); };
+    float inkX = cached.offsetX, inkY = cached.offsetY;
+    UINT width = cached.width, height = cached.height;
+    if (!cached.occupied) {
+        const HRESULT hr = shape();
+        if (FAILED(hr)) return hr;
+        inkX = floorf(ink.left * scale + phaseX * 0.25f) - 1.0f;
+        inkY = floorf(ink.top * scale) - 1.0f;
+        const float bw = ceilf(ink.right * scale + phaseX * 0.25f) + 1.0f - inkX;
+        const float bh = ceilf(ink.bottom * scale) + 1.0f - inkY;
+        if (bw <= 0.0f || bh <= 0.0f) return S_OK;
+        width = static_cast<UINT>(bw);
+        height = static_cast<UINT>(bh);
+    }
 
     const auto drawTile = [&](UINT tile, UINT slot, float offsetX, float offsetY, UINT w, UINT h) -> HRESULT {
+        const bool boundsOnly = isTiled(w, h);
+        if (!boundsOnly && !layout) {
+            const HRESULT hr = shape();
+            if (FAILED(hr)) return hr;
+        }
         UINT nextX = shelfX, nextY = shelfY, nextH = shelfHeight;
-        if (nextX + w + 2 > atlasSize) {
+        if (!boundsOnly && nextX + w + 2 > atlasSize) {
             nextX = 0;
             nextY += nextH;
             nextH = 0;
         }
-        if (glyphCount == maxGlyphs || keyBytes + len > 1024 * 1024 || nextY + h + 2 > atlasSize) {
+        if (glyphCount == maxGlyphs || keyBytes + len > 1024 * 1024 || (!boundsOnly && nextY + h + 2 > atlasSize)) {
             flushQuads();
             clearGlyphCache();
             nextX = 0;
@@ -541,6 +554,14 @@ HRESULT GlyphRenderer::drawText(const FontManager& fonts, IDWriteTextFormat* fmt
         g.offsetX = offsetX;
         g.offsetY = offsetY;
 
+        // The unsliced key only caches geometry; warm tiles then need no DirectWrite layout.
+        if (boundsOnly) {
+            glyphs[slot] = g;
+            glyphCount++;
+            keyBytes += static_cast<UINT>(len);
+            return S_OK;
+        }
+
         rasterTarget->BeginDraw();
         rasterTarget->SetTextRenderingParams(linearTextParams.Get());
         rasterTarget->PushAxisAlignedClip(D2D1::RectF(0.0f, 0.0f, w / scale, h / scale), D2D1_ANTIALIAS_MODE_ALIASED);
@@ -568,20 +589,24 @@ HRESULT GlyphRenderer::drawText(const FontManager& fonts, IDWriteTextFormat* fmt
         return emit(glyphs[slot]);
     };
 
-    const UINT width = static_cast<UINT>(bw);
-    const UINT height = static_cast<UINT>(bh);
-    if (width <= rasterSize && height <= rasterSize) return drawTile(0, single, inkX, inkY, width, height);
+    if (!cached.occupied) {
+        const HRESULT hr = drawTile(0, single, inkX, inkY, width, height);
+        if (FAILED(hr) || !isTiled(width, height)) return hr;
+    }
 
     // Rasterize the same shaped layout in tiles so ligatures and combining marks survive tile edges.
-    UINT tile = 1;
-    for (UINT dy = 0; dy < height; dy += rasterSize) {
+    const float originX = left + inkX, originY = top + inkY;
+    const UINT columns = (width + rasterSize - 1) / rasterSize;
+    const UINT firstX = static_cast<UINT>(fmaxf(0.0f, textClip.left - originX)) / rasterSize * rasterSize;
+    const UINT firstY = static_cast<UINT>(fmaxf(0.0f, textClip.top - originY)) / rasterSize * rasterSize;
+    for (UINT dy = firstY; dy < height && originY + dy < textClip.bottom; dy += rasterSize) {
         const float ty = inkY + dy;
         const UINT h = height - dy < rasterSize ? height - dy : rasterSize;
-        for (UINT dx = 0; dx < width; dx += rasterSize, ++tile) {
+        for (UINT dx = firstX; dx < width && originX + dx < textClip.right; dx += rasterSize) {
             const float tx = inkX + dx;
             const UINT w = width - dx < rasterSize ? width - dx : rasterSize;
-            if (left + tx + w <= textClip.left || left + tx >= textClip.right ||
-                top + ty + h <= textClip.top || top + ty >= textClip.bottom) continue;
+            if (originX + dx + w <= textClip.left || originY + dy + h <= textClip.top) continue;
+            const UINT tile = 1 + (dy / rasterSize) * columns + dx / rasterSize;
             const UINT slot = findTile(tile);
             const HRESULT hr = glyphs[slot].occupied ? emit(glyphs[slot]) : drawTile(tile, slot, tx, ty, w, h);
             if (FAILED(hr)) return hr;
