@@ -6,14 +6,25 @@ pub fn matchScore(query: []const u8, candidate: []const u8) ?i32 {
     if (query.len == 0) return 0;
     if (query.len > candidate.len) return null;
 
+    return matchScoreWithBasename(query, candidate, basenameStart(candidate));
+}
+
+fn basenameStart(candidate: []const u8) usize {
+    var i = candidate.len;
+    while (i > 0) : (i -= 1) {
+        if (candidate[i - 1] == '/' or candidate[i - 1] == '\\') return i;
+    }
+    return 0;
+}
+
+pub fn matchScoreWithBasename(query: []const u8, candidate: []const u8, basename_start: usize) ?i32 {
+    if (query.len == 0) return 0;
+    if (query.len > candidate.len) return null;
+
     var qi: usize = 0;
     var ci: usize = 0;
     var score: i32 = 0;
     var consecutive: i32 = 0;
-    var last_slash: usize = 0;
-    for (candidate, 0..) |ch, idx| {
-        if (ch == '/' or ch == '\\') last_slash = idx + 1;
-    }
 
     while (qi < query.len and ci < candidate.len) : (ci += 1) {
         const q = std.ascii.toLower(query[qi]);
@@ -22,8 +33,8 @@ pub fn matchScore(query: []const u8, candidate: []const u8) ?i32 {
             score += 10;
             if (query[qi] == candidate[ci]) score += 2; // exact case bonus
             if (ci == 0) score += 16;
-            if (ci >= last_slash) score += 6; // filename bonus
-            if (ci == last_slash) score += 14;
+            if (ci >= basename_start) score += 6; // filename bonus
+            if (ci == basename_start) score += 14;
             if (consecutive > 0) {
                 score += 12 + @min(consecutive * 4, 20);
             } else if (ci > 0) {

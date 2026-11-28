@@ -1,4 +1,28 @@
 const std = @import("std");
+const fuzzy = @import("fuzzy.zig");
+
+pub const RankedFile = struct {
+    node_idx: usize,
+    score: i32,
+
+    fn better(_: void, a: RankedFile, b: RankedFile) bool {
+        // Files enter flat_files in node order; retain that order for equal scores.
+        return if (a.score == b.score) a.node_idx < b.node_idx else a.score > b.score;
+    }
+
+    fn siftDown(heap: []RankedFile, start: usize) void {
+        const entry = heap[start];
+        var idx = start;
+        while (idx < heap.len / 2) {
+            var child = idx * 2 + 1;
+            if (child + 1 < heap.len and better({}, heap[child], heap[child + 1])) child += 1;
+            if (!better({}, entry, heap[child])) break;
+            heap[idx] = heap[child];
+            idx = child;
+        }
+        heap[idx] = entry;
+    }
+};
 
 pub const CreateTarget = union(enum) {
     root,
@@ -84,12 +108,47 @@ pub const FileTree = struct {
             .full_path = full_c,
             .rel_path = rel_c,
             .is_dir = is_dir,
-            .expanded = depth == 0,
+            .expanded = false,
             .depth = depth,
             .parent = parent,
         });
         if (!is_dir) self.flat_files.appendAssumeCapacity(idx);
         return idx;
+    }
+
+    pub fn rankFiles(self: *const FileTree, query: []const u8, storage: []RankedFile) []RankedFile {
+        const files = self.flat_files.items;
+        const limit = @min(storage.len, files.len);
+        if (limit == 0) return storage[0..0];
+        const best = storage[0..limit];
+        if (query.len == 0) {
+            for (best, files[0..limit]) |*entry, idx| entry.* = .{ .node_idx = idx, .score = 0 };
+            return best;
+        }
+
+        // Keep the worst retained result at the root so most matches need only one comparison.
+        var len: usize = 0;
+        for (files) |idx| {
+            const node = &self.nodes.items[idx];
+            const score = fuzzy.matchScoreWithBasename(query, node.rel_path, node.rel_path.len - node.name.len) orelse continue;
+            const entry: RankedFile = .{ .node_idx = idx, .score = score };
+            if (len < limit) {
+                best[len] = entry;
+                len += 1;
+                if (len == limit and limit < files.len) {
+                    var parent = len / 2;
+                    while (parent > 0) {
+                        parent -= 1;
+                        RankedFile.siftDown(best, parent);
+                    }
+                }
+            } else if (RankedFile.better({}, entry, best[0])) {
+                best[0] = entry;
+                RankedFile.siftDown(best, 0);
+            }
+        }
+        std.mem.sortUnstable(RankedFile, best[0..len], {}, RankedFile.better);
+        return best[0..len];
     }
 
     pub fn rebuildVisible(self: *FileTree, gpa: std.mem.Allocator) !void {
@@ -200,6 +259,41 @@ pub const FileTree = struct {
     }
 };
 
+test "file ranking matches stable full sort at and beyond the result cap" {
+    const gpa = std.testing.allocator;
+    var tree = FileTree.init();
+    defer tree.deinit(gpa);
+
+    const src = try tree.addNode(gpa, "src", "C:\\p\\src", "src", true, 0, null);
+    for (0..400) |i| {
+        var path_buf: [64]u8 = undefined;
+        const stem = if (i < 200) "zfoo" else if (i % 2 == 0) "Foo" else "foo";
+        const path = try std.fmt.bufPrint(&path_buf, "C:\\p\\src\\{s}{d:0>3}.zig", .{ stem, i });
+        _ = try tree.addNode(gpa, path[9..], path, path[5..], false, 1, src);
+    }
+
+    const ScoreOnly = struct {
+        fn less(_: void, a: RankedFile, b: RankedFile) bool {
+            return a.score > b.score;
+        }
+    };
+    for ([_][]const u8{ "", "foo", "Foo", "src\\f", "o0", "00.zig", "no match" }) |query| {
+        var reference: std.ArrayList(RankedFile) = .empty;
+        defer reference.deinit(gpa);
+        for (tree.flat_files.items) |idx| {
+            const score = fuzzy.matchScore(query, tree.nodes.items[idx].rel_path) orelse continue;
+            try reference.append(gpa, .{ .node_idx = idx, .score = score });
+        }
+        std.mem.sort(RankedFile, reference.items, {}, ScoreOnly.less);
+
+        var storage: [401]RankedFile = undefined;
+        for ([_]usize{ 0, 1, 2, 128, 400, storage.len }) |cap| {
+            const expected = reference.items[0..@min(reference.items.len, cap)];
+            try std.testing.expectEqualSlices(RankedFile, expected, tree.rankFiles(query, storage[0..cap]));
+        }
+    }
+}
+
 test "file tree expand collapse visibility" {
     const gpa = std.testing.allocator;
     var tree = FileTree.init();
@@ -207,15 +301,17 @@ test "file tree expand collapse visibility" {
 
     try tree.setRoot(gpa, "C:\\proj");
     const src_idx = try tree.addNode(gpa, "src", "C:\\proj\\src", "src", true, 0, null);
-    _ = try tree.addNode(gpa, "main.zig", "C:\\proj\\src\\main.zig", "src\\main.zig", false, 1, src_idx);
-    _ = try tree.addNode(gpa, "README.md", "C:\\proj\\README.md", "README.md", false, 0, null);
+    const main_idx = try tree.addNode(gpa, "main.zig", "C:\\proj\\src\\main.zig", "src\\main.zig", false, 1, src_idx);
+    const readme_idx = try tree.addNode(gpa, "README.md", "C:\\proj\\README.md", "README.md", false, 0, null);
 
     try tree.rebuildVisible(gpa);
-    try std.testing.expectEqual(@as(usize, 3), tree.visible_indices.items.len);
+    try std.testing.expectEqualSlices(usize, &.{ src_idx, readme_idx }, tree.visible_indices.items);
     try std.testing.expectEqual(@as(usize, 2), tree.flat_files.items.len);
 
     try tree.toggleDir(gpa, src_idx);
-    try std.testing.expectEqual(@as(usize, 2), tree.visible_indices.items.len);
+    try std.testing.expectEqualSlices(usize, &.{ src_idx, main_idx, readme_idx }, tree.visible_indices.items);
+    try tree.toggleDir(gpa, src_idx);
+    try std.testing.expectEqualSlices(usize, &.{ src_idx, readme_idx }, tree.visible_indices.items);
 }
 
 test "file tree create target resolution and ancestor expansion" {
@@ -241,9 +337,7 @@ test "file tree create target resolution and ancestor expansion" {
     try std.testing.expectEqual(@as(?usize, sub_idx), tree.resolveParentDir(.{ .selection = sub_file_idx }));
     try std.testing.expectEqual(@as(?usize, null), tree.resolveParentDir(.{ .selection = null }));
 
-    // Collapse src and sub, then expandAncestors(sub_idx) -> expands both and updates visible_indices.
-    tree.nodes.items[src_idx].expanded = false;
-    tree.nodes.items[sub_idx].expanded = false;
+    try std.testing.expect(!tree.nodes.items[sub_idx].expanded);
     try tree.rebuildVisible(gpa);
     try std.testing.expectEqual(@as(usize, 2), tree.visible_indices.items.len); // src, README.md
 
@@ -261,7 +355,6 @@ test "refreshed file tree inherits live view state by path" {
     defer next.deinit(gpa);
 
     const src = try previous.addNode(gpa, "src", "C:\\proj\\src", "src", true, 0, null);
-    previous.nodes.items[src].expanded = false;
     const nested = try previous.addNode(gpa, "nested", "C:\\proj\\src\\nested", "src\\nested", true, 1, src);
     previous.nodes.items[nested].expanded = true;
     const selected = try previous.addNode(gpa, "file", "C:\\proj\\file", "file", false, 0, null);
@@ -275,7 +368,7 @@ test "refreshed file tree inherits live view state by path" {
 
     try std.testing.expect(!previous.sameStructure(&next));
     try std.testing.expectEqual(@as(?usize, next_selected), try next.inheritView(gpa, &previous, selected, null));
-    try std.testing.expect(next.nodes.items[added].expanded);
+    try std.testing.expect(!next.nodes.items[added].expanded);
     try std.testing.expect(!next.nodes.items[next_src].expanded);
     try std.testing.expect(next.nodes.items[next_nested].expanded);
     try std.testing.expectEqualSlices(usize, &.{ added, next_src, next_selected }, next.visible_indices.items);

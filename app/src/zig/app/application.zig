@@ -2146,28 +2146,12 @@ pub const App = struct {
         self.clearDialogBuffers();
         const parsed = fuzzy.splitPathAndLine(raw_query);
 
-        const Scored = struct { node_idx: usize, score: i32 };
-        var matches: std.ArrayList(Scored) = .empty;
-        defer matches.deinit(self.gpa);
-
-        for (self.tree.flat_files.items) |nidx| {
-            const node = self.tree.nodes.items[nidx];
-            if (fuzzy.matchScore(parsed.query, node.rel_path)) |sc| {
-                try matches.append(self.gpa, .{ .node_idx = nidx, .score = sc });
-            }
-        }
-
-        const Cmp = struct {
-            fn less(_: void, a: Scored, b: Scored) bool {
-                return a.score > b.score;
-            }
-        };
-        std.mem.sort(Scored, matches.items, {}, Cmp.less);
-
-        const limit = @min(matches.items.len, 128);
-        for (matches.items[0..limit]) |m| {
-            const node = self.tree.nodes.items[m.node_idx];
-            try self.dialog_items.append(self.gpa, .{
+        var storage: [128]file_tree.RankedFile = undefined;
+        const matches = self.tree.rankFiles(parsed.query, &storage);
+        try self.dialog_items.ensureUnusedCapacity(self.gpa, matches.len);
+        for (matches) |m| {
+            const node = &self.tree.nodes.items[m.node_idx];
+            self.dialog_items.appendAssumeCapacity(.{
                 .value = @intCast(m.node_idx),
                 .label = platform.text(node.name),
                 .detail = platform.text(node.rel_path),
@@ -4611,14 +4595,14 @@ pub const App = struct {
                 .y = pane.bounds.y + terminal_header_h + terminal_pad_y + @as(f32, @floatFromInt(row)) * self.term_cell_h,
                 .width = self.term_cell_w,
                 .height = self.term_cell_h,
-            }, self.terminal_link_uri[0..hit.link.uri_len], "", cp, 1);
+            }, self.terminal_link_uri[0..hit.link.uri_len], "", cp, 520);
         } else if (self.terminal_hover) |hit| {
             if (self.terminal_press != null) return;
             const pane = self.panes.findLeaf(hit.pane_id) orelse return;
             if (pane.kind != .terminal) return;
             const btn = hit.button.bounds(pane.bounds) orelse return;
             const info = hit.button.tooltip();
-            self.drawPointerTooltip(btn, info.label, info.shortcut, cp, 1);
+            self.drawPointerTooltip(btn, info.label, info.shortcut, cp, 520);
         } else if (self.hovered_sidebar_action) |kind| {
             if (self.pressed_sidebar_btn != null) return;
             const label = switch (kind) {
@@ -4628,19 +4612,18 @@ pub const App = struct {
             };
             const sidebar = self.sidebarRect();
             const i = std.mem.indexOfScalar(SidebarActionKind, &sidebar_header_actions, kind).?;
-            self.drawPointerTooltip(.{ .x = sidebarHeaderActionX(sidebar.width, @intCast(i)), .y = sidebar.y + 6, .width = 20, .height = 20 }, label, "", cp, 1);
+            self.drawPointerTooltip(.{ .x = sidebarHeaderActionX(sidebar.width, @intCast(i)), .y = sidebar.y + 6, .width = 20, .height = 20 }, label, "", cp, 520);
         } else if (platform.c.sweep_window_is_active()) {
             if (self.tab_bar.pathTooltip(self.docs.items)) |tip| {
-                self.drawPointerTooltip(.{ .x = tip.x, .y = 0, .width = self.tab_bar.width, .height = self.tab_bar.height }, tip.path, "", cp, tip.opacity);
+                self.drawPointerTooltip(.{ .x = tip.x, .y = 0, .width = self.tab_bar.width, .height = self.tab_bar.height }, tip.path, "", cp, self.client_w);
             }
         }
     }
 
-    fn drawPointerTooltip(self: *const App, btn: Rect, label: []const u8, shortcut: []const u8, cp: theme.ChromePalette, opacity: f32) void {
-        if (opacity <= 0) return;
+    fn drawPointerTooltip(self: *const App, btn: Rect, label: []const u8, shortcut: []const u8, cp: theme.ChromePalette, width_limit: f32) void {
         const sc_w: f32 = if (shortcut.len > 0) platform.measureTextUi(shortcut, 4) + 10.0 else 0.0;
         const gap: f32 = if (sc_w > 0) 8.0 else 0.0;
-        const max_label_w = @max(0, @min(520, self.client_w - 24 - sc_w - gap));
+        const max_label_w = @max(0, @min(width_limit, self.client_w - 24 - sc_w - gap));
         const label_w = @min(max_label_w, platform.measureTextUi(label, 4));
         const w = label_w + gap + sc_w + 16.0;
         const h: f32 = 24.0;
@@ -4651,12 +4634,11 @@ pub const App = struct {
 
         const bg = theme.mix(cp.pane_bg, cp.text_primary, 0.05);
         const border = theme.mix(bg, cp.text_primary, 0.18);
-        platform.drawRoundedRect(x - 2.0, y - 1.0, w + 4.0, h + 4.0, 7.0, 0, 0x000000, @intFromFloat(38 * opacity));
-        const fade: u8 = @intFromFloat(255 * opacity);
-        platform.drawRoundedRect(x, y, w, h, 5.0, 0, bg, fade);
-        platform.drawRoundedRect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 4.5, 1.0, border, fade);
+        platform.drawRoundedRect(x - 2.0, y - 1.0, w + 4.0, h + 4.0, 7.0, 0, 0x000000, 38);
+        platform.drawRoundedRect(x, y, w, h, 5.0, 0, bg, 255);
+        platform.drawRoundedRect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 4.5, 1.0, border, 255);
 
-        platform.drawTextUi(x + 8.0, y + 4.0, label_w + 2.0, 16.0, label, 4, cp.text_primary, @intFromFloat(245 * opacity));
+        platform.drawTextUi(x + 8.0, y + 4.0, label_w + 2.0, 16.0, label, 4, cp.text_primary, 245);
         if (sc_w > 0) {
             const sx = x + 8.0 + label_w + gap;
             platform.drawRoundedRect(sx, y + 4.0, sc_w, 16.0, 3.5, 0, theme.mix(bg, cp.text_primary, 0.10), 255);

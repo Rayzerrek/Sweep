@@ -400,38 +400,22 @@ void updateCursorShape() {
     SetCursor(gCursors[kind] ? gCursors[kind] : LoadCursorW(nullptr, IDC_ARROW));
 }
 
-bool loadWindowPlacement(RECT& outRect, int& outShowCmd) {
+void loadWindowSize(LONG& width, LONG& height, int& showCmd) {
     WINDOWPLACEMENT wp = {};
     DWORD bytes = sizeof(wp);
     if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Sweep", L"WindowPlacement",
                      RRF_RT_REG_BINARY, nullptr, &wp, &bytes) != ERROR_SUCCESS ||
         bytes != sizeof(wp) || wp.length != sizeof(WINDOWPLACEMENT)) {
-        return false;
+        return;
     }
-    RECT rc = wp.rcNormalPosition;
+    const RECT& rc = wp.rcNormalPosition;
     const LONG w = rc.right - rc.left;
     const LONG h = rc.bottom - rc.top;
-    if (w < 640 || h < 400 || w > 16384 || h > 16384) return false;
+    if (w < 640 || h < 400 || w > 16384 || h > 16384) return;
 
-    HMONITOR mon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi = {};
-    mi.cbSize = sizeof(mi);
-    if (GetMonitorInfoW(mon, &mi)) {
-        const RECT& work = mi.rcWork;
-        const LONG maxW = work.right - work.left;
-        const LONG maxH = work.bottom - work.top;
-        const LONG clampedW = w > maxW ? maxW : w;
-        const LONG clampedH = h > maxH ? maxH : h;
-        if (rc.left < work.left) rc.left = work.left;
-        if (rc.top < work.top) rc.top = work.top;
-        if (rc.left + clampedW > work.right) rc.left = work.right - clampedW;
-        if (rc.top + clampedH > work.bottom) rc.top = work.bottom - clampedH;
-        rc.right = rc.left + clampedW;
-        rc.bottom = rc.top + clampedH;
-    }
-    outRect = rc;
-    outShowCmd = (wp.showCmd == SW_SHOWMAXIMIZED || (wp.flags & WPF_RESTORETOMAXIMIZED)) ? SW_SHOWMAXIMIZED : SW_SHOW;
-    return true;
+    width = w;
+    height = h;
+    showCmd = (wp.showCmd == SW_SHOWMAXIMIZED || (wp.flags & WPF_RESTORETOMAXIMIZED)) ? SW_SHOWMAXIMIZED : SW_SHOW;
 }
 
 void saveWindowPlacement(HWND hwnd) {
@@ -1048,6 +1032,8 @@ extern "C" void sweep_window_post_formatter_done(void* target, void* job) {
 
 extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    const HWND launchWindow = GetForegroundWindow();
+    const HMONITOR launchMonitor = MonitorFromWindow(launchWindow, launchWindow ? MONITOR_DEFAULTTONEAREST : MONITOR_DEFAULTTOPRIMARY);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     gSmokeTestMode = smoke_test;
     gStartupComplete = false;
@@ -1069,13 +1055,25 @@ extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test)
     wc.hIconSm = appIcon;
     RegisterClassExW(&wc);
 
-    RECT restoredRect = {};
     int initialShowCmd = SW_SHOW;
-    const bool hasSavedPlacement = !smoke_test && loadWindowPlacement(restoredRect, initialShowCmd);
-    const int winX = hasSavedPlacement ? restoredRect.left : CW_USEDEFAULT;
-    const int winY = hasSavedPlacement ? restoredRect.top : CW_USEDEFAULT;
-    const int winW = hasSavedPlacement ? static_cast<int>(restoredRect.right - restoredRect.left) : 1280;
-    const int winH = hasSavedPlacement ? static_cast<int>(restoredRect.bottom - restoredRect.top) : 820;
+    LONG winX = CW_USEDEFAULT;
+    LONG winY = CW_USEDEFAULT;
+    LONG winW = 1280;
+    LONG winH = 820;
+    if (!smoke_test) {
+        loadWindowSize(winW, winH, initialShowCmd);
+        MONITORINFO mi = {};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(launchMonitor, &mi)) {
+            const RECT& work = mi.rcWork;
+            const LONG workW = work.right - work.left;
+            const LONG workH = work.bottom - work.top;
+            if (winW > workW) winW = workW;
+            if (winH > workH) winH = workH;
+            winX = work.left + (workW - winW) / 2;
+            winY = work.top + (workH - winH) / 2;
+        }
+    }
 
     mainHwnd = CreateWindowExW(
         WS_EX_ACCEPTFILES,
@@ -1127,6 +1125,8 @@ extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test)
     }
 
     ShowWindow(mainHwnd, initialShowCmd);
+    if (!IsWindowVisible(mainHwnd) || IsIconic(mainHwnd)) ShowWindow(mainHwnd, initialShowCmd);
+    SetForegroundWindow(mainHwnd);
     UpdateWindow(mainHwnd);
     if (gRenderer.startupPending()) SetTimer(mainHwnd, kGraphicsStartupTimerId, 16, nullptr);
     if (gCloseAfterStartup) PostMessageW(mainHwnd, WM_CLOSE, 0, 0);

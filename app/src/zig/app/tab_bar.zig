@@ -8,6 +8,9 @@ const start_x: f32 = 8;
 const min_tab_w: f32 = 76;
 const max_tab_w: f32 = 164;
 const close_w: f32 = 26;
+const path_dwell_ms = 400;
+const path_tooltip_dwell_ms = 650;
+const path_fade_ms: f32 = 125.0;
 
 pub const Hit = union(enum) {
     none,
@@ -37,6 +40,7 @@ pub const TabBarState = struct {
     path_visible: ?PathTarget = null,
     path_deadline: ?i64 = null,
     path_progress: f32 = 0,
+    path_tooltip_ready: bool = false,
 
     pub fn layout(self: *TabBarState, docs: []const *Document, active_id: ?u32, client_w: f32, height: f32, right_reserved: f32) void {
         self.total = docs.len;
@@ -111,23 +115,24 @@ pub const TabBarState = struct {
             null;
         if (std.meta.eql(next, self.path_target)) return false;
         self.path_target = next;
-        self.path_deadline = null;
-        if (next != null) {
-            if (self.path_visible != null) {
-                if (!std.meta.eql(next, self.path_visible)) self.path_progress = 1;
-                self.path_visible = next;
-            } else {
-                self.path_deadline = now + 400;
-            }
-        }
+        self.path_tooltip_ready = false;
+        const delay: i64 = if (std.meta.eql(next, self.path_visible)) path_tooltip_dwell_ms else path_dwell_ms;
+        self.path_deadline = if (next != null) now + delay else null;
         return true;
     }
 
     pub fn showPathIfDue(self: *TabBarState, now: i64) bool {
         if (now < (self.path_deadline orelse return false)) return false;
         self.path_deadline = null;
-        self.path_visible = self.path_target;
-        return self.path_visible != null;
+        const target = self.path_target orelse return false;
+        if (std.meta.eql(self.path_target, self.path_visible)) {
+            self.path_tooltip_ready = true;
+        } else {
+            self.path_visible = target;
+            self.path_progress = 0;
+            self.path_deadline = now + path_tooltip_dwell_ms;
+        }
+        return true;
     }
 
     pub fn dismissPath(self: *TabBarState) bool {
@@ -136,26 +141,38 @@ pub const TabBarState = struct {
         self.path_visible = null;
         self.path_deadline = null;
         self.path_progress = 0;
+        self.path_tooltip_ready = false;
         return visible;
     }
 
     pub fn tickPath(self: *TabBarState, dt_ms: f32, anim_enabled: bool) bool {
         if (self.path_visible == null) return false;
-        if (self.path_target != null) {
-            self.path_progress = if (anim_enabled) @min(1.0, self.path_progress + dt_ms / 125.0) else 1.0;
+        if (std.meta.eql(self.path_target, self.path_visible)) {
+            self.path_progress = if (anim_enabled) @min(1.0, self.path_progress + dt_ms / path_fade_ms) else 1.0;
             return self.path_progress < 1.0;
         }
-        self.path_progress = if (anim_enabled) @max(0.0, self.path_progress - dt_ms / 125.0) else 0.0;
+        self.path_progress = if (anim_enabled) @max(0.0, self.path_progress - dt_ms / path_fade_ms) else 0.0;
         if (self.path_progress == 0) self.path_visible = null;
         return self.path_visible != null;
     }
 
-    pub fn pathTooltip(self: *const TabBarState, docs: []const *Document) ?struct { x: f32, path: []const u8, opacity: f32 } {
+    fn pathLabel(self: *const TabBarState, doc: *const Document, idx: usize) ?[]const u8 {
+        const target = self.path_visible orelse return null;
+        return if (target.index == idx and target.doc_id == doc.id) doc.path else null;
+    }
+
+    fn labelWidth(self: *const TabBarState) f32 {
+        return @max(self.width - 3 - close_w - 13, 1);
+    }
+
+    pub fn pathTooltip(self: *const TabBarState, docs: []const *Document) ?struct { x: f32, path: []const u8 } {
+        if (!self.path_tooltip_ready) return null;
         const target = self.path_visible orelse return null;
         const i = target.index;
-        if (i < self.first or i >= self.first + self.count or i >= docs.len or docs[i].id != target.doc_id) return null;
-        const path = std.fs.path.dirname(docs[i].path orelse return null) orelse return null;
-        return .{ .x = self.tabX(i), .path = path, .opacity = motion.easeOut(self.path_progress) };
+        if (i < self.first or i >= self.first + self.count or i >= docs.len) return null;
+        const path = self.pathLabel(docs[i], i) orelse return null;
+        if (platform.measureTextUi(path, 4) <= self.labelWidth()) return null;
+        return .{ .x = self.tabX(i), .path = path };
     }
 
     pub fn beginDrag(self: *TabBarState, doc_id: u32, idx: usize, x: f32) void {
@@ -295,7 +312,15 @@ pub const TabBarState = struct {
 
         const ink = if (active or hover) cp.text_primary else cp.text_muted;
         const text_alpha: u8 = if (window_active) 255 else (if (active) 175 else 140);
-        platform.drawTextUi(tab_x + 11, cy - 9, @max(tab_w - close_w - 13, 1), 18, doc.display_name, if (active) 1 else 0, ink, text_alpha);
+        const path = if (window_active) self.pathLabel(doc, idx) else null;
+        const path_opacity = if (path != null) motion.easeOut(self.path_progress) else 0;
+        const label_alpha: f32 = @floatFromInt(text_alpha);
+        if (path_opacity < 1) {
+            platform.drawTextUi(tab_x + 11, cy - 9, self.labelWidth(), 18, doc.display_name, if (active) 1 else 0, ink, @intFromFloat(label_alpha * (1 - path_opacity)));
+        }
+        if (path) |label| {
+            if (path_opacity > 0) platform.drawTextUi(tab_x + 11, cy - 9, self.labelWidth(), 18, label, 4, ink, @intFromFloat(label_alpha * path_opacity));
+        }
         const cx = right - 13;
         if (close_hover) {
             const inset: f32 = if (close_press) 0.75 else 0.0;
@@ -316,3 +341,37 @@ pub const TabBarState = struct {
         }
     }
 };
+
+test "tab path fades in after dwell and reverses without restarting" {
+    const gpa = std.testing.allocator;
+    const path = "C:\\proj\\src\\main.zig";
+    var doc = try Document.initFromFileBytes(gpa, 1, path, "");
+    defer doc.deinit(gpa);
+    const docs = &.{&doc};
+    var tabs: TabBarState = .{};
+
+    try std.testing.expect(tabs.updatePathHover(docs, .{ .tab = 0 }, 0));
+    try std.testing.expect(!tabs.showPathIfDue(path_dwell_ms - 1));
+    try std.testing.expect(tabs.showPathIfDue(path_dwell_ms));
+    try std.testing.expectEqualStrings(path, tabs.pathLabel(&doc, 0).?);
+    try std.testing.expect(tabs.tickPath(path_fade_ms / 2, true));
+    try std.testing.expectEqual(@as(f32, 0.5), tabs.path_progress);
+    try std.testing.expect(!tabs.path_tooltip_ready);
+
+    try std.testing.expect(tabs.updatePathHover(docs, .none, 500));
+    try std.testing.expect(tabs.tickPath(path_fade_ms / 4, true));
+    try std.testing.expectEqual(@as(f32, 0.25), tabs.path_progress);
+    try std.testing.expect(tabs.updatePathHover(docs, .{ .tab = 0 }, 550));
+    try std.testing.expect(tabs.tickPath(path_fade_ms / 4, true));
+    try std.testing.expectEqual(@as(f32, 0.5), tabs.path_progress);
+    try std.testing.expect(!tabs.tickPath(0, false));
+    try std.testing.expectEqual(@as(f32, 1), tabs.path_progress);
+
+    try std.testing.expect(!tabs.showPathIfDue(550 + path_tooltip_dwell_ms - 1));
+    try std.testing.expect(tabs.showPathIfDue(550 + path_tooltip_dwell_ms));
+    try std.testing.expect(tabs.path_tooltip_ready);
+    try std.testing.expect(tabs.updatePathHover(docs, .{ .close = 0 }, 1250));
+    try std.testing.expect(!tabs.path_tooltip_ready);
+    try std.testing.expect(!tabs.tickPath(path_fade_ms, true));
+    try std.testing.expect(tabs.pathLabel(&doc, 0) == null);
+}

@@ -18,6 +18,7 @@ pub const SearchState = struct {
     options: SearchOptions,
     matches: std.ArrayList(MatchRange),
     active_match: ?usize,
+    scanned: ?struct { table: *const PieceTable, revision: u64, options: SearchOptions } = null,
 
     pub fn init() SearchState {
         return .{
@@ -35,26 +36,46 @@ pub const SearchState = struct {
     }
 
     pub fn setQuery(self: *SearchState, gpa: std.mem.Allocator, text: []const u8) !void {
+        if (std.mem.eql(u8, self.query.items, text)) return;
+        try self.query.ensureTotalCapacity(gpa, text.len);
         self.query.clearRetainingCapacity();
-        try self.query.appendSlice(gpa, text);
+        self.query.appendSliceAssumeCapacity(text);
+        self.scanned = null;
     }
 
     pub fn clear(self: *SearchState) void {
         self.matches.clearRetainingCapacity();
         self.active_match = null;
+        self.scanned = null;
     }
 
     pub fn findAll(self: *SearchState, gpa: std.mem.Allocator, table: *const PieceTable, caret_offset: usize) !void {
-        self.matches.clearRetainingCapacity();
-        self.active_match = null;
-        if (self.query.items.len == 0) return;
+        const current = if (self.scanned) |scan|
+            scan.table == table and scan.revision == table.revision and std.meta.eql(scan.options, self.options)
+        else
+            false;
+        if (!current) {
+            self.clear();
+            errdefer self.clear();
+            try self.collectMatches(gpa, table);
+            self.scanned = .{ .table = table, .revision = table.revision, .options = self.options };
+        }
 
-        const owned_haystack: ?[]u8 = if (table.singleSlice() != null) null else try table.toOwnedBytes(gpa);
-        defer if (owned_haystack) |buf| gpa.free(buf);
-        const haystack: []const u8 = table.singleSlice() orelse owned_haystack.?;
+        // The same matches may be reused with a different caret position.
+        const count = self.matches.items.len;
+        var chosen = self.firstMatchEndingAfter(caret_offset);
+        if (chosen < count and self.matches.items[chosen].start < caret_offset) chosen += 1;
+        self.active_match = if (chosen < count) chosen else if (count != 0) 0 else null;
+    }
 
+    fn collectMatches(self: *SearchState, gpa: std.mem.Allocator, table: *const PieceTable) !void {
         const needle = self.query.items;
-        if (needle.len > haystack.len) return;
+        if (needle.len == 0 or needle.len > table.totalBytes()) return;
+
+        const contiguous = table.singleSlice();
+        const owned_haystack = if (contiguous == null) try table.toOwnedBytes(gpa) else null;
+        defer if (owned_haystack) |buf| gpa.free(buf);
+        const haystack = contiguous orelse owned_haystack.?;
 
         var pos: usize = 0;
         if (self.options.case_sensitive) {
@@ -86,13 +107,6 @@ pub const SearchState = struct {
                     pos = found + 1;
                 }
             }
-        }
-
-        const count = self.matches.items.len;
-        if (count > 0) {
-            var chosen = self.firstMatchEndingAfter(caret_offset);
-            if (chosen < count and self.matches.items[chosen].start < caret_offset) chosen += 1;
-            self.active_match = if (chosen < count) chosen else 0;
         }
     }
 
@@ -172,6 +186,45 @@ test "search case-insensitive whole-word and wrap navigation" {
     try s.setQuery(gpa, "_2");
     try s.findAll(gpa, &table, 0);
     try std.testing.expectEqual(@as(usize, 1), s.matches.items.len);
+}
+
+test "search reuses matches until query, options or document change" {
+    const gpa = std.testing.allocator;
+    var table = try PieceTable.initFromBytes(gpa, "foo foo_bar FOO");
+    defer table.deinit(gpa);
+    try table.insert(gpa, 0, "> ");
+    try std.testing.expect(table.singleSlice() == null);
+
+    var s = SearchState.init();
+    defer s.deinit(gpa);
+    try s.setQuery(gpa, "foo");
+    try s.findAll(gpa, &table, 0);
+    try std.testing.expectEqual(@as(usize, 3), s.matches.items.len);
+    try std.testing.expectEqual(@as(?usize, 0), s.active_match);
+
+    // An uncached search would need to allocate a contiguous copy of the edited table.
+    try s.setQuery(std.testing.failing_allocator, "foo");
+    try s.findAll(std.testing.failing_allocator, &table, 3);
+    try std.testing.expectEqual(@as(?usize, 1), s.active_match);
+
+    s.options.whole_word = true;
+    try s.findAll(gpa, &table, 0);
+    try std.testing.expectEqual(@as(usize, 2), s.matches.items.len);
+
+    try table.insert(gpa, 0, "foo ");
+    try s.findAll(gpa, &table, 0);
+    try std.testing.expectEqual(@as(usize, 3), s.matches.items.len);
+    try std.testing.expectEqual(@as(usize, 0), s.matches.items[0].start);
+
+    try s.setQuery(gpa, "missing");
+    try s.findAll(gpa, &table, 0);
+    try s.findAll(std.testing.failing_allocator, &table, 0);
+    try std.testing.expectEqual(@as(usize, 0), s.matches.items.len);
+    try std.testing.expectEqual(@as(?usize, null), s.active_match);
+
+    s.clear();
+    try std.testing.expectError(error.OutOfMemory, s.findAll(std.testing.failing_allocator, &table, 0));
+    try s.findAll(gpa, &table, 0);
 }
 
 test "search highlight lookup retains matches crossing a line boundary" {

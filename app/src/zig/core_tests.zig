@@ -13,6 +13,7 @@ test {
     _ = @import("app/lsp.zig");
     _ = @import("app/formatter.zig");
     _ = @import("app/motion.zig");
+    _ = @import("app/tab_bar.zig");
     _ = @import("app/session.zig");
     _ = @import("workspace/fuzzy.zig");
     _ = @import("workspace/theme.zig");
