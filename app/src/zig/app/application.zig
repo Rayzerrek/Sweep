@@ -20,27 +20,28 @@ const motion = @import("motion.zig");
 const lsp_mod = @import("lsp.zig");
 const intellisense_ui = @import("intellisense_ui.zig");
 const config_mod = @import("config.zig");
-const session_mod = @import("session.zig");
+const file_index = @import("file_index.zig");
 const format_save = @import("format_save.zig");
-const formatter = @import("formatter.zig");
 const workspace_trust = @import("workspace_trust.zig");
-const render_frame = @import("render/frame.zig");
-const render_sidebar = @import("render/sidebar.zig");
-const input_keyboard = @import("input/keyboard.zig");
-const input_pointer = @import("input/pointer.zig");
+
+const lifecycle_startup = @import("lifecycle/startup.zig");
+const lifecycle_workspace = @import("lifecycle/workspace.zig");
+const lifecycle_save = @import("lifecycle/save.zig");
+const lifecycle_terminal = @import("lifecycle/terminal.zig");
 const ui_layout = @import("ui/layout.zig");
 const ui_dialogs = @import("ui/dialogs.zig");
 const ui_sidebar = @import("ui/sidebar.zig");
 const ui_menus = @import("ui/menus.zig");
 const ui_commands = @import("ui/commands.zig");
 const ui_lsp = @import("ui/lsp_bridge.zig");
+const render_frame = @import("render/frame.zig");
+const input_keyboard = @import("input/keyboard.zig");
+const input_pointer = @import("input/pointer.zig");
 
 const Document = doc_mod.Document;
-const Selection = doc_mod.Selection;
 const Settings = settings_mod.Settings;
 const CommandId = commands.CommandId;
 const FileTree = file_tree.FileTree;
-const file_index = @import("file_index.zig");
 const PaneTree = pane_tree.PaneTree;
 const PaneSlot = pane_tree.PaneSlot;
 const Rect = pane_tree.Rect;
@@ -340,28 +341,8 @@ pub const App = struct {
         self.gpa.destroy(self);
     }
 
-    fn ensureGhostty(self: *App) ?*const ghostty_api.Api {
-        if (!self.ghostty_attempted) {
-            self.ghostty_attempted = true;
-            self.ghostty = ghostty_api.Api.load() catch null;
-        }
-        return if (self.ghostty) |*api| api else null;
-    }
-
-    fn loadConfig(gpa: std.mem.Allocator) !config_mod.Config {
-        var ptr: [*c]u8 = null;
-        var len: usize = 0;
-        switch (platform.c.sweep_read_config(&ptr, &len)) {
-            0 => return .{},
-            1 => {},
-            else => return error.ConfigReadFailed,
-        }
-        defer platform.c.sweep_free_buffer(ptr);
-        return try config_mod.parseBytes(gpa, ptr[0..len]);
-    }
-
     pub fn run(self: *App, smoke_test: bool) !i32 {
-        const cfg = if (smoke_test) config_mod.Config{} else loadConfig(self.gpa) catch blk: {
+        const cfg = if (smoke_test) config_mod.Config{} else lifecycle_startup.loadConfig(self.gpa) catch blk: {
             self.config_failed = true;
             break :blk config_mod.Config{};
         };
@@ -386,9 +367,9 @@ pub const App = struct {
         self.lsp.trust = &self.trust;
         const show_sidebar = self.settings.show_sidebar;
         const load_in_background = !smoke_test and (self.restore_session or platform.c.sweep_get_args_count() > 1);
-        if (!load_in_background) try self.loadStartupState(show_sidebar, smoke_test);
+        if (!load_in_background) try lifecycle_startup.loadStartupState(self, show_sidebar, smoke_test);
         if (smoke_test) {
-            const api = self.ensureGhostty() orelse return error.TerminalUnavailable;
+            const api = lifecycle_terminal.ensureGhostty(self) orelse return error.TerminalUnavailable;
             try term_sess.smokeTestLinks(self.gpa, api, self.currentAppearance().terminal);
         }
 
@@ -404,21 +385,21 @@ pub const App = struct {
             .mouse_move = input_pointer.onMouseMove,
             .cancel_input = input_pointer.onCancelInput,
             .drop_file = input_pointer.onDropFile,
-            .pty_output = onPtyOutput,
-            .pty_exited = onPtyExited,
-            .pty_started = onPtyStarted,
+            .pty_output = lifecycle_terminal.onPtyOutput,
+            .pty_exited = lifecycle_terminal.onPtyExited,
+            .pty_started = lifecycle_terminal.onPtyStarted,
             .lsp_message = ui_lsp.onLspMessage,
             .lsp_wake = ui_lsp.onLspWake,
-            .formatter_done = onFormatterDone,
+            .formatter_done = lifecycle_save.onFormatterDone,
             .tick = onTick,
             .cursor_wake = onCursorWake,
-            .session_wake = onSessionWake,
+            .session_wake = lifecycle_startup.onSessionWake,
             .close_requested = onCloseRequested,
             .dialog_event = ui_dialogs.onDialogEvent,
-            .settings_add_shell = onSettingsAddShell,
-            .await_startup_state = if (load_in_background) onAwaitStartupState else null,
-            .workspace_index_wake = onWorkspaceIndexWake,
-            .workspace_changed = onWorkspaceChanged,
+            .settings_add_shell = lifecycle_terminal.onSettingsAddShell,
+            .await_startup_state = if (load_in_background) lifecycle_startup.onAwaitStartupState else null,
+            .workspace_index_wake = lifecycle_workspace.onWorkspaceIndexWake,
+            .workspace_changed = lifecycle_workspace.onWorkspaceChanged,
             .workspace_trust_prompt = ui_commands.onWorkspaceTrustPrompt,
             .system_theme_changed = ui_layout.onSystemThemeChanged,
         };
@@ -430,655 +411,26 @@ pub const App = struct {
         if (load_in_background) {
             // Only the worker owns the workspace until Win32 finishes setting up
             // the renderer. No App input or paint callbacks run before the join.
-            self.startup_thread = std.Thread.spawn(.{}, loadStartupWorker, .{ self, show_sidebar }) catch blk: {
-                try self.loadStartupState(show_sidebar, false);
+            self.startup_thread = std.Thread.spawn(.{}, lifecycle_startup.loadStartupWorker, .{ self, show_sidebar }) catch blk: {
+                try lifecycle_startup.loadStartupState(self, show_sidebar, false);
                 break :blk null;
             };
         }
-        defer self.joinStartup();
-        const code = platform.c.sweep_window_run(callbacks, smoke_test);
-        return code;
+        defer lifecycle_startup.joinStartup(self);
+        return platform.c.sweep_window_run(callbacks, smoke_test);
     }
 
-    fn loadStartupState(self: *App, show_sidebar: bool, smoke_test: bool) !void {
-        const explicit = if (smoke_test) false else try self.processStartupArgs();
-        if (self.restore_session) {
-            self.session_lock = platform.c.sweep_lock_session();
-            if (self.session_lock != null) self.restoreSession(!explicit) catch {
-                self.session_restore_failed = true;
-            };
-        }
-        self.settings.show_sidebar = self.tree.root_path != null and show_sidebar;
-        self.sidebar_anim_width = if (self.settings.show_sidebar) self.settings.sidebar_width else 0;
-        self.sidebar_spring.snap(self.sidebar_anim_width);
-        self.sidebar_anim_active = false;
-        if (self.docs.items.len == 0) _ = try self.newScratchDoc();
-    }
-
-    fn loadStartupWorker(self: *App, show_sidebar: bool) void {
-        self.loadStartupState(show_sidebar, false) catch {
-            self.startup_failed = true;
-        };
-    }
-
-    fn joinStartup(self: *App) void {
-        if (self.startup_thread) |thread| {
-            thread.join();
-            self.startup_thread = null;
-        }
-    }
-
-    fn onAwaitStartupState(ctx: ?*anyopaque) callconv(.c) bool {
-        const self: *App = @ptrCast(@alignCast(ctx.?));
-        self.joinStartup();
-        return !self.startup_failed;
-    }
-
-    fn processStartupArgs(self: *App) !bool {
-        const argc = platform.c.sweep_get_args_count();
-        var arg_buf: [4096]u8 = undefined;
-        var explicit = false;
-        var i: usize = 1;
-        while (i < argc) : (i += 1) {
-            var len: usize = 0;
-            if (!platform.c.sweep_get_arg(i, &arg_buf, arg_buf.len, &len)) continue;
-            const arg = arg_buf[0..len];
-            if (std.mem.eql(u8, arg, "--smoke-test")) continue;
-            explicit = true;
-            const path = platform.absolutePath(self.gpa, arg) catch continue;
-            defer self.gpa.free(path);
-            switch (platform.c.sweep_path_kind(path.ptr, path.len)) {
-                platform.c.SWEEP_PATH_DIRECTORY => try self.openFolder(path, .explicit),
-                platform.c.SWEEP_PATH_FILE => try self.openFile(path),
-                else => {},
-            }
-        }
-        return explicit;
-    }
-
-    fn restoreSession(self: *App, restore_workspace: bool) !void {
-        const saved = (try session_mod.load(self.gpa)) orelse return;
-        defer saved.deinit();
-        const state = saved.value;
-        if (restore_workspace) {
-            if (state.folder) |folder| {
-                if (platform.c.sweep_path_is_dir(folder.ptr, folder.len)) self.openFolder(folder, .restore) catch {};
-            }
-        }
-
-        for (state.tabs) |tab| self.next_doc_id = @max(self.next_doc_id, tab.id + 1);
-        for (state.tabs) |tab| {
-            if (tab.recovery == null and !restore_workspace) continue;
-            const id = if (restore_workspace or self.findDoc(tab.id) == null) tab.id else blk: {
-                defer self.next_doc_id += 1;
-                break :blk self.next_doc_id;
-            };
-            try self.docs.ensureUnusedCapacity(self.gpa, 1);
-            if (try self.restoreTab(tab, id, restore_workspace)) |doc| self.docs.appendAssumeCapacity(doc);
-        }
-        if (!restore_workspace) {
-            if (self.focusedEditorDocument() == null and self.docs.items.len != 0) {
-                self.assignDocToFocusedEditorPane(self.docs.items[0].id);
-            }
-            return;
-        }
-
-        var panes = try PaneTree.initEditorLayout(self.gpa, state.layout, state.active orelse if (self.docs.items.len != 0) self.docs.items[0].id else null);
-        errdefer panes.deinit(self.gpa);
-        var leaves: std.ArrayList(*PaneSlot) = .empty;
-        defer leaves.deinit(self.gpa);
-        try panes.collectLeaves(self.gpa, &leaves);
-        for (leaves.items) |leaf| {
-            if (self.findDoc(leaf.active_doc_id orelse continue)) |doc| {
-                if (self.ensureDocLoaded(doc)) continue;
-            }
-            leaf.active_doc_id = null;
-        }
-        const fallback = panes.focusedLeaf().?.active_doc_id orelse blk: {
-            for (leaves.items) |leaf| {
-                if (leaf.active_doc_id) |id| break :blk id;
-            }
-            const doc = self.firstUsableDoc() orelse try self.newScratchDoc();
-            break :blk doc.id;
-        };
-        for (leaves.items) |leaf| {
-            if (leaf.active_doc_id == null) leaf.active_doc_id = fallback;
-        }
-        self.panes.deinit(self.gpa);
-        self.panes = panes;
-        self.session_layout_restored = true;
-    }
-
-    fn restoreTab(self: *App, tab: session_mod.Tab, id: u32, restore_workspace: bool) !?*Document {
-        if (tab.recovery) |recovery| {
-            const snapshot = session_mod.readRecovery(recovery.key) catch blk: {
-                // Do not replace the manifest if a snapshot could not be read.
-                self.session_restore_failed = true;
-                break :blk null;
-            };
-            if (snapshot) |buffer| {
-                defer buffer.deinit();
-                var path = tab.path;
-                var baseline = recovery.base;
-                var dirty = true;
-                var recovered_name: ?[]const u8 = null;
-                defer if (recovered_name) |name| self.gpa.free(name);
-                if (path) |original| {
-                    const disk = platform.readFileAlloc(self.gpa, original, .bytes) catch null;
-                    defer if (disk) |bytes| self.gpa.free(bytes);
-                    const on_disk = if (disk) |bytes| session_mod.digest(bytes) else null;
-                    const disposition = if (disk) |bytes|
-                        session_mod.recoveryDisposition(baseline, bytes, on_disk.?, buffer.bytes)
-                    else
-                        .detached;
-                    if (disposition == .already_saved) {
-                        // Keep the snapshot on disk until session.json drops its reference.
-                        self.obsolete_recovery.append(self.gpa, recovery.key) catch {};
-                        if (!restore_workspace) return null;
-                        dirty = false;
-                        baseline = on_disk;
-                    } else if (disposition == .detached or self.findDocByPath(original) != null) {
-                        path = null;
-                        baseline = null;
-                        self.session_conflict = true;
-                        recovered_name = try std.fmt.allocPrint(self.gpa, "Recovered - {s}", .{baseName(original)});
-                    }
-                }
-                const doc = try self.gpa.create(Document);
-                errdefer self.gpa.destroy(doc);
-                doc.* = try Document.initFromFileBytes(self.gpa, id, path, buffer.bytes);
-                errdefer doc.deinit(self.gpa);
-                if (path == null) try self.restoreUntitledName(doc, recovered_name orelse tab.name);
-                doc.disk_digest = baseline;
-                if (dirty) {
-                    doc.markRecovered();
-                    doc.recovery_key = recovery.key;
-                    doc.recovery_revision = doc.table.revision;
-                }
-                self.applyDocSettings(doc);
-                self.restoreDocView(doc, tab.view());
-                return doc;
-            }
-            // Missing recovery snapshot: keep the existing manifest intact and warn the user.
-            self.session_restore_failed = true;
-        }
-        if (!restore_workspace) return null;
-
-        if (tab.path) |path| {
-            if (self.findDocByPath(path) != null) return null;
-        }
-        const doc = try self.gpa.create(Document);
-        errdefer self.gpa.destroy(doc);
-        if (tab.path) |path| {
-            doc.* = try Document.initFromFileBytes(self.gpa, id, path, "");
-            doc.deferred_view = tab.view();
-        } else {
-            doc.* = try Document.initEmpty(self.gpa, id, tab.name orelse "untitled");
-            self.restoreDocView(doc, tab.view());
-        }
-        self.applyDocSettings(doc);
-        return doc;
-    }
-
-    fn restoreUntitledName(self: *App, doc: *Document, name: ?[]const u8) !void {
-        const replacement = try self.gpa.dupe(u8, name orelse return);
-        self.gpa.free(doc.display_name);
-        doc.display_name = replacement;
-    }
-
-    fn findDocByPath(self: *const App, path: []const u8) ?*Document {
-        for (self.docs.items) |doc| {
-            if (std.ascii.eqlIgnoreCase(doc.path orelse continue, path)) return doc;
-        }
-        return null;
-    }
-
-    fn restoreDocView(self: *App, doc: *Document, view: Document.View) void {
-        var caret = @min(view.caret, doc.table.totalBytes());
-        while (caret != 0) : (caret -= 1) {
-            const byte = doc.table.byteAt(caret) orelse break;
-            if (byte & 0xc0 != 0x80) break;
-        }
-        doc.cursors.items.items[0] = Selection.caret(caret);
-        if (self.initial_layout_pending) {
-            // Defer scroll clamping until DirectWrite font metrics arrive in finishInitialLayout.
-            doc.pending_view = view;
-            return;
-        }
-        doc.pending_view = null;
-        const caret_y = self.ed_cell_h * @as(f32, @floatFromInt(doc.table.offsetToLineCol(caret).line));
-        const max_y = self.ed_cell_h * @as(f32, @floatFromInt(doc.lineCount() - 1));
-        const max_x = self.ed_cell_w * @as(f32, @floatFromInt(doc.table.totalBytes())) * @as(f32, @floatFromInt(doc.tab_size));
-        doc.scroll_y = @min(view.scroll_y orelse caret_y, max_y);
-        doc.target_scroll_y = doc.scroll_y;
-        doc.scroll_x = @min(view.scroll_x orelse 0, max_x);
-        doc.target_scroll_x = doc.scroll_x;
-    }
-
-    pub fn ensureDocLoaded(self: *App, doc: *Document) bool {
-        const view = doc.deferred_view orelse return true;
-        const loaded = self.readNamedDoc(doc.id, doc.path.?) catch |err| {
-            self.reportOpenError(err);
-            return false;
-        };
-        doc.deinit(self.gpa);
-        doc.* = loaded;
-        self.restoreDocView(doc, view);
-        return true;
-    }
-
-    fn firstUsableDoc(self: *App) ?*Document {
-        for (self.docs.items) |doc| {
-            if (doc.deferred_view == null) return doc;
-        }
-        for (self.docs.items) |doc| {
-            if (self.ensureDocLoaded(doc)) return doc;
-        }
-        return null;
-    }
-
-    fn snapshotDocument(self: *App, doc: *const Document) !Document.RecoveryKey {
-        if (doc.table.totalBytes() > session_mod.max_recovery_bytes) return error.RecoveryTooLarge;
-        if (doc.table.singleSlice()) |bytes| return session_mod.writeRecovery(bytes);
-        const bytes = try doc.exportBytes(self.gpa);
-        defer self.gpa.free(bytes);
-        return session_mod.writeRecovery(bytes);
-    }
-
-    fn rememberSession(self: *App) !void {
-        const Update = struct { doc: *Document, key: ?Document.RecoveryKey };
-        var arena = std.heap.ArenaAllocator.init(self.gpa);
-        defer arena.deinit();
-        const scratch = arena.allocator();
-        const tabs = try scratch.alloc(session_mod.Tab, self.docs.items.len);
-        const updates = try scratch.alloc(Update, tabs.len);
-        var prune_keys: std.ArrayList(Document.RecoveryKey) = .empty;
-        if (self.recovery_prune_pending) try prune_keys.ensureTotalCapacity(scratch, tabs.len);
-        var update_count: usize = 0;
-        var committed = false;
-        defer if (!committed) {
-            for (updates[0..update_count]) |update| {
-                if (update.key) |key| session_mod.removeRecovery(key);
-            }
-        };
-        var snapshot_error: ?anyerror = null;
-        for (self.docs.items, tabs) |doc, *tab| {
-            const view: Document.View = doc.deferred_view orelse doc.pending_view orelse .{
-                .caret = doc.cursors.primarySelection().head,
-                .scroll_x = doc.target_scroll_x,
-                .scroll_y = doc.target_scroll_y,
-            };
-            const dirty = doc.isDirty() and std.mem.indexOfScalar(u32, self.quit_discarded.items, doc.id) == null;
-            const key = if (!dirty) null else if (doc.recovery_key != null and doc.recovery_revision == doc.table.revision)
-                doc.recovery_key
-            else
-                self.snapshotDocument(doc) catch |err| blk: {
-                    // A large or unwritable buffer must not block other recovery.
-                    snapshot_error = err;
-                    break :blk doc.recovery_key;
-                };
-            if (!std.meta.eql(key, doc.recovery_key)) {
-                updates[update_count] = .{ .doc = doc, .key = key };
-                update_count += 1;
-            }
-            if (self.recovery_prune_pending) {
-                if (key) |snapshot| prune_keys.appendAssumeCapacity(snapshot);
-            }
-            tab.* = .{
-                .id = doc.id,
-                .path = doc.path,
-                .name = if (doc.path == null) doc.display_name else null,
-                .caret = view.caret,
-                .scroll_x = view.scroll_x,
-                .scroll_y = view.scroll_y,
-                .recovery = if (key) |snapshot| .{ .key = snapshot, .base = doc.disk_digest } else null,
-            };
-        }
-
-        var editor_panes = self.panes;
-        if (editor_panes.focusedLeaf()) |leaf| {
-            if (leaf.kind == .terminal) {
-                if (self.session_editor_focus) |id| {
-                    if (editor_panes.findLeaf(id) != null) editor_panes.focused_pane_id = id;
-                }
-            }
-        }
-        const layout = try editor_panes.exportEditorLayout(scratch);
-        var active: ?u32 = if (layout.focused) |index| layout.nodes[index].editor.tab else null;
-        if (active == null) {
-            for (layout.nodes) |node| {
-                if (node == .editor) {
-                    active = node.editor.tab;
-                    break;
-                }
-            }
-        }
-        if (active == null and tabs.len != 0) active = tabs[0].id;
-        try session_mod.save(scratch, .{ .folder = self.tree.root_path, .tabs = tabs, .active = active, .layout = layout });
-        committed = true;
-        // Old snapshots remain readable until the new manifest is durable.
-        for (updates[0..update_count]) |update| {
-            self.removeDocRecovery(update.doc);
-            update.doc.recovery_key = update.key;
-            update.doc.recovery_revision = update.doc.table.revision;
-        }
-        if (self.session_lock != null and !self.session_restore_failed) {
-            for (self.obsolete_recovery.items) |stale| session_mod.removeRecovery(stale);
-        }
-        self.obsolete_recovery.clearRetainingCapacity();
-        // Sweep orphaned files once, after a successful checkpoint rather than before first paint.
-        if (self.recovery_prune_pending) {
-            session_mod.pruneRecovery(prune_keys.items);
-            self.recovery_prune_pending = false;
-        }
-        if (snapshot_error) |err| return err;
-    }
-
-    fn removeDocRecovery(self: *App, doc: *Document) void {
-        if (self.session_lock != null and !self.session_restore_failed) {
-            if (doc.recovery_key) |key| session_mod.removeRecovery(key);
-        }
-        doc.recovery_key = null;
-    }
-
-    fn flushSession(self: *App) bool {
-        if (self.session_lock == null or self.session_restore_failed or self.initial_layout_pending) return false;
-        self.session_deadline = null;
-        platform.c.sweep_window_schedule_session_wake(0);
-        self.rememberSession() catch |err| {
-            if (!self.session_write_warned) self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Session recovery not updated", @errorName(err));
-            self.session_write_warned = true;
-            return false;
-        };
-        self.session_write_warned = false;
-        return true;
-    }
-
-    pub fn scheduleSession(self: *App) void {
-        if (self.session_lock == null or self.session_restore_failed or self.initial_layout_pending) return;
-        const delay = 750;
-        const now = platform.tickMs();
-        if (self.session_deadline == null) {
-            self.session_max_deadline = now + 4000;
-            platform.c.sweep_window_schedule_session_wake(delay);
-        }
-        self.session_deadline = @min(now + delay, self.session_max_deadline);
-    }
-
-    fn onSessionWake(ctx: ?*anyopaque) callconv(.c) void {
-        const self: *App = @ptrCast(@alignCast(ctx.?));
-        const deadline = self.session_deadline orelse return;
-        const now = platform.tickMs();
-        if (deadline > now) {
-            platform.c.sweep_window_schedule_session_wake(@intCast(deadline - now));
-            return;
-        }
-        self.session_deadline = null;
-        self.rememberSession() catch |err| {
-            if (!self.session_write_warned) self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Session recovery not updated", @errorName(err));
-            self.session_write_warned = true;
-            return;
-        };
-        self.session_write_warned = false;
-    }
-
-    pub fn effectiveTabSize(self: *const App, lang: syntax.Language) u8 {
-        return if (self.tab_size_overridden) self.settings.tab_size else lang.defaultTabSize();
-    }
-
-    fn applyDocSettings(self: *const App, doc: *Document) void {
-        doc.tab_size = self.effectiveTabSize(doc.language);
-        doc.insert_spaces = self.settings.insert_spaces;
-        doc.auto_closing_brackets = self.settings.auto_closing_brackets;
-        doc.auto_indent = self.settings.auto_indent;
-    }
-
-    fn readNamedDoc(self: *const App, id: u32, path: []const u8) !Document {
-        const bytes = try platform.readFileAlloc(self.gpa, path, .text);
-        errdefer self.gpa.free(bytes);
-        var doc = try Document.initFromOwnedFileBytes(self.gpa, id, path, bytes);
-        if (self.restore_session) doc.disk_digest = session_mod.digest(bytes);
-        self.applyDocSettings(&doc);
-        return doc;
-    }
-
-    fn reportOpenError(self: *App, err: anyerror) void {
-        const message = switch (err) {
-            error.UnsupportedTextFile => "Sweep opens UTF-8 text files, not binary files or other encodings.",
-            error.FileTooLarge => "The file exceeds the 256 MiB limit.",
-            else => @errorName(err),
-        };
-        if (self.initial_layout_pending) {
-            self.startup_open_error = message;
-        } else {
-            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Open Failed", message);
-        }
-    }
-
-    pub fn newScratchDoc(self: *App) !*Document {
-        const id = self.next_doc_id;
-        self.next_doc_id += 1;
-        var name_buf: [32]u8 = undefined;
-        const name = if (id == 1) "untitled" else try std.fmt.bufPrint(&name_buf, "untitled-{d}", .{id});
-        const doc = try self.gpa.create(Document);
-        errdefer self.gpa.destroy(doc);
-        doc.* = try Document.initEmpty(self.gpa, id, name);
-        errdefer doc.deinit(self.gpa);
-        self.applyDocSettings(doc);
-        try self.docs.append(self.gpa, doc);
-        self.assignDocToFocusedEditorPane(doc.id);
-        if (!self.initial_layout_pending) self.updateWindowTitle();
-        return doc;
-    }
-
-    pub fn openFile(self: *App, path: []const u8) !void {
-        // Focus existing tab if already open.
-        if (self.findDocByPath(path)) |doc| {
-            self.sidebar_focused = false;
-            self.assignDocToFocusedEditorPane(doc.id);
-            if (!self.initial_layout_pending) {
-                self.updateWindowTitle();
-                platform.c.sweep_window_invalidate();
-            }
-            return;
-        }
-
-        var loaded = self.readNamedDoc(self.next_doc_id, path) catch |err| {
-            self.reportOpenError(err);
-            return;
-        };
-        errdefer loaded.deinit(self.gpa);
-        const doc = try self.gpa.create(Document);
-        errdefer self.gpa.destroy(doc);
-        doc.* = loaded;
-        self.next_doc_id += 1;
-
-        // Replace untouched initial empty scratch doc.
-        if (self.docs.items.len == 1 and self.panes.root.?.kind == .leaf and
-            self.docs.items[0].path == null and !self.docs.items[0].isDirty() and self.docs.items[0].table.totalBytes() == 0)
-        {
-            const old = self.docs.items[0];
-            if (old.recovery_key) |key| self.obsolete_recovery.append(self.gpa, key) catch {};
-            old.deinit(self.gpa);
-            self.gpa.destroy(old);
-            self.docs.items[0] = doc;
-        } else {
-            try self.docs.append(self.gpa, doc);
-        }
-
-        self.sidebar_focused = false;
-        self.assignDocToFocusedEditorPane(doc.id);
-        if (!self.initial_layout_pending) {
-            self.updateWindowTitle();
-            self.resetCursorBlink();
-            platform.c.sweep_window_invalidate();
-        }
-    }
-
-    pub fn openFolder(self: *App, dir_path: []const u8, source: enum { explicit, restore }) !void {
-        if (!self.initial_layout_pending) self.stopWorkspaceTools(null);
-        try self.tree.setRoot(self.gpa, dir_path);
-        self.dismissWorkspaceTrustPrompt();
-        const prompt_was_pending = self.trust_prompt_pending;
-        self.trust_prompt_pending = source == .explicit;
-        defer if (!prompt_was_pending) self.queueWorkspaceTrustPrompt();
-        self.cancelWorkspaceIndex();
-        if (self.sidebar_inline_kind != .none) self.cancelSidebarInline();
-        self.context_menu.close();
-        self.pressed_sidebar_btn = null;
-        self.last_toggled_dir_idx = null;
-        self.hovered_sidebar_row = null;
-        self.hovered_sidebar_action = null;
-        self.selected_sidebar_node = null;
-        self.sidebar_scroll = 0;
-        self.target_sidebar_scroll = 0;
-        self.scheduleSession();
-        self.workspace_index_initial = true;
-        if (!self.initial_layout_pending) {
-            self.startSidebarToggle(true);
-            platform.c.sweep_window_invalidate();
-            if (self.watchWorkspace()) return;
-        }
-        errdefer self.workspace_index_initial = false;
-        self.workspace_index = try file_index.ScanJob.start(self.gpa, self.tree.root_path.?, self.workspaceIndexTarget());
-    }
-
-    pub fn closeFolder(self: *App) void {
-        if (self.tree.root_path == null) return;
-        self.trust_prompt_pending = false;
-        self.dismissWorkspaceTrustPrompt();
-        _ = platform.c.sweep_window_watch_workspace(null, 0, null);
-        self.cancelWorkspaceIndex();
-        self.cancelSidebarInline();
-        self.context_menu.close();
-        self.pressed_sidebar_btn = null;
-        self.stopWorkspaceTools(null);
-        self.tree.clear(self.gpa);
-        self.scheduleSession();
-        self.selected_sidebar_node = null;
-        self.hovered_sidebar_row = null;
-        self.hovered_sidebar_action = null;
-        self.last_toggled_dir_idx = null;
-        self.sidebar_scroll = 0;
-        self.target_sidebar_scroll = 0;
-        self.sidebar_focused = false;
-    }
-
-    pub fn refreshFileTree(self: *App, extra_expand_rel: ?[]const u8) !void {
-        const root = self.tree.root_path orelse return;
-        var next: FileTree = .init();
-        defer next.deinit(self.gpa);
-        try next.setRoot(self.gpa, root);
-        try file_index.scan(&next, self.gpa, root);
-        try self.installFileTree(&next, extra_expand_rel);
-        self.cancelWorkspaceIndex();
-    }
-
-    fn installFileTree(self: *App, next: *FileTree, extra_expand_rel: ?[]const u8) !void {
-        self.selected_sidebar_node = try next.inheritView(self.gpa, &self.tree, self.selected_sidebar_node, extra_expand_rel);
-        std.mem.swap(FileTree, &self.tree, next);
-        self.hovered_sidebar_row = null;
-        self.hovered_sidebar_action = null;
-        self.last_toggled_dir_idx = null;
-        const scroll_max = self.sidebarScrollMetrics(0).max_scroll;
-        self.sidebar_scroll = @min(self.sidebar_scroll, scroll_max);
-        self.target_sidebar_scroll = @min(self.target_sidebar_scroll, scroll_max);
-        if (self.active_dialog == .quick_open) self.updateQuickOpenItems(self.quick_open_query.items);
-        platform.c.sweep_window_invalidate();
-    }
-
-    fn workspaceIndexTarget(self: *const App) ?*anyopaque {
-        return if (self.initial_layout_pending) null else platform.c.sweep_window_workspace_index_target();
-    }
-
-    fn watchWorkspace(self: *App) bool {
-        const root = self.tree.root_path orelse return false;
-        return platform.c.sweep_window_watch_workspace(root.ptr, root.len, file_index.changeAffectsIndex);
-    }
-
-    fn cancelWorkspaceIndex(self: *App) void {
-        if (self.workspace_index) |job| job.cancel();
-        self.workspace_index = null;
-        self.workspace_index_initial = false;
-        self.workspace_index_manual = false;
-        self.workspace_index_pending = .none;
-        self.workspace_index_deferred = false;
-        if (!self.initial_layout_pending) platform.c.sweep_window_schedule_workspace_index_wake(false);
-    }
-
-    fn onWorkspaceChanged(ctx: ?*anyopaque, rescan: bool) callconv(.c) void {
-        const self: *App = @ptrCast(@alignCast(ctx.?));
-        if (rescan or (self.workspace_index_initial and self.workspace_index == null)) self.requestWorkspaceRefresh(false);
-    }
-
-    pub fn requestWorkspaceRefresh(self: *App, manual: bool) void {
-        const root = self.tree.root_path orelse return;
-        if (self.workspace_index != null) {
-            if (manual or self.workspace_index_pending == .none) self.workspace_index_pending = if (manual) .manual else .automatic;
-            return;
-        }
-        self.workspace_index = file_index.ScanJob.start(self.gpa, root, self.workspaceIndexTarget()) catch {
-            if (manual or self.workspace_index_initial) self.reportWorkspaceIndexError();
-            if (self.workspace_index_initial) {
-                self.workspace_index_initial = false;
-                platform.c.sweep_window_invalidate();
-            }
-            return;
-        };
-        self.workspace_index_manual = manual;
-    }
-
-    fn reportWorkspaceIndexError(self: *App) void {
-        self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Workspace Index", "Could not index the workspace.");
-    }
-
-    fn sidebarUsesTreeIndices(self: *const App) bool {
-        return self.sidebar_inline_kind != .none or self.pressed_sidebar_btn != null or self.scrollbars.dragging == .sidebar_v or
-            (self.context_menu.is_open and self.context_menu.target_node_idx != null);
-    }
-
-    pub fn resumeWorkspaceIndex(self: *App) void {
-        if (!self.workspace_index_deferred or self.sidebarUsesTreeIndices()) return;
-        self.workspace_index_deferred = false;
-        if (self.workspaceIndexTarget()) |target| platform.c.sweep_window_post_workspace_index_done(target);
-    }
-
-    fn onWorkspaceIndexWake(ctx: ?*anyopaque) callconv(.c) void {
-        const self: *App = @ptrCast(@alignCast(ctx.?));
-        const job = self.workspace_index orelse return;
-        if (!job.ready()) return;
-        platform.c.sweep_window_schedule_workspace_index_wake(false);
-        if (self.sidebarUsesTreeIndices()) {
-            self.workspace_index_deferred = true;
-            return;
-        }
-
-        self.workspace_index = null;
-        const initial = self.workspace_index_initial;
-        const report_error = initial or self.workspace_index_manual;
-        const pending = self.workspace_index_pending;
-        self.workspace_index_initial = false;
-        self.workspace_index_manual = false;
-        self.workspace_index_pending = .none;
-        self.workspace_index_deferred = false;
-        defer job.release();
-
-        if (job.take()) |tree| {
-            var next = tree;
-            defer next.deinit(self.gpa);
-            if (!self.tree.sameStructure(&next)) self.installFileTree(&next, null) catch {
-                if (report_error) self.reportWorkspaceIndexError();
-            };
-        } else if (report_error) {
-            self.reportWorkspaceIndexError();
-        }
-        if (initial) platform.c.sweep_window_invalidate();
-        if (pending != .none) self.requestWorkspaceRefresh(pending == .manual);
-    }
-
+    // ---- Core state accessors ----
     pub fn findDoc(self: *const App, doc_id: u32) ?*Document {
         for (self.docs.items) |d| {
             if (d.id == doc_id) return d;
+        }
+        return null;
+    }
+
+    pub fn findDocByPath(self: *const App, path: []const u8) ?*Document {
+        for (self.docs.items) |doc| {
+            if (std.ascii.eqlIgnoreCase(doc.path orelse continue, path)) return doc;
         }
         return null;
     }
@@ -1106,587 +458,273 @@ pub const App = struct {
         return null;
     }
 
-    pub fn assignDocToFocusedEditorPane(self: *App, doc_id: u32) void {
-        const doc = self.findDoc(doc_id) orelse return;
-        if (!self.ensureDocLoaded(doc)) return;
-        defer self.scheduleSession();
-        self.editor_chord_deadline = null;
-        self.column_selection = null;
-        if (!self.initial_layout_pending) self.dismissCompletion();
-        if (self.panes.focusedLeaf()) |leaf| {
-            if (leaf.kind == .editor) {
-                leaf.active_doc_id = doc_id;
-                return;
-            }
-        }
-        var leaves: std.ArrayList(*PaneSlot) = .empty;
-        defer leaves.deinit(self.gpa);
-        self.panes.collectLeaves(self.gpa, &leaves) catch return;
-        for (leaves.items) |leaf| {
-            if (leaf.kind == .editor) {
-                leaf.active_doc_id = doc_id;
-                self.panes.focused_pane_id = leaf.id;
-                return;
-            }
+    // ---- Core window loop callbacks ----
+    fn onResize(ctx: ?*anyopaque, w: f32, h: f32, dpi: f32, ew: f32, eh: f32, tw: f32, th: f32) callconv(.c) void {
+        const self: *App = @ptrCast(@alignCast(ctx.?));
+        input_pointer.onCancelInput(ctx);
+        self.client_w = w;
+        self.client_h = h;
+        self.dpi = dpi;
+        self.ed_cell_w = ew;
+        self.ed_cell_h = eh;
+        self.term_cell_w = tw;
+        self.term_cell_h = th;
+        if (self.initial_layout_pending) {
+            lifecycle_startup.finishInitialLayout(self);
+        } else {
+            self.layoutWorkspace();
         }
     }
 
-    pub fn saveDocument(self: *App, doc: *Document, force_dialog: bool, after: format_save.After) void {
-        self.beginSave(doc, force_dialog, after) catch |err| {
-            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Save Failed", @errorName(err));
-            self.finishSave(doc.id, after, false);
-        };
+    fn onPaint(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *App = @ptrCast(@alignCast(ctx.?));
+        render_frame.render(self);
     }
 
-    fn beginSave(self: *App, doc: *Document, force_dialog: bool, after: format_save.After) !void {
-        if (!self.ensureDocLoaded(doc)) {
-            self.finishSave(doc.id, after, false);
-            return;
-        }
-        if (force_dialog) {
-            if (self.findSaveJob(doc.id)) |job| {
-                if (job.after != .none) return;
-            }
-        }
-        if (force_dialog or doc.path == null) {
-            self.prepareForModal(false);
-            var path_buf: [4096]u8 = undefined;
-            var out_len: usize = 0;
-            const ok = platform.c.sweep_save_file_dialog(
-                doc.display_name.ptr,
-                doc.display_name.len,
-                &path_buf,
-                path_buf.len,
-                &out_len,
-            );
-            if (!ok or out_len == 0) {
-                self.finishSave(doc.id, after, false);
-                return;
-            }
-            try self.setDocumentPath(doc, path_buf[0..out_len]);
-            doc.disk_digest = null;
-        }
-        const path = doc.path.?;
+    fn onTick(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *App = @ptrCast(@alignCast(ctx.?));
+        const now = platform.tickMs();
+        const now_ms = platform.timeMs();
+        const raw_dt = if (self.last_tick_ms_f > 0) now_ms - self.last_tick_ms_f else 16.0;
+        const dt_ms: f32 = @floatCast(std.math.clamp(raw_dt, 1.0, 50.0));
+        const dt_s: f32 = dt_ms * 0.001;
+        const anim_on = platform.c.sweep_animations_enabled();
+        var any_anim = false;
 
-        // Repeated requests for the current snapshot share one subprocess.
-        if (self.findSaveJob(doc.id)) |job| {
-            job.save_requested = true;
-            if (after != .none) job.after = after;
-            job.discarded = false;
-            job.repeat_revision = if (saveSnapshotMatches(doc, path, job)) null else doc.table.revision;
-            return;
+        for (self.docs.items) |doc| {
+            if (!anim_on) {
+                doc.scroll_y = doc.target_scroll_y;
+                doc.scroll_x = doc.target_scroll_x;
+            } else {
+                if (motion.expSmooth(&doc.scroll_y, doc.target_scroll_y, dt_ms, 28.0, 0.35)) any_anim = true;
+                if (motion.expSmooth(&doc.scroll_x, doc.target_scroll_x, dt_ms, 28.0, 0.35)) any_anim = true;
+            }
+        }
+        if (!anim_on) {
+            self.sidebar_scroll = self.target_sidebar_scroll;
+        } else if (motion.expSmooth(&self.sidebar_scroll, self.target_sidebar_scroll, dt_ms, 26.0, 0.35)) {
+            any_anim = true;
         }
 
-        const bytes = try doc.exportBytes(self.gpa);
-        var warning: ?[]const u8 = null;
-        if (self.settings.format_on_save and !doc.usesLargeFileMode() and bytes.len != 0 and bytes.len <= formatter.max_bytes and formatter.supports(path)) {
-            if (self.startFormatJob(doc, path, bytes, after, true)) |_| {
-                return; // The job owns bytes.
-            } else |err| {
-                if (err != error.WorkspaceRestricted) warning = "Could not start formatter; saved without formatting.";
+        if (self.sidebar_anim_active) {
+            const target: f32 = if (self.settings.show_sidebar) self.settings.sidebar_width else 0.0;
+            if (!anim_on) {
+                self.sidebar_spring.snap(target);
+                self.sidebar_anim_width = target;
+                self.sidebar_anim_active = false;
+                self.layoutWorkspaceImpl(true);
+            } else {
+                const moving = self.sidebar_spring.step(target, 0.16, dt_s, 0.35);
+                self.sidebar_anim_width = @max(self.sidebar_spring.pos, 0.0);
+                if (!moving) {
+                    self.sidebar_anim_width = target;
+                    self.sidebar_anim_active = false;
+                    self.layoutWorkspaceImpl(true);
+                } else {
+                    self.layoutWorkspaceImpl(false);
+                    any_anim = true;
+                }
             }
         }
-        defer self.gpa.free(bytes);
-        self.finishSave(doc.id, after, self.persistDocument(doc, path, bytes, warning));
+
+        if (self.tab_bar.tick(dt_s, anim_on)) any_anim = true;
+        if (self.tab_bar.tickPath(dt_ms, anim_on)) any_anim = true;
+        if (self.scrollbars.tick(now)) any_anim = true;
+        if (self.context_menu.isAnimating(now_ms, anim_on)) any_anim = true;
+
+        if (self.completion_was_open and anim_on) {
+            if (now_ms - self.completion_opened_ms < 135.0) any_anim = true;
+            if (self.completion_popup) |popup| {
+                if (self.completion_sel_init and self.lsp.selected >= popup.first and self.lsp.selected < popup.first + popup.count) {
+                    const target_rel_y = @as(f32, @floatFromInt(self.lsp.selected - popup.first)) * intellisense_ui.completion_row_height;
+                    if (motion.expSmooth(&self.completion_sel_y, target_rel_y, dt_ms, 26.0, 0.25)) any_anim = true;
+                }
+            }
+        }
+
+        if (self.pane_focus_t < 1.0) {
+            if (!anim_on) {
+                self.pane_focus_t = 1.0;
+            } else {
+                self.pane_focus_t = @min(1.0, self.pane_focus_t + dt_ms / 130.0);
+                if (self.pane_focus_t < 1.0) any_anim = true;
+            }
+        }
+
+        if (self.hovered_sidebar_row != null and self.sidebar_hover_alpha < 1.0) {
+            if (!anim_on) {
+                self.sidebar_hover_alpha = 1.0;
+            } else {
+                self.sidebar_hover_alpha = @min(1.0, self.sidebar_hover_alpha + dt_ms / 120.0);
+                if (self.sidebar_hover_alpha < 1.0) any_anim = true;
+            }
+        }
+
+        if (self.last_toggled_dir_idx != null) {
+            if (anim_on and (now_ms - self.dir_expand_start_ms) < 140.0) {
+                any_anim = true;
+            } else {
+                self.last_toggled_dir_idx = null;
+            }
+        }
+
+        // Don't advance a new animation by time spent idle between ticks.
+        self.last_tick_ms_f = if (any_anim) now_ms else 0;
+        if (any_anim) platform.c.sweep_window_request_animation_frame();
     }
 
-    pub fn formatDocument(self: *App, doc: *Document) void {
-        const path = doc.path orelse {
-            self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Format Document", "Save the document with a supported file extension first.");
-            return;
-        };
-        if (!formatter.supports(path) or doc.usesLargeFileMode()) {
-            self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Format Document", "No compatible formatter, or the document is too large.");
-            return;
+    fn onCursorWake(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *App = @ptrCast(@alignCast(ctx.?));
+        if (self.settings.cursor_blink) {
+            self.cursor_visible = !self.cursor_visible;
+            platform.c.sweep_window_schedule_cursor_wake(530);
+            platform.c.sweep_window_invalidate();
+        } else {
+            self.cursor_visible = true;
         }
-        if (self.findSaveJob(doc.id) != null or doc.table.totalBytes() == 0) return;
-        self.startFormatJob(doc, path, null, .none, false) catch |err| switch (err) {
-            error.WorkspaceRestricted => self.showToast(platform.c.SWEEP_NOTICE_INFO, "Format Document Restricted", "External tools require a trusted folder. See Workspace: Show Trust Status."),
-            else => self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Format Document", "Could not start formatter."),
-        };
     }
 
-    pub fn findSaveJob(self: *const App, doc_id: u32) ?*format_save.Job {
+    fn onCloseRequested(ctx: ?*anyopaque) callconv(.c) bool {
+        const self: *App = @ptrCast(@alignCast(ctx.?));
+        if (self.pending_quit_after_close and self.pending_close_doc_id != null) return false;
         var next = self.save_jobs;
         while (next) |job| : (next = job.next) {
-            if (job.doc_id == doc_id) return job;
+            if (job.after == .quit) return false;
         }
-        return null;
-    }
-
-    fn startFormatJob(self: *App, doc: *const Document, path: []const u8, snapshot: ?[]u8, after: format_save.After, save_requested: bool) !void {
-        var scratch: workspace_trust.Paths = .{};
-        self.trust.ensureLoaded(self.gpa);
-        const granted = try self.trust.authorize(self.tree.root_path, path, save_requested, &scratch);
-        const bytes = snapshot orelse try doc.exportBytes(self.gpa);
-        errdefer if (snapshot == null) self.gpa.free(bytes);
-        const target = platform.c.sweep_window_formatter_target() orelse return error.NoWindow;
-        const job = try self.gpa.create(format_save.Job);
-        errdefer self.gpa.destroy(job);
-        const owned_path = try self.gpa.dupe(u8, path);
-        errdefer self.gpa.free(owned_path);
-        const tool_folder = try self.gpa.dupe(u8, granted.folder);
-        errdefer self.gpa.free(tool_folder);
-        const tool_path = try self.gpa.dupe(u8, granted.path);
-        errdefer self.gpa.free(tool_path);
-        job.* = .{
-            .doc_id = doc.id,
-            .revision = doc.table.revision,
-            .path = owned_path,
-            .tool_folder = tool_folder,
-            .tool_path = tool_path,
-            .input = bytes,
-            .target = target,
-            .next = self.save_jobs,
-            .after = after,
-            .save_requested = save_requested,
-        };
-        try job.start();
-        self.save_jobs = job;
-    }
-
-    fn saveSnapshotMatches(doc: *const Document, path: []const u8, job: *const format_save.Job) bool {
-        return doc.table.revision == job.revision and std.mem.eql(u8, path, job.path);
-    }
-
-    fn onFormatterDone(ctx: ?*anyopaque, completed: ?*anyopaque) callconv(.c) void {
-        const self: *App = @ptrCast(@alignCast(ctx.?));
-        var link = &self.save_jobs;
-        while (link.*) |job| : (link = &job.next) {
-            if (@as(*anyopaque, @ptrCast(job)) != completed) continue;
-            link.* = job.next;
-            job.thread.join();
-            defer job.destroy(self.gpa);
-            if (job.discarded) return;
-            const doc = self.findDoc(job.doc_id) orelse {
-                self.finishSave(job.doc_id, job.after, false);
-                return;
-            };
-            if (job.repeat_revision) |revision| {
-                if (revision == doc.table.revision) {
-                    self.saveDocument(doc, false, job.after);
-                    return;
-                }
-            }
-            const path = doc.path orelse "";
-            if (job.repeat_revision != null or !saveSnapshotMatches(doc, path, job)) {
-                if (job.save_requested) {
-                    self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Save Canceled", "Document changed during formatting. Save again.");
-                } else {
-                    self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Format Canceled", "Document changed during formatting.");
-                }
-                self.finishSave(doc.id, job.after, false);
-                return;
-            }
-
-            if (job.revoked.load(.acquire) or (job.result == .formatted and !workspace_trust.matchesFile(job.tool_path, path))) {
-                if (job.save_requested) self.finishSave(doc.id, job.after, self.persistDocument(doc, path, job.input, null));
-                return;
-            }
-
-            var bytes: []const u8 = job.input;
-            var warning = if (job.save_requested) job.result.warning() else job.result.issue();
-            if (job.result == .formatted) {
-                const formatted = job.formattedBytes();
-                const changed = doc.applyFormatted(self.gpa, bytes, formatted, platform.tickMs()) catch blk: {
-                    warning = if (job.save_requested) "Could not apply formatter output; saved without formatting." else "Could not apply formatter output.";
-                    break :blk false;
-                };
-                if (changed) {
-                    bytes = formatted;
-                    self.afterFormatEdit(doc);
-                    if (!job.save_requested) self.markDocChanged(doc) else self.scheduleSession();
-                }
-            }
-            if (job.save_requested) {
-                self.finishSave(doc.id, job.after, self.persistDocument(doc, path, bytes, warning));
-            } else {
-                self.updateWindowTitle();
-                if (warning) |message| self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Format Document", message);
-                platform.c.sweep_window_invalidate();
-            }
-            return;
-        }
-    }
-
-    fn afterFormatEdit(self: *App, doc: *Document) void {
-        if (self.focusedEditorDocument() == doc) {
-            self.dismissCompletion();
-            if (self.panes.focusedLeaf()) |pane| self.ensureCaretVisible(doc, pane);
-        }
-        if (doc.search.query.items.len != 0) {
-            doc.search.findAll(self.gpa, &doc.table, doc.cursors.primarySelection().head) catch {};
-            if (self.active_dialog == .find_replace and self.activeEditorDoc() == doc) {
-                const current: u32 = if (doc.search.active_match) |idx| @intCast(idx + 1) else 0;
-                platform.c.sweep_dialog_update_match_status(current, @intCast(doc.search.matches.items.len));
-            }
-        }
-    }
-
-    fn persistDocument(self: *App, doc: *Document, target_path: []const u8, bytes: []const u8, warning: ?[]const u8) bool {
-        platform.writeFile(target_path, bytes) catch |err| {
-            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Save Failed", @errorName(err));
-            platform.c.sweep_window_invalidate();
+        // Finish user-requested saves before taking the final workspace snapshot.
+        next = self.save_jobs;
+        while (next) |job| : (next = job.next) {
+            if (!job.save_requested or job.discarded or self.findDoc(job.doc_id) == null) continue;
+            job.after = .quit;
             return false;
-        };
-        doc.markSaved();
-        if (self.restore_session) doc.disk_digest = session_mod.digest(bytes);
-        if (doc.recovery_key != null) {
-            // Only rememberSession deletes the snapshot, after session.json drops it.
-            if (!self.flushSession()) self.scheduleSession();
-        } else {
-            self.scheduleSession();
         }
-        self.lsp.saved(self.gpa, doc);
-        self.updateWindowTitle();
-        if (warning) |message| {
-            self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Saved", message);
-        } else {
-            self.showToast(platform.c.SWEEP_NOTICE_SUCCESS, "Saved", doc.display_name);
+        if (self.session_lock != null and !self.session_restore_failed) {
+            if (lifecycle_startup.rememberSession(self)) |_| {
+                return true;
+            } else |err| {
+                std.log.warn("could not save Sweep session: {s}", .{@errorName(err)});
+            }
         }
-        platform.c.sweep_window_invalidate();
+        // If hot exit cannot make unsaved text durable, don't exit without asking.
+        for (self.docs.items) |doc| {
+            if (doc.isDirty() and std.mem.indexOfScalar(u32, self.quit_discarded.items, doc.id) == null) {
+                self.pending_close_doc_id = doc.id;
+                self.pending_quit_after_close = true;
+                self.openConfirmCloseDialog(doc.display_name);
+                return false;
+            }
+        }
         return true;
     }
 
-    fn finishSave(self: *App, doc_id: u32, after: format_save.After, saved: bool) void {
-        switch (after) {
-            .none => {},
-            .close_tab => if (saved) self.closeDocById(doc_id, true) catch {},
-            .quit => if (saved) platform.c.sweep_window_close() else self.cancelQuitDiscards(),
-        }
+    // ---- Subsystem delegates ----
+    pub fn ensureDocLoaded(self: *App, doc: *Document) bool {
+        return lifecycle_startup.ensureDocLoaded(self, doc);
+    }
+    pub fn firstUsableDoc(self: *App) ?*Document {
+        return lifecycle_startup.firstUsableDoc(self);
+    }
+    pub fn flushSession(self: *App) bool {
+        return lifecycle_startup.flushSession(self);
+    }
+    pub fn scheduleSession(self: *App) void {
+        lifecycle_startup.scheduleSession(self);
     }
 
-    pub fn cancelQuitDiscards(self: *App) void {
-        if (self.quit_discarded.items.len == 0) return;
-        self.quit_discarded.clearRetainingCapacity();
-        self.scheduleSession();
+    pub fn effectiveTabSize(self: *const App, lang: syntax.Language) u8 {
+        return lifecycle_workspace.effectiveTabSize(self, lang);
     }
-
+    pub fn newScratchDoc(self: *App) !*Document {
+        return lifecycle_workspace.newScratchDoc(self);
+    }
+    pub fn openFile(self: *App, path: []const u8) !void {
+        return lifecycle_workspace.openFile(self, path);
+    }
+    pub fn openFolder(self: *App, dir_path: []const u8, source: lifecycle_workspace.OpenFolderSource) !void {
+        return lifecycle_workspace.openFolder(self, dir_path, source);
+    }
+    pub fn closeFolder(self: *App) void {
+        lifecycle_workspace.closeFolder(self);
+    }
+    pub fn refreshFileTree(self: *App, extra_expand_rel: ?[]const u8) !void {
+        return lifecycle_workspace.refreshFileTree(self, extra_expand_rel);
+    }
+    pub fn requestWorkspaceRefresh(self: *App, manual: bool) void {
+        lifecycle_workspace.requestWorkspaceRefresh(self, manual);
+    }
+    pub fn resumeWorkspaceIndex(self: *App) void {
+        lifecycle_workspace.resumeWorkspaceIndex(self);
+    }
+    pub fn assignDocToFocusedEditorPane(self: *App, doc_id: u32) void {
+        lifecycle_workspace.assignDocToFocusedEditorPane(self, doc_id);
+    }
     pub fn setDocumentPath(self: *App, doc: *Document, path: []const u8) !void {
-        self.dismissCompletion();
-        self.lsp.forget(self.gpa, doc);
-        if (self.lsp_focused_doc == doc.id) self.lsp_focused_doc = null;
-        try doc.setFilePath(self.gpa, path);
-        if (self.findSaveJob(doc.id)) |job| job.repeat_revision = null;
-        doc.tab_size = self.effectiveTabSize(doc.language);
-        self.scheduleSession();
+        return lifecycle_workspace.setDocumentPath(self, doc, path);
+    }
+    pub fn closeDocById(self: *App, doc_id: u32, force: bool) !void {
+        return lifecycle_workspace.closeDocById(self, doc_id, force);
+    }
+    pub fn closeDocsMatching(self: *App, keep_id: u32, mode: CloseMode) void {
+        lifecycle_workspace.closeDocsMatching(self, keep_id, mode);
     }
 
-    pub fn closeDocById(self: *App, doc_id: u32, force: bool) !void {
-        const doc = self.findDoc(doc_id) orelse return;
-        if (!force) {
-            if (self.findSaveJob(doc_id)) |job| {
-                if (job.after != .none or !doc.isDirty()) {
-                    if (job.after == .none) job.after = .close_tab;
-                    return;
-                }
-            }
-        }
-        if (!force and doc.isDirty()) {
-            self.pending_close_doc_id = doc_id;
-            self.openConfirmCloseDialog(doc.display_name);
-            return;
-        }
-        var leaves: std.ArrayList(*PaneSlot) = .empty;
-        defer leaves.deinit(self.gpa);
-        try self.panes.collectLeaves(self.gpa, &leaves);
-        const old_recovery = doc.recovery_key;
-        self.dismissCompletion();
-        self.lsp.forget(self.gpa, doc);
-        var replacement_idx: usize = 0;
-        for (self.docs.items, 0..) |d, idx| {
-            if (d.id == doc_id) {
-                _ = self.docs.orderedRemove(idx);
-                replacement_idx = idx;
-                d.deinit(self.gpa);
-                self.gpa.destroy(d);
-                break;
-            }
-        }
-        var replacement: ?u32 = if (self.docs.items.len == 0) (try self.newScratchDoc()).id else null;
-        for (leaves.items) |leaf| {
-            if (leaf.kind != .editor or leaf.active_doc_id != doc_id) continue;
-            if (replacement == null) {
-                const next = self.docs.items[@min(replacement_idx, self.docs.items.len - 1)];
-                const loaded = if (self.ensureDocLoaded(next)) next else self.firstUsableDoc() orelse try self.newScratchDoc();
-                replacement = loaded.id;
-            }
-            leaf.active_doc_id = replacement;
-        }
-        if (old_recovery) |key| {
-            self.obsolete_recovery.append(self.gpa, key) catch {};
-            if (!self.flushSession()) self.scheduleSession();
-        } else {
-            self.scheduleSession();
-        }
-        self.updateWindowTitle();
-        platform.c.sweep_window_invalidate();
+    pub fn saveDocument(self: *App, doc: *Document, force_dialog: bool, after: format_save.After) void {
+        lifecycle_save.saveDocument(self, doc, force_dialog, after);
+    }
+    pub fn formatDocument(self: *App, doc: *Document) void {
+        lifecycle_save.formatDocument(self, doc);
+    }
+    pub fn findSaveJob(self: *const App, doc_id: u32) ?*format_save.Job {
+        return lifecycle_save.findSaveJob(self, doc_id);
+    }
+    pub fn cancelQuitDiscards(self: *App) void {
+        lifecycle_save.cancelQuitDiscards(self);
     }
 
     pub fn toggleTerminal(self: *App) !void {
-        // If focused pane is terminal, hide it; if another terminal is visible, focus it;
-        // otherwise restore any hidden terminal sessions or open a new split.
-        var leaves: std.ArrayList(*PaneSlot) = .empty;
-        defer leaves.deinit(self.gpa);
-        try self.panes.collectLeaves(self.gpa, &leaves);
-
-        for (leaves.items) |leaf| {
-            if (leaf.kind == .terminal) {
-                if (self.panes.focused_pane_id == leaf.id) {
-                    self.hideTerminalPane(leaf.id);
-                    return;
-                } else {
-                    self.panes.focused_pane_id = leaf.id;
-                    platform.c.sweep_window_invalidate();
-                    return;
-                }
-            }
-        }
-
-        if (try self.restoreHiddenTerminals()) return;
-
-        self.openNewTerminalSplit(null);
+        return lifecycle_terminal.toggleTerminal(self);
     }
-
-    fn restoreHiddenTerminals(self: *App) !bool {
-        var restored = false;
-        for (self.terminals.items) |term| {
-            if (term.pane_id != null) continue;
-            const target = self.panes.focusedLeaf() orelse break;
-            const ratio: f32 = if (target.kind == .terminal) 0.5 else 0.74;
-            const pane_id = try self.panes.splitPane(self.gpa, target.id, .vertical, ratio, .terminal, null, term.id);
-            term.pane_id = pane_id;
-            term.force_full_snapshot = true;
-            term.dirty = true;
-            restored = true;
-        }
-        if (restored) {
-            self.layoutWorkspace();
-            platform.c.sweep_window_invalidate();
-        }
-        return restored;
-    }
-
     pub fn customProfiles(self: *const App) []const *const custom_shell.Profile {
-        return self.visible_shells[0..self.visible_shells_len];
+        return lifecycle_terminal.customProfiles(self);
     }
-
-    fn containsCustomProfile(self: *const App, name: []const u8) bool {
-        for (self.customProfiles()) |profile| {
-            if (std.ascii.eqlIgnoreCase(profile.name, name)) return true;
-        }
-        return false;
-    }
-
     pub fn ensureShellProfilesLoaded(self: *App) void {
-        if (self.shell_profiles_loaded) return;
-        self.shell_profiles_loaded = true;
-        self.ui_shells = shell_settings.Store.load(self.gpa) catch .{ .writable = false };
-        self.rebuildShellProfiles();
-        if (!self.ui_shells.writable) {
-            self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Saved shell profiles could not be loaded", "Check %LOCALAPPDATA%\\Sweep\\shell-profiles.json.");
-        } else if (self.shell_profiles_omitted) {
-            self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Some Lua shell profiles were skipped", "Check for duplicate names or more than 10 custom profiles.");
-        }
+        lifecycle_terminal.ensureShellProfilesLoaded(self);
     }
-
-    fn rebuildShellProfiles(self: *App) void {
-        self.visible_shells_len = 0;
-        self.shell_profiles_omitted = false;
-        for (self.ui_shells.items[0..self.ui_shells.len]) |*profile| {
-            self.visible_shells[self.visible_shells_len] = profile;
-            self.visible_shells_len += 1;
-        }
-        for (self.custom_shells.profiles) |*profile| {
-            if (self.visible_shells_len == self.visible_shells.len or self.containsCustomProfile(profile.name)) {
-                self.shell_profiles_omitted = true;
-                continue;
-            }
-            self.visible_shells[self.visible_shells_len] = profile;
-            self.visible_shells_len += 1;
-        }
-        self.shell_catalog = null;
-    }
-
-    fn onSettingsAddShell(ctx: ?*anyopaque, name: platform.c.SweepText, executable: platform.c.SweepText, args: platform.c.SweepText) callconv(.c) [*c]const u8 {
-        const self: *App = @ptrCast(@alignCast(ctx.?));
-        self.ensureShellProfilesLoaded();
-        const profile: custom_shell.Profile = .{
-            .name = if (name.length != 0) std.mem.trim(u8, name.bytes[0..name.length], " ") else "",
-            .executable = if (executable.length != 0) std.mem.trim(u8, executable.bytes[0..executable.length], " ") else "",
-            .args = if (args.length != 0) args.bytes[0..args.length] else "",
-        };
-        profile.validate() catch |err| return switch (err) {
-            error.InvalidName => "Enter a name (up to 128 UTF-8 bytes).",
-            error.InvalidExecutable => "Enter the full path to an .exe file.",
-            error.InvalidArguments => "Arguments are too long or contain invalid text.",
-        };
-        if (self.containsCustomProfile(profile.name)) return "A custom profile already has that name.";
-        if (self.visible_shells_len == self.visible_shells.len) return "The 10-profile limit has been reached.";
-        const path = profile.executable;
-        if (!platform.c.sweep_path_exists(path.ptr, path.len) or platform.c.sweep_path_is_dir(path.ptr, path.len)) {
-            return "The executable was not found.";
-        }
-        self.ui_shells.append(self.gpa, profile) catch return "Could not save shell-profiles.json.";
-        self.rebuildShellProfiles();
-        return null;
-    }
-
     pub fn shellCatalog(self: *App) *shell_profiles.Catalog {
-        self.ensureShellProfilesLoaded();
-        if (self.shell_catalog == null) self.shell_catalog = shell_profiles.Catalog.load(self.customProfiles());
-        return &self.shell_catalog.?;
+        return lifecycle_terminal.shellCatalog(self);
     }
-
     pub fn openNewTerminalSplit(self: *App, requested: ?shell_profiles.Profile) void {
-        const profile = requested orelse self.defaultShell() orelse {
-            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Terminal unavailable", "No installed shell profile was found.");
-            return;
-        };
-        self.spawnTerminal(profile) catch {
-            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Could not open terminal", profile.label());
-        };
+        lifecycle_terminal.openNewTerminalSplit(self, requested);
     }
-
     pub fn defaultShell(self: *App) ?shell_profiles.Profile {
-        self.ensureShellProfilesLoaded();
-        return shell_profiles.Catalog.resolveDefault(self.customProfiles()) orelse if (self.visible_shells_len == 0)
-            null
-        else
-            .{ .custom = self.visible_shells[0] };
+        return lifecycle_terminal.defaultShell(self);
     }
-
-    fn spawnTerminal(self: *App, profile: shell_profiles.Profile) !void {
-        const api_ptr = self.ensureGhostty() orelse {
-            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Terminal unavailable", "ghostty-vt.dll could not be loaded");
-            return;
-        };
-
-        const tid = self.next_term_id;
-        self.next_term_id += 1;
-        const tok = self.next_pty_token;
-        self.next_pty_token += 1;
-
-        try self.terminals.ensureUnusedCapacity(self.gpa, 1);
-        const sess = try self.gpa.create(TerminalSession);
-        errdefer self.gpa.destroy(sess);
-        const old_focus = self.panes.focused_pane_id;
-        const old_zoom = self.panes.zoomed_pane_id;
-        const leaf = self.panes.focusedLeaf() orelse return error.PaneNotFound;
-        const ratio: f32 = if (leaf.kind == .terminal) 0.5 else 0.74;
-        const pane_id = try self.panes.splitPane(self.gpa, old_focus, .vertical, ratio, .terminal, null, tid);
-        errdefer {
-            _ = self.panes.closePane(self.gpa, pane_id);
-            self.panes.focused_pane_id = old_focus;
-            self.panes.zoomed_pane_id = old_zoom;
-            self.layoutWorkspaceImpl(false);
-        }
-        self.layoutWorkspaceImpl(false);
-        const pane = self.panes.focusedLeaf() orelse unreachable;
-        sess.* = try TerminalSession.init(tid, pane_id, tok, api_ptr, self.terminalGrid(pane.bounds), profile, self.tree.root_path, self.currentAppearance().terminal);
-        self.resizeTerminalPanes();
-        self.terminals.appendAssumeCapacity(sess);
-        platform.c.sweep_window_invalidate();
-    }
-
-    fn destroyTerminalById(self: *App, tid: u32) void {
-        for (self.terminals.items, 0..) |t, idx| {
-            if (t.id == tid) {
-                _ = self.terminals.orderedRemove(idx);
-                t.deinit(self.gpa);
-                self.gpa.destroy(t);
-                return;
-            }
-        }
-    }
-
-    fn clearTerminalPointerForPane(self: *App, pid: u32) void {
-        if (self.terminal_hover) |h| {
-            if (h.pane_id == pid) self.terminal_hover = null;
-        }
-        if (self.terminal_press) |p| {
-            if (p.pane_id == pid) self.terminal_press = null;
-        }
-    }
-
-    fn detachOrReplaceTerminalLeaf(self: *App, pid: u32) void {
-        if (!self.panes.closePane(self.gpa, pid)) {
-            if (self.panes.findLeaf(pid)) |leaf| {
-                const doc_id: ?u32 = if (self.firstUsableDoc()) |d|
-                    d.id
-                else if (self.newScratchDoc()) |d|
-                    d.id
-                else |_|
-                    null;
-                leaf.kind = .editor;
-                leaf.active_doc_id = doc_id;
-                leaf.terminal_id = null;
-            }
-        }
-        self.scheduleSession();
-    }
-
     pub fn hideTerminalPane(self: *App, pid: u32) void {
-        const leaf = self.panes.findLeaf(pid) orelse return;
-        if (leaf.kind != .terminal) return;
-        const tid = leaf.terminal_id;
-        if (tid) |id| {
-            if (self.findTerminal(id)) |term| term.pane_id = null;
-        }
-        self.clearTerminalPointerForPane(pid);
-        self.detachOrReplaceTerminalLeaf(pid);
-        self.layoutWorkspace();
-        platform.c.sweep_window_invalidate();
+        lifecycle_terminal.hideTerminalPane(self, pid);
     }
-
     pub fn killTerminalPane(self: *App, pid: u32) void {
-        const leaf = self.panes.findLeaf(pid) orelse return;
-        if (leaf.kind != .terminal) return;
-        const tid = leaf.terminal_id;
-        self.clearTerminalPointerForPane(pid);
-        self.detachOrReplaceTerminalLeaf(pid);
-        if (tid) |id| self.destroyTerminalById(id);
-        self.layoutWorkspace();
-        platform.c.sweep_window_invalidate();
+        lifecycle_terminal.killTerminalPane(self, pid);
     }
-
     pub fn killFocusedTerminal(self: *App) void {
-        if (self.panes.focusedLeaf()) |leaf| {
-            if (leaf.kind == .terminal) {
-                self.killTerminalPane(leaf.id);
-                return;
-            }
-        }
-        var leaves: std.ArrayList(*PaneSlot) = .empty;
-        defer leaves.deinit(self.gpa);
-        self.panes.collectLeaves(self.gpa, &leaves) catch {};
-        for (leaves.items) |leaf| {
-            if (leaf.kind == .terminal) {
-                self.killTerminalPane(leaf.id);
-                return;
-            }
-        }
-        if (self.terminals.items.len > 0) {
-            self.destroyTerminalById(self.terminals.items[self.terminals.items.len - 1].id);
-            platform.c.sweep_window_invalidate();
-        }
+        lifecycle_terminal.killFocusedTerminal(self);
     }
-
     pub fn closeFocusedPane(self: *App) void {
-        self.closePane(self.panes.focused_pane_id);
+        lifecycle_terminal.closeFocusedPane(self);
     }
-
-    fn closePane(self: *App, pid: u32) void {
-        const leaf = self.panes.findLeaf(pid) orelse return;
-        if (leaf.kind == .terminal) {
-            self.hideTerminalPane(pid);
-            return;
-        }
-        if (self.panes.closePane(self.gpa, pid)) {
-            self.scheduleSession();
-            self.layoutWorkspace();
-            platform.c.sweep_window_invalidate();
-        }
+    pub fn hitTerminalButton(self: *const App, x: f32, y: f32) ?TerminalButtonHit {
+        return lifecycle_terminal.hitTerminalButton(self, x, y);
+    }
+    pub fn terminalButtonAt(pane: *const PaneSlot, x: f32, y: f32) ?TerminalButtonHit {
+        return lifecycle_terminal.terminalButtonAt(pane, x, y);
+    }
+    pub fn setTerminalHover(self: *App, hit: ?TerminalButtonHit) void {
+        lifecycle_terminal.setTerminalHover(self, hit);
+    }
+    pub fn clearTerminalLinkHover(self: *App) void {
+        lifecycle_terminal.clearTerminalLinkHover(self);
+    }
+    pub fn updateTerminalLinkHover(self: *App, pane: ?*const PaneSlot, x: f32, y: f32) ?TerminalLinkHit {
+        return lifecycle_terminal.updateTerminalLinkHover(self, pane, x, y);
     }
 
     pub fn refreshSystemAppearance(self: *App) void {
@@ -1955,331 +993,6 @@ pub const App = struct {
     pub fn pageCompletionSelection(self: *App, rows: usize, down: bool) void {
         ui_lsp.pageCompletionSelection(self, rows, down);
     }
-
-    pub fn closeDocsMatching(self: *App, keep_id: u32, mode: CloseMode) void {
-        var ids: std.ArrayList(u32) = .empty;
-        defer ids.deinit(self.gpa);
-        var seen_keep = false;
-        var kept_dirty: usize = 0;
-        for (self.docs.items) |d| {
-            if (d.id == keep_id) {
-                seen_keep = true;
-                continue;
-            }
-            if (mode == .right and !seen_keep) continue;
-            if (d.isDirty()) {
-                kept_dirty += 1;
-                continue;
-            }
-            ids.append(self.gpa, d.id) catch return;
-        }
-        for (ids.items) |id| self.closeDocById(id, true) catch {};
-        if (kept_dirty > 0) {
-            self.showToast(platform.c.SWEEP_NOTICE_INFO, "Unsaved tabs kept open", "Save or close them individually");
-        }
-    }
-
-    // ---- Rendering ----
-    fn render(self: *App) void {
-        render_frame.render(self);
-    }
-
-    pub fn hitTerminalButton(self: *const App, x: f32, y: f32) ?TerminalButtonHit {
-        if (self.terminals.items.len == 0) return null;
-        const id = self.panes.hitTestPane(x, y) orelse return null;
-        return terminalButtonAt(self.panes.findLeaf(id) orelse return null, x, y);
-    }
-
-    pub fn terminalButtonAt(pane: *const PaneSlot, x: f32, y: f32) ?TerminalButtonHit {
-        if (pane.kind != .terminal or y >= pane.bounds.y + terminal_header_h) return null;
-        inline for (.{ TerminalButton.profiles, TerminalButton.kill, TerminalButton.close }) |button| {
-            if (button.bounds(pane.bounds)) |r| {
-                if (r.contains(x, y)) return .{ .pane_id = pane.id, .button = button };
-            }
-        }
-        return null;
-    }
-
-    pub fn setTerminalHover(self: *App, hit: ?TerminalButtonHit) void {
-        if (std.meta.eql(self.terminal_hover, hit)) return;
-        self.terminal_hover = hit;
-        platform.c.sweep_window_invalidate();
-    }
-
-    pub fn clearTerminalLinkHover(self: *App) void {
-        if (self.terminal_link_hover == null) return;
-        self.terminal_link_hover = null;
-        platform.c.sweep_window_invalidate();
-    }
-
-    fn terminalLinkAt(self: *App, pane: *const PaneSlot, x: f32, y: f32) ?TerminalLinkHit {
-        if (pane.kind != .terminal or !pane.bounds.contains(x, y)) return null;
-        const term = self.findTerminal(pane.terminal_id orelse return null) orelse return null;
-        if (term.starting or term.dirty) return null;
-        const col = @floor((x - pane.bounds.x - terminal_pad_x) / self.term_cell_w);
-        const row = @floor((y - pane.bounds.y - terminal_header_h - terminal_pad_y) / self.term_cell_h);
-        if (col < 0 or col >= @as(f32, @floatFromInt(term.snapshot_cols)) or
-            row < 0 or row >= @as(f32, @floatFromInt(term.snapshot_rows))) return null;
-        const index = @as(usize, @intFromFloat(row)) * term.snapshot_cols + @as(usize, @intFromFloat(col));
-        if (self.terminal_link_hover) |hit| {
-            if (hit.pane_id == pane.id and hit.terminal_id == term.id and hit.viewport_revision == term.viewport_revision and
-                index >= hit.link.cells.start and index < hit.link.cells.end) return hit;
-        }
-        const link = term.linkAt(index, &self.terminal_link_uri) orelse return null;
-        return .{ .pane_id = pane.id, .terminal_id = term.id, .viewport_revision = term.viewport_revision, .link = link };
-    }
-
-    pub fn updateTerminalLinkHover(self: *App, pane: ?*const PaneSlot, x: f32, y: f32) ?TerminalLinkHit {
-        const hit = if (pane) |leaf| self.terminalLinkAt(leaf, x, y) else null;
-        if (!std.meta.eql(hit, self.terminal_link_hover)) {
-            self.terminal_link_hover = hit;
-            platform.c.sweep_window_invalidate();
-        }
-        return hit;
-    }
-
-    // ---- Input & Platform Callbacks ----
-    fn onResize(ctx: ?*anyopaque, w: f32, h: f32, dpi: f32, ew: f32, eh: f32, tw: f32, th: f32) callconv(.c) void {
-        const self: *App = @ptrCast(@alignCast(ctx.?));
-        input_pointer.onCancelInput(ctx);
-        self.client_w = w;
-        self.client_h = h;
-        self.dpi = dpi;
-        self.ed_cell_w = ew;
-        self.ed_cell_h = eh;
-        self.term_cell_w = tw;
-        self.term_cell_h = th;
-        if (self.initial_layout_pending) {
-            self.finishInitialLayout();
-        } else {
-            self.layoutWorkspace();
-        }
-    }
-
-    fn finishInitialLayout(self: *App) void {
-        self.initial_layout_pending = false;
-        // Cold startup starts the scan early; the watch's first wake covers that gap.
-        _ = self.watchWorkspace();
-        if (self.workspace_index) |job| {
-            if (job.ready()) onWorkspaceIndexWake(self) else platform.c.sweep_window_schedule_workspace_index_wake(true);
-        }
-        self.layoutWorkspace();
-        for (self.docs.items) |doc| {
-            if (doc.pending_view) |view| {
-                self.restoreDocView(doc, view);
-                if (view.scroll_y == null) {
-                    if (self.panes.focusedLeaf()) |pane| self.ensureCaretVisible(doc, pane);
-                }
-            }
-        }
-        if (!self.session_layout_restored) {
-            if (self.panes.focusedLeaf()) |pane| {
-                if (self.activeEditorDoc()) |doc| self.ensureCaretVisible(doc, pane);
-            }
-        }
-        self.updateWindowTitle();
-        self.resetCursorBlink();
-        if (self.config_failed) self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Lua configuration ignored", "Check %LOCALAPPDATA%\\Sweep\\config.lua.");
-        if (self.startup_open_error) |msg| {
-            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Open Failed", msg);
-            self.startup_open_error = null;
-        }
-        if (self.session_restore_failed) {
-            self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Session recovery could not be loaded", "Sweep left the existing recovery files in %LOCALAPPDATA%\\Sweep.");
-        } else if (self.session_conflict) {
-            self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Unsaved changes opened as a recovered copy", "The original file changed, is unavailable, or is already open.");
-        } else if (self.restore_session and self.session_lock == null) {
-            self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Session recovery unavailable", "Only one Sweep window can own the session store at a time.");
-        }
-        self.queueWorkspaceTrustPrompt();
-    }
-
-    fn onPaint(ctx: ?*anyopaque) callconv(.c) void {
-        const self: *App = @ptrCast(@alignCast(ctx.?));
-        self.render();
-    }
-
-    fn onPtyOutput(ctx: ?*anyopaque, token: u32, bytes: [*c]const u8, len: usize) callconv(.c) void {
-        const self: *App = @ptrCast(@alignCast(ctx.?));
-        if (bytes == null or len == 0) return;
-        for (self.terminals.items) |term| {
-            if (term.token == token) {
-                term.feedOutput(bytes[0..len]);
-                platform.c.sweep_window_invalidate();
-                return;
-            }
-        }
-    }
-
-    fn onPtyStarted(ctx: ?*anyopaque, token: u32, error_code: u32) callconv(.c) void {
-        const self: *App = @ptrCast(@alignCast(ctx.?));
-        for (self.terminals.items) |term| {
-            if (term.token != token) continue;
-            if (error_code == 0) {
-                term.starting = false;
-                platform.c.sweep_window_invalidate();
-            } else {
-                const label = term.profile.label();
-                var buf: [192]u8 = undefined;
-                const detail = std.fmt.bufPrint(&buf, "{s} (Windows error 0x{X})", .{ label, error_code }) catch label;
-                if (term.pane_id) |pid| {
-                    self.killTerminalPane(pid);
-                } else {
-                    self.destroyTerminalById(term.id);
-                }
-                self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Could not open terminal", detail);
-            }
-            return;
-        }
-    }
-
-    fn onPtyExited(ctx: ?*anyopaque, token: u32, exit_code: u32) callconv(.c) void {
-        const self: *App = @ptrCast(@alignCast(ctx.?));
-        for (self.terminals.items) |term| {
-            if (term.token == token) {
-                term.exited = true;
-                term.exit_code = exit_code;
-                platform.c.sweep_window_invalidate();
-                return;
-            }
-        }
-    }
-
-    fn onTick(ctx: ?*anyopaque) callconv(.c) void {
-        const self: *App = @ptrCast(@alignCast(ctx.?));
-        const now = platform.tickMs();
-        const now_ms = platform.timeMs();
-        const raw_dt = if (self.last_tick_ms_f > 0) now_ms - self.last_tick_ms_f else 16.0;
-        const dt_ms: f32 = @floatCast(std.math.clamp(raw_dt, 1.0, 50.0));
-        const dt_s: f32 = dt_ms * 0.001;
-        const anim_on = platform.c.sweep_animations_enabled();
-        var any_anim = false;
-
-        for (self.docs.items) |doc| {
-            if (!anim_on) {
-                doc.scroll_y = doc.target_scroll_y;
-                doc.scroll_x = doc.target_scroll_x;
-            } else {
-                if (motion.expSmooth(&doc.scroll_y, doc.target_scroll_y, dt_ms, 28.0, 0.35)) any_anim = true;
-                if (motion.expSmooth(&doc.scroll_x, doc.target_scroll_x, dt_ms, 28.0, 0.35)) any_anim = true;
-            }
-        }
-        if (!anim_on) {
-            self.sidebar_scroll = self.target_sidebar_scroll;
-        } else if (motion.expSmooth(&self.sidebar_scroll, self.target_sidebar_scroll, dt_ms, 26.0, 0.35)) {
-            any_anim = true;
-        }
-
-        if (self.sidebar_anim_active) {
-            const target: f32 = if (self.settings.show_sidebar) self.settings.sidebar_width else 0.0;
-            if (!anim_on) {
-                self.sidebar_spring.snap(target);
-                self.sidebar_anim_width = target;
-                self.sidebar_anim_active = false;
-                self.layoutWorkspaceImpl(true);
-            } else {
-                const moving = self.sidebar_spring.step(target, 0.16, dt_s, 0.35);
-                self.sidebar_anim_width = @max(self.sidebar_spring.pos, 0.0);
-                if (!moving) {
-                    self.sidebar_anim_width = target;
-                    self.sidebar_anim_active = false;
-                    self.layoutWorkspaceImpl(true);
-                } else {
-                    self.layoutWorkspaceImpl(false);
-                    any_anim = true;
-                }
-            }
-        }
-
-        if (self.tab_bar.tick(dt_s, anim_on)) any_anim = true;
-        if (self.tab_bar.tickPath(dt_ms, anim_on)) any_anim = true;
-        if (self.scrollbars.tick(now)) any_anim = true;
-        if (self.context_menu.isAnimating(now_ms, anim_on)) any_anim = true;
-
-        if (self.completion_was_open and anim_on) {
-            if (now_ms - self.completion_opened_ms < 135.0) any_anim = true;
-            if (self.completion_popup) |popup| {
-                if (self.completion_sel_init and self.lsp.selected >= popup.first and self.lsp.selected < popup.first + popup.count) {
-                    const target_rel_y = @as(f32, @floatFromInt(self.lsp.selected - popup.first)) * intellisense_ui.completion_row_height;
-                    if (motion.expSmooth(&self.completion_sel_y, target_rel_y, dt_ms, 26.0, 0.25)) any_anim = true;
-                }
-            }
-        }
-
-        if (self.pane_focus_t < 1.0) {
-            if (!anim_on) {
-                self.pane_focus_t = 1.0;
-            } else {
-                self.pane_focus_t = @min(1.0, self.pane_focus_t + dt_ms / 130.0);
-                if (self.pane_focus_t < 1.0) any_anim = true;
-            }
-        }
-
-        if (self.hovered_sidebar_row != null and self.sidebar_hover_alpha < 1.0) {
-            if (!anim_on) {
-                self.sidebar_hover_alpha = 1.0;
-            } else {
-                self.sidebar_hover_alpha = @min(1.0, self.sidebar_hover_alpha + dt_ms / 120.0);
-                if (self.sidebar_hover_alpha < 1.0) any_anim = true;
-            }
-        }
-
-        if (self.last_toggled_dir_idx != null) {
-            if (anim_on and (now_ms - self.dir_expand_start_ms) < 140.0) {
-                any_anim = true;
-            } else {
-                self.last_toggled_dir_idx = null;
-            }
-        }
-
-        // Don't advance a new animation by time spent idle between ticks.
-        self.last_tick_ms_f = if (any_anim) now_ms else 0;
-        if (any_anim) platform.c.sweep_window_request_animation_frame();
-    }
-
-    fn onCursorWake(ctx: ?*anyopaque) callconv(.c) void {
-        const self: *App = @ptrCast(@alignCast(ctx.?));
-        if (self.settings.cursor_blink) {
-            self.cursor_visible = !self.cursor_visible;
-            platform.c.sweep_window_schedule_cursor_wake(530);
-            platform.c.sweep_window_invalidate();
-        } else {
-            self.cursor_visible = true;
-        }
-    }
-
-    fn onCloseRequested(ctx: ?*anyopaque) callconv(.c) bool {
-        const self: *App = @ptrCast(@alignCast(ctx.?));
-        if (self.pending_quit_after_close and self.pending_close_doc_id != null) return false;
-        var next = self.save_jobs;
-        while (next) |job| : (next = job.next) {
-            if (job.after == .quit) return false;
-        }
-        // Finish user-requested saves before taking the final workspace snapshot.
-        next = self.save_jobs;
-        while (next) |job| : (next = job.next) {
-            if (!job.save_requested or job.discarded or self.findDoc(job.doc_id) == null) continue;
-            job.after = .quit;
-            return false;
-        }
-        if (self.session_lock != null and !self.session_restore_failed) {
-            if (self.rememberSession()) |_| {
-                return true;
-            } else |err| {
-                std.log.warn("could not save Sweep session: {s}", .{@errorName(err)});
-            }
-        }
-        // If hot exit cannot make unsaved text durable, don't exit without asking.
-        for (self.docs.items) |doc| {
-            if (doc.isDirty() and std.mem.indexOfScalar(u32, self.quit_discarded.items, doc.id) == null) {
-                self.pending_close_doc_id = doc.id;
-                self.pending_quit_after_close = true;
-                self.openConfirmCloseDialog(doc.display_name);
-                return false;
-            }
-        }
-        return true;
-    }
 };
 
 pub fn baseName(path: []const u8) []const u8 {
@@ -2295,12 +1008,4 @@ pub fn digitCount(n_in: usize) usize {
     var count: usize = 1;
     while (n >= 10) : (n /= 10) count += 1;
     return count;
-}
-
-fn utf8DisplayCols(slice: []const u8) usize {
-    var cols: usize = 0;
-    for (slice) |b| {
-        if ((b & 0xC0) != 0x80) cols += 1;
-    }
-    return cols;
 }
