@@ -30,40 +30,26 @@ pub fn codepointWidth(cp: u21) usize {
     return 1;
 }
 
+fn scanAsciiNonTab(bytes: []const u8) usize {
+    const Vec = @Vector(16, u8);
+    const tab_vec: Vec = @splat('\t');
+    const hi_vec: Vec = @splat(0x80);
+    var i: usize = 0;
+    while (i + 16 <= bytes.len) : (i += 16) {
+        const chunk: Vec = bytes[i..][0..16].*;
+        const special = (chunk == tab_vec) | (chunk >= hi_vec);
+        if (@reduce(.Or, special)) break;
+    }
+    while (i < bytes.len) : (i += 1) {
+        const b = bytes[i];
+        if (b == '\t' or b >= 0x80) break;
+    }
+    return i;
+}
+
 pub fn visualColAtByte(line: []const u8, byte_offset: usize, tab_size: u8) usize {
     const limit = @min(byte_offset, line.len);
-    const ts: usize = @max(tab_size, 1);
-    var col: usize = 0;
-    var i: usize = 0;
-    while (i < limit) {
-        const b = line[i];
-        if (b == '\t') {
-            col += ts - (col % ts);
-            i += 1;
-        } else if (b < 0x80) {
-            col += 1;
-            i += 1;
-        } else {
-            const seq_len = std.unicode.utf8ByteSequenceLength(b) catch {
-                col += 1;
-                i += 1;
-                continue;
-            };
-            if (i + seq_len > limit) {
-                col += 1;
-                i += 1;
-                continue;
-            }
-            const cp = std.unicode.utf8Decode(line[i .. i + seq_len]) catch {
-                col += 1;
-                i += 1;
-                continue;
-            };
-            col += codepointWidth(cp);
-            i += seq_len;
-        }
-    }
-    return col;
+    return visualSpanWidth(line[0..limit], 0, tab_size);
 }
 
 pub fn visualSpanWidth(slice: []const u8, start_vis_col: usize, tab_size: u8) usize {
@@ -71,12 +57,15 @@ pub fn visualSpanWidth(slice: []const u8, start_vis_col: usize, tab_size: u8) us
     var col = start_vis_col;
     var i: usize = 0;
     while (i < slice.len) {
+        const ascii_run = scanAsciiNonTab(slice[i..]);
+        if (ascii_run != 0) {
+            col += ascii_run;
+            i += ascii_run;
+            if (i >= slice.len) break;
+        }
         const b = slice[i];
         if (b == '\t') {
             col += ts - (col % ts);
-            i += 1;
-        } else if (b < 0x80) {
-            col += 1;
             i += 1;
         } else {
             const seq_len = std.unicode.utf8ByteSequenceLength(b) catch {
@@ -140,18 +129,22 @@ pub fn expandTabs(
     if (std.mem.indexOfScalar(u8, slice, '\t') == null) return slice;
     scratch.clearRetainingCapacity();
     const ts: usize = @max(tab_size, 1);
+    try scratch.ensureTotalCapacity(gpa, slice.len + ts);
     var col = start_vis_col;
     var i: usize = 0;
     while (i < slice.len) {
+        const ascii_run = scanAsciiNonTab(slice[i..]);
+        if (ascii_run != 0) {
+            try scratch.appendSlice(gpa, slice[i .. i + ascii_run]);
+            col += ascii_run;
+            i += ascii_run;
+            if (i >= slice.len) break;
+        }
         const b = slice[i];
         if (b == '\t') {
             const spaces = ts - (col % ts);
             try scratch.appendNTimes(gpa, ' ', spaces);
             col += spaces;
-            i += 1;
-        } else if (b < 0x80) {
-            try scratch.append(gpa, b);
-            col += 1;
             i += 1;
         } else {
             const seq_len = std.unicode.utf8ByteSequenceLength(b) catch {
@@ -178,6 +171,20 @@ pub fn expandTabs(
         }
     }
     return scratch.items;
+}
+
+test "visual column SIMD fast path handles long ASCII lines and transitions" {
+    const long_ascii = "const some_very_long_identifier_name = computeSomething(alpha, beta, gamma);";
+    try std.testing.expectEqual(long_ascii.len, visualColAtByte(long_ascii, long_ascii.len, 4));
+    try std.testing.expectEqual(@as(usize, 37), visualColAtByte(long_ascii, 37, 4));
+
+    const mixed = "0123456789abcdef0123\tzażółć\t😀end";
+    try std.testing.expectEqual(@as(usize, 24 + 6 + 2 + 2 + 3), visualColAtByte(mixed, mixed.len, 4));
+
+    var scratch: std.ArrayList(u8) = .empty;
+    defer scratch.deinit(std.testing.allocator);
+    const expanded = try expandTabs(std.testing.allocator, "0123456789abcdef\tX", 0, 4, &scratch);
+    try std.testing.expectEqualStrings("0123456789abcdef    X", expanded);
 }
 
 test "visual column handles tabs, Polish UTF-8, and emoji" {

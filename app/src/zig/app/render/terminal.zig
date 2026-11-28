@@ -55,6 +55,8 @@ pub fn render(
 
     const cols: usize = term.grid.cols;
     if (term.cells.items.len >= cols * term.grid.rows) {
+        // Pre-reserve once per paint so ASCII run batching never checks capacity per cell.
+        app.line_buf.ensureTotalCapacity(app.gpa, cols) catch return;
         for (0..term.grid.rows) |r| {
             const ry = gy + @as(f32, @floatFromInt(r)) * app.term_cell_h;
             const row_cells = term.cells.items[r * cols .. (r + 1) * cols];
@@ -110,7 +112,7 @@ pub fn render(
                                 nxt.hyperlink == cell.hyperlink and
                                 nxt.fg == cell.fg and nxt.bold == cell.bold and nxt.italic == cell.italic and nxt.underline == cell.underline)
                             {
-                                app.line_buf.append(app.gpa, ' ') catch break;
+                                app.line_buf.appendAssumeCapacity(' ');
                                 run_end += 1;
                                 continue;
                             }
@@ -119,7 +121,7 @@ pub fn render(
                     }
                     const rt = term.cellText(rc);
                     if (rt.len != 1 or rt[0] >= 0x80) break;
-                    app.line_buf.append(app.gpa, rt[0]) catch break;
+                    app.line_buf.appendAssumeCapacity(rt[0]);
                     run_end += 1;
                 }
                 const run_cols = run_end - c_idx;

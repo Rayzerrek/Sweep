@@ -232,7 +232,7 @@ pub const PieceTable = struct {
             },
             .add => {
                 const slice = self.add.items[start .. start + len];
-                return @intCast(std.mem.count(u8, slice, "\n"));
+                return @intCast(std.mem.countScalar(u8, slice, '\n'));
             },
         }
     }
@@ -252,7 +252,7 @@ pub const PieceTable = struct {
 
         const add_start = self.add.items.len;
         try self.add.appendSlice(gpa, text);
-        const added_breaks = @as(u32, @intCast(std.mem.count(u8, text, "\n")));
+        const added_breaks = @as(u32, @intCast(std.mem.countScalar(u8, text, '\n')));
 
         // Coalesce sequential inserts at the exact end of the previous insert.
         if (self.last_insert_end) |last_end| {

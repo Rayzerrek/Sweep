@@ -699,6 +699,7 @@ pub fn drawHoverPopover(
     var matching_diags: [3]lsp_mod.Diagnostic = undefined;
     var matching_count: usize = 0;
     for (diags) |d| {
+        if (d.start > off) break;
         if (off >= d.start and off <= @max(d.end, d.start + 1)) {
             matching_diags[matching_count] = d;
             matching_count += 1;

@@ -482,7 +482,10 @@ pub const TerminalSession = struct {
                 if (invisible) {
                     // Preserve background while hiding SGR 8 invisible text.
                 } else if (tag == c.GHOSTTY_CELL_CONTENT_CODEPOINT and cp != 0) {
-                    if (std.math.cast(u21, cp)) |scalar| {
+                    if (cp < 0x80) {
+                        inline_buf[0] = @intCast(cp);
+                        t_len = 1;
+                    } else if (std.math.cast(u21, cp)) |scalar| {
                         if (std.unicode.utf8Encode(scalar, &inline_buf)) |ulen| {
                             t_len = @intCast(ulen);
                         } else |_| {}
