@@ -5,7 +5,7 @@ const code = @import("code.zig");
 
 const Token = syntax.Token;
 const LexState = syntax.LexState;
-const SvelteExpression = syntax.SvelteExpression;
+const SvelteStop = syntax.SvelteStop;
 const emitToken = syntax.emitToken;
 
 const SvelteState = packed struct(u16) {
@@ -40,11 +40,11 @@ pub fn tokenize(
         const start = i;
         const ch = line[i];
         if (state.braces != 0) {
-            var expr = SvelteExpression{ .braces = state.braces, .end = line.len - i };
-            const end_state = try code.tokenize(gpa, .ts_js, line[i..], @fromBackingInt(@intCast(state.embedded)), base + i, out, 0, &expr);
+            var stop = SvelteStop{ .braces = state.braces, .end = line.len - i };
+            const end_state = try code.tokenize(gpa, .ts_js, line[i..], @fromBackingInt(@intCast(state.embedded)), base + i, out, 0, &stop);
             state.embedded = @intCast(@backingInt(end_state));
-            state.braces = expr.braces;
-            i += expr.end;
+            state.braces = stop.braces;
+            i += stop.end;
             if (state.braces == 0) {
                 try emitToken(gpa, out, base + i, 1, .operator);
                 i += 1;
@@ -61,14 +61,16 @@ pub fn tokenize(
         }
         if (state.mode == .script or state.mode == .style) {
             const script = state.mode == .script;
-            const close = rawEnd(line, i, if (script) "</script" else "</style");
-            const end = close orelse line.len;
-            const end_state = try code.tokenize(gpa, if (script) .ts_js else .html_css, line[i..end], @fromBackingInt(@intCast(state.embedded)), base + i, out, 0, null);
-            i = end;
-            if (close == null) {
-                state.embedded = @intCast(@backingInt(end_state));
-            } else {
+            var stop = SvelteStop{
+                .close_tag = if (script) "</script" else "</style",
+                .end = line.len - i,
+            };
+            const end_state = try code.tokenize(gpa, if (script) .ts_js else .html_css, line[i..], @fromBackingInt(@intCast(state.embedded)), base + i, out, 0, &stop);
+            i += stop.end;
+            if (stop.matched) {
                 state = .{};
+            } else {
+                state.embedded = @intCast(@backingInt(end_state));
             }
             continue;
         }
@@ -177,14 +179,4 @@ pub fn tokenize(
 
 fn isNameChar(ch: u8) bool {
     return keywords.isIdentChar(ch) or ch == '-' or ch == ':' or ch == '.' or ch == '$';
-}
-
-fn rawEnd(line: []const u8, from: usize, prefix: []const u8) ?usize {
-    var i = from;
-    while (std.mem.indexOfPos(u8, line, i, prefix)) |pos| {
-        const next = pos + prefix.len;
-        if (next == line.len or line[next] == '>' or std.ascii.isWhitespace(line[next])) return pos;
-        i = next;
-    }
-    return null;
 }

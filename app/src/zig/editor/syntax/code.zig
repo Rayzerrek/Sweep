@@ -8,8 +8,15 @@ const Language = syntax.Language;
 const Token = syntax.Token;
 const TokenKind = syntax.TokenKind;
 const LexState = syntax.LexState;
-const SvelteExpression = syntax.SvelteExpression;
+const SvelteStop = syntax.SvelteStop;
 const emitToken = syntax.emitToken;
+
+fn matchesRawCloseTag(line: []const u8, pos: usize, tag: []const u8) bool {
+    if (pos + tag.len > line.len) return false;
+    if (!std.ascii.startsWithIgnoreCase(line[pos..], tag)) return false;
+    const next = pos + tag.len;
+    return next == line.len or line[next] == '>' or std.ascii.isWhitespace(line[next]);
+}
 
 pub fn tokenize(
     gpa: std.mem.Allocator,
@@ -19,7 +26,7 @@ pub fn tokenize(
     base_offset: usize,
     out_tokens: ?*std.ArrayList(Token),
     depth: u8,
-    expression: ?*SvelteExpression,
+    stop: ?*SvelteStop,
 ) error{OutOfMemory}!LexState {
     if (line.len == 0) return start_state;
 
@@ -119,13 +126,24 @@ pub fn tokenize(
             }
         }
 
-        if (expression) |expr| {
-            if (ch == '{') expr.braces +|= 1;
-            if (ch == '}') {
-                expr.braces -= 1;
-                if (expr.braces == 0) {
-                    expr.end = i;
-                    return .normal;
+        if (stop) |st| {
+            if (st.braces != 0) {
+                if (ch == '{') st.braces +|= 1;
+                if (ch == '}') {
+                    st.braces -= 1;
+                    if (st.braces == 0) {
+                        st.end = i;
+                        st.matched = true;
+                        return .normal;
+                    }
+                }
+            } else if (ts_expr_depth == 0) {
+                if (st.close_tag) |tag| {
+                    if (ch == '<' and matchesRawCloseTag(line, i, tag)) {
+                        st.end = i;
+                        st.matched = true;
+                        return .normal;
+                    }
                 }
             }
         }

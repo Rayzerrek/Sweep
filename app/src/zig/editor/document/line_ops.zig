@@ -215,7 +215,6 @@ pub fn copyLines(doc: *Document, gpa: std.mem.Allocator, timestamp_ms: i64, down
     defer if (sels.len > local.len) gpa.free(after);
 
     var inserted_bytes: usize = 0;
-    var inserted_lines: usize = 0;
     var i: usize = 0;
     while (i < sels.len) {
         const group = lineGroup(doc, i);
@@ -244,10 +243,9 @@ pub fn copyLines(doc: *Document, gpa: std.mem.Allocator, timestamp_ms: i64, down
             mapped.* = .{ .anchor = sel.anchor + shift, .head = sel.head + shift };
         }
         inserted_bytes += text.len;
-        inserted_lines += group.lines.last - group.lines.first + 1;
         i = group.next;
     }
-    try text_edit.commitTextEdits(doc, gpa, edits.items, inserted_bytes, inserted_lines, after, doc.cursors.primary, timestamp_ms);
+    try text_edit.commitTextEdits(doc, gpa, edits.items, inserted_bytes, after, doc.cursors.primary, timestamp_ms);
 }
 
 pub fn insertLineBelow(doc: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {

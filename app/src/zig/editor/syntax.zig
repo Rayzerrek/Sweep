@@ -223,7 +223,12 @@ pub const SyntaxCache = struct {
     }
 };
 
-pub const SvelteExpression = struct { braces: u6, end: usize };
+pub const SvelteStop = struct {
+    braces: u6 = 0,
+    close_tag: ?[]const u8 = null,
+    end: usize,
+    matched: bool = false,
+};
 
 /// Fast, zero-allocation state transition for off-screen lines.
 pub fn advanceLineState(lang: Language, line: []const u8, start_state: LexState) LexState {
@@ -516,4 +521,36 @@ test "JSONC colors block comments across lines and resumes highlighting after th
     try std.testing.expectEqual(@as(?TokenKind, .comment), findTokenForSubstring(line, tokens.items, "continued */"));
     try std.testing.expectEqual(@as(?TokenKind, .string), findTokenForSubstring(line, tokens.items, "\"enabled\""));
     try std.testing.expectEqual(LexState.normal, end);
+}
+
+test "Svelte ignores closing script/style tags inside embedded strings and comments" {
+    const gpa = std.testing.allocator;
+    var tokens: std.ArrayList(Token) = .empty;
+    defer tokens.deinit(gpa);
+
+    var state = advanceLineState(.svelte, "<script>", .normal);
+    const l1 = "const a = \"</script>\"; // </script>";
+    state = try tokenizeLine(gpa, .svelte, l1, state, &tokens);
+    try expectTokenPartition(l1, tokens.items);
+    try std.testing.expectEqual(@as(?TokenKind, .keyword), findTokenForSubstring(l1, tokens.items, "const"));
+    try std.testing.expectEqual(@as(?TokenKind, .string), findTokenForSubstring(l1, tokens.items, "\"</script>\""));
+    try std.testing.expectEqual(@as(?TokenKind, .comment), findTokenForSubstring(l1, tokens.items, "// </script>"));
+
+    // Still in script mode on the next line until a real closing tag outside strings/comments.
+    const l2 = "const b = 1; /* </script> */ </script><div>";
+    state = try tokenizeLine(gpa, .svelte, l2, state, &tokens);
+    try expectTokenPartition(l2, tokens.items);
+    try std.testing.expectEqual(@as(?TokenKind, .keyword), findTokenForSubstring(l2, tokens.items, "const"));
+    try std.testing.expectEqual(@as(?TokenKind, .comment), findTokenForSubstring(l2, tokens.items, "/* </script> */"));
+    try std.testing.expectEqual(@as(?TokenKind, .keyword), findTokenForSubstring(l2, tokens.items, "div"));
+    try std.testing.expectEqual(LexState.normal, state);
+
+    state = advanceLineState(.svelte, "<style>", .normal);
+    const s1 = "/* </style> */ .a { content: \"</style>\"; } </style><p>";
+    state = try tokenizeLine(gpa, .svelte, s1, state, &tokens);
+    try expectTokenPartition(s1, tokens.items);
+    try std.testing.expectEqual(@as(?TokenKind, .comment), findTokenForSubstring(s1, tokens.items, "/* </style> */"));
+    try std.testing.expectEqual(@as(?TokenKind, .string), findTokenForSubstring(s1, tokens.items, "\"</style>\""));
+    try std.testing.expectEqual(@as(?TokenKind, .keyword), findTokenForSubstring(s1, tokens.items, "p"));
+    try std.testing.expectEqual(LexState.normal, state);
 }

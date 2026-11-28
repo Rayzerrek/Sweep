@@ -782,3 +782,29 @@ test "smart auto-indent on newline, electric outdent, soft-tab backspace, and un
         gpa.free(bytes);
     }
 }
+
+test "batch line comment toggle uses a single separator space" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.initFromFileBytes(gpa, 1, "build.bat", "echo hi\necho bye");
+    defer doc.deinit(gpa);
+    try doc.cursors.setSingle(gpa, .{ .anchor = 0, .head = doc.table.totalBytes() });
+
+    try doc.toggleLineComment(gpa, 100);
+    var bytes = try doc.exportBytes(gpa);
+    try std.testing.expectEqualStrings("@REM echo hi\n@REM echo bye", bytes);
+    gpa.free(bytes);
+
+    try doc.toggleLineComment(gpa, 200);
+    bytes = try doc.exportBytes(gpa);
+    try std.testing.expectEqualStrings("echo hi\necho bye", bytes);
+    gpa.free(bytes);
+}
+
+test "commitTextEdits does not allocate syntax cache for plain or untracked documents" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.initFromFileBytes(gpa, 1, "notes.txt", "a\nb\nc\nd\ne");
+    defer doc.deinit(gpa);
+
+    try doc.applyTextEdits(gpa, &.{.{ .start = 0, .end = 1, .text = "x" }}, 0, 100);
+    try std.testing.expectEqual(@as(usize, 0), doc.syntax_cache.states.capacity);
+}

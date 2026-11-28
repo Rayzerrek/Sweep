@@ -259,6 +259,25 @@ pub const FileTree = struct {
     }
 };
 
+/// Validates user-entered sidebar names so joining onto a workspace folder
+/// cannot escape via absolute paths, drive prefixes, or traversal segments.
+pub fn isSafeRelativeName(name: []const u8, allow_subpaths: bool) bool {
+    if (name.len == 0) return false;
+    if (std.fs.path.isAbsolute(name)) return false;
+    if (name[0] == '/' or name[0] == '\\') return false;
+    if (name.len >= 2 and name[1] == ':') return false;
+    if (std.mem.indexOfScalar(u8, name, 0) != null) return false;
+    if (!allow_subpaths) {
+        if (std.mem.indexOfAny(u8, name, "/\\") != null) return false;
+        return !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..");
+    }
+    var it = std.mem.splitAny(u8, name, "/\\");
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
 test "file ranking matches stable full sort at and beyond the result cap" {
     const gpa = std.testing.allocator;
     var tree = FileTree.init();
@@ -384,4 +403,21 @@ test "workspace notifications filter ignored ancestors and out-of-depth entries"
     try std.testing.expect(!FileTree.changeAffectsIndex(wide(".git\\objects\\pack")));
     try std.testing.expect(FileTree.changeAffectsIndex(wide("1\\2\\3\\4\\5\\6\\7\\8\\file")));
     try std.testing.expect(!FileTree.changeAffectsIndex(wide("1\\2\\3\\4\\5\\6\\7\\8\\9\\file")));
+}
+
+test "isSafeRelativeName blocks workspace-escaping paths" {
+    try std.testing.expect(isSafeRelativeName("main.zig", false));
+    try std.testing.expect(isSafeRelativeName("sub/main.zig", true));
+    try std.testing.expect(isSafeRelativeName("sub\\nested\\main.zig", true));
+    try std.testing.expect(!isSafeRelativeName("sub/main.zig", false));
+    try std.testing.expect(!isSafeRelativeName("", true));
+    try std.testing.expect(!isSafeRelativeName(".", true));
+    try std.testing.expect(!isSafeRelativeName("..", true));
+    try std.testing.expect(!isSafeRelativeName("..\\outside.txt", true));
+    try std.testing.expect(!isSafeRelativeName("sub/../../outside.txt", true));
+    try std.testing.expect(!isSafeRelativeName("/etc/passwd", true));
+    try std.testing.expect(!isSafeRelativeName("\\Windows\\win.ini", true));
+    try std.testing.expect(!isSafeRelativeName("C:\\evil.txt", true));
+    try std.testing.expect(!isSafeRelativeName("C:rel.txt", true));
+    try std.testing.expect(!isSafeRelativeName("sub//file.zig", true));
 }

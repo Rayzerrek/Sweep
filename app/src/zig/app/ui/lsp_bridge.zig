@@ -281,12 +281,17 @@ pub fn onLspMessage(ctx: ?*anyopaque, token: u32, bytes: [*c]const u8, len: usiz
         } else if (def.path.len > 0) {
             app.openFile(def.path) catch {};
             if (app.activeEditorDoc()) |doc| {
-                const target_off = lsp_mod.utf16ToOffset(&doc.table, def.line, def.character) orelse
-                    doc.table.lineColToOffset(def.line, def.character);
-                doc.cursors.setSingle(app.gpa, Selection.caret(target_off)) catch {};
-                if (app.panes.focusedLeaf()) |leaf| app.ensureCaretVisible(doc, leaf);
-                app.resetCursorBlink();
-                platform.c.sweep_window_invalidate();
+                // Only move the caret if opening the target actually activated it.
+                if (doc.path) |p| {
+                    if (std.ascii.eqlIgnoreCase(p, def.path)) {
+                        const target_off = lsp_mod.utf16ToOffset(&doc.table, def.line, def.character) orelse
+                            doc.table.lineColToOffset(def.line, def.character);
+                        doc.cursors.setSingle(app.gpa, Selection.caret(target_off)) catch {};
+                        if (app.panes.focusedLeaf()) |leaf| app.ensureCaretVisible(doc, leaf);
+                        app.resetCursorBlink();
+                        platform.c.sweep_window_invalidate();
+                    }
+                }
             }
         }
     }

@@ -177,7 +177,7 @@ fn lineCommentPrefix(doc: *const Document) ?[]const u8 {
     const ext = fileExtension(doc);
     if (doc.language == .html_css and (std.ascii.eqlIgnoreCase(ext, "scss") or std.ascii.eqlIgnoreCase(ext, "less"))) return "//";
     if (doc.language == .json) return if (std.ascii.eqlIgnoreCase(ext, "toml")) "#" else "//";
-    if (doc.language == .shell and (std.ascii.eqlIgnoreCase(ext, "bat") or std.ascii.eqlIgnoreCase(ext, "cmd"))) return "@REM ";
+    if (doc.language == .shell and (std.ascii.eqlIgnoreCase(ext, "bat") or std.ascii.eqlIgnoreCase(ext, "cmd"))) return "@REM";
     return doc.language.lineCommentPrefix();
 }
 

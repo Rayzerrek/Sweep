@@ -385,6 +385,11 @@ pub fn onDialogEvent(
                     const new_name = std.mem.trim(u8, t1, " \t\r\n");
                     const old_path = app.sidebar_target_path.items;
                     if (new_name.len > 0 and old_path.len > 0 and !std.mem.eql(u8, new_name, app_mod.baseName(old_path))) {
+                        if (!file_tree.isSafeRelativeName(new_name, false)) {
+                            app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Invalid Name", "Name cannot contain path separators or traversal segments.");
+                            platform.c.sweep_window_invalidate();
+                            return;
+                        }
                         const parent = std.fs.path.dirname(old_path) orelse "";
                         const new_path_res = if (parent.len > 0)
                             std.fs.path.join(app.gpa, &.{ parent, new_name })

@@ -112,14 +112,12 @@ pub fn applyTextEditsWithSelection(
     if (primary >= edits.len) return error.InvalidTextEdit;
     var previous_end: usize = 0;
     var inserted_bytes: usize = 0;
-    var inserted_lines: usize = 0;
     var delta_before_primary: isize = 0;
     for (edits, 0..) |edit, i| {
         if (edit.start < previous_end or edit.end < edit.start or edit.end > doc.table.totalBytes())
             return error.InvalidTextEdit;
         previous_end = edit.end;
         inserted_bytes += edit.text.len;
-        inserted_lines += std.mem.count(u8, edit.text, "\n");
         if (i < primary) delta_before_primary += @as(isize, @intCast(edit.text.len)) - @as(isize, @intCast(edit.end - edit.start));
     }
 
@@ -128,7 +126,7 @@ pub fn applyTextEditsWithSelection(
         .anchor = base_pos + @min(ps.anchor, edits[primary].text.len),
         .head = base_pos + @min(ps.head, edits[primary].text.len),
     } else Selection.caret(base_pos + edits[primary].text.len);
-    try commitTextEdits(doc, gpa, edits, inserted_bytes, inserted_lines, &.{after}, 0, timestamp_ms);
+    try commitTextEdits(doc, gpa, edits, inserted_bytes, &.{after}, 0, timestamp_ms);
 }
 
 pub fn applyFormatted(doc: *Document, gpa: std.mem.Allocator, before: []const u8, after: []const u8, timestamp_ms: i64) !bool {
@@ -167,7 +165,7 @@ pub fn applyFormatted(doc: *Document, gpa: std.mem.Allocator, before: []const u8
     cursors.normalize();
 
     const text = after[start..new_end];
-    try commitTextEdits(doc, gpa, &.{.{ .start = start, .end = old_end, .text = text }}, text.len, std.mem.count(u8, text, "\n"), cursors.items.items, cursors.primary, timestamp_ms);
+    try commitTextEdits(doc, gpa, &.{.{ .start = start, .end = old_end, .text = text }}, text.len, cursors.items.items, cursors.primary, timestamp_ms);
     if (std.mem.findScalar(u8, after, '\n')) |end| {
         doc.table.line_ending = if (end > 0 and after[end - 1] == '\r') .crlf else .lf;
     }
@@ -179,15 +177,15 @@ pub fn commitTextEdits(
     gpa: std.mem.Allocator,
     edits: []const TextEdit,
     inserted_bytes: usize,
-    inserted_lines: usize,
     after: []const Selection,
     after_primary: usize,
     timestamp_ms: i64,
 ) !void {
     // Reserve before recording; the edit phase cannot allocate or partially apply.
+    // syntax_cache.invalidateFrom only shrinks, so do not preallocate states for the whole file.
     try doc.table.add.ensureUnusedCapacity(gpa, inserted_bytes);
     try doc.table.pieces.ensureUnusedCapacity(gpa, 3 * edits.len);
-    try doc.syntax_cache.states.ensureTotalCapacity(gpa, doc.table.lineCount() + inserted_lines);
+    try doc.cursors.items.ensureTotalCapacity(gpa, @max(after.len, 1));
     const line_hint = doc.table.offsetToLineCol(edits[0].start).line;
 
     const ops = try gpa.alloc(EditOp, edits.len);
@@ -233,12 +231,10 @@ pub fn applyTrackedTextEdits(doc: *Document, gpa: std.mem.Allocator, edits: []co
 
 pub fn commitMappedTextEdits(doc: *Document, gpa: std.mem.Allocator, edits: []const TextEdit, after: []Selection, timestamp_ms: i64) !void {
     var inserted_bytes: usize = 0;
-    var inserted_lines: usize = 0;
     for (edits) |edit| {
         inserted_bytes += edit.text.len;
-        inserted_lines += std.mem.count(u8, edit.text, "\n");
     }
     var mapped: CursorSet = .{ .items = .fromOwnedSlice(after), .primary = doc.cursors.primary };
     mapped.normalize();
-    try commitTextEdits(doc, gpa, edits, inserted_bytes, inserted_lines, mapped.items.items, mapped.primary, timestamp_ms);
+    try commitTextEdits(doc, gpa, edits, inserted_bytes, mapped.items.items, mapped.primary, timestamp_ms);
 }

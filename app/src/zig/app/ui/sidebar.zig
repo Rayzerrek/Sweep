@@ -127,6 +127,11 @@ pub fn commitSidebarInline(app: *App) void {
     }
 
     if (kind == .rename) {
+        if (!file_tree.isSafeRelativeName(raw_text, false)) {
+            app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Invalid Name", "Name cannot contain path separators or traversal segments.");
+            platform.c.sweep_window_invalidate();
+            return;
+        }
         if (target_node_opt) |tidx| {
             if (tidx < app.tree.nodes.items.len) {
                 const node = app.tree.nodes.items[tidx];
@@ -164,6 +169,12 @@ pub fn commitSidebarInline(app: *App) void {
                 }
             }
         }
+        platform.c.sweep_window_invalidate();
+        return;
+    }
+
+    if (!file_tree.isSafeRelativeName(raw_text, true)) {
+        app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Invalid Path", "Path must stay inside the workspace.");
         platform.c.sweep_window_invalidate();
         return;
     }
