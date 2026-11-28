@@ -3529,6 +3529,7 @@ pub const App = struct {
             if (self.completion_wake) |w| w.deadline else null,
             self.doc_sync_deadline,
             self.hover_dwell_deadline,
+            self.tab_bar.path_deadline,
         }) |cand| {
             if (cand) |d| {
                 earliest = if (earliest) |e| @min(e, d) else d;
@@ -3700,6 +3701,12 @@ pub const App = struct {
         const self: *App = @ptrCast(@alignCast(ctx.?));
         self.lsp_wake_deadline = 0;
         const now = platform.tickMs();
+
+        if (self.tab_bar.showPathIfDue(now)) {
+            if (!platform.c.sweep_animations_enabled()) _ = self.tab_bar.tickPath(0, false);
+            platform.c.sweep_window_request_animation_frame();
+            platform.c.sweep_window_invalidate();
+        }
 
         if (self.lsp_warm_deadline) |wd| {
             if (wd <= now) {
@@ -4518,6 +4525,10 @@ pub const App = struct {
         }
     }
 
+    fn dismissTabPath(self: *App) void {
+        if (self.tab_bar.dismissPath()) platform.c.sweep_window_invalidate();
+    }
+
     fn renderPointerTooltip(self: *const App, cp: theme.ChromePalette) void {
         if (self.context_menu.is_open or self.active_dialog != .none) return;
         if (self.terminal_link_hover) |hit| {
@@ -4534,14 +4545,14 @@ pub const App = struct {
                 .y = pane.bounds.y + terminal_header_h + terminal_pad_y + @as(f32, @floatFromInt(row)) * self.term_cell_h,
                 .width = self.term_cell_w,
                 .height = self.term_cell_h,
-            }, self.terminal_link_uri[0..hit.link.uri_len], "", cp);
+            }, self.terminal_link_uri[0..hit.link.uri_len], "", cp, 1);
         } else if (self.terminal_hover) |hit| {
             if (self.terminal_press != null) return;
             const pane = self.panes.findLeaf(hit.pane_id) orelse return;
             if (pane.kind != .terminal) return;
             const btn = hit.button.bounds(pane.bounds) orelse return;
             const info = hit.button.tooltip();
-            self.drawPointerTooltip(btn, info.label, info.shortcut, cp);
+            self.drawPointerTooltip(btn, info.label, info.shortcut, cp, 1);
         } else if (self.hovered_sidebar_action) |kind| {
             if (self.pressed_sidebar_btn != null) return;
             const label = switch (kind) {
@@ -4551,11 +4562,16 @@ pub const App = struct {
             };
             const sidebar = self.sidebarRect();
             const i = std.mem.indexOfScalar(SidebarActionKind, &sidebar_header_actions, kind).?;
-            self.drawPointerTooltip(.{ .x = sidebarHeaderActionX(sidebar.width, @intCast(i)), .y = sidebar.y + 6, .width = 20, .height = 20 }, label, "", cp);
+            self.drawPointerTooltip(.{ .x = sidebarHeaderActionX(sidebar.width, @intCast(i)), .y = sidebar.y + 6, .width = 20, .height = 20 }, label, "", cp, 1);
+        } else if (platform.c.sweep_window_is_active()) {
+            if (self.tab_bar.pathTooltip(self.docs.items)) |tip| {
+                self.drawPointerTooltip(.{ .x = tip.x, .y = 0, .width = self.tab_bar.width, .height = self.tab_bar.height }, tip.path, "", cp, tip.opacity);
+            }
         }
     }
 
-    fn drawPointerTooltip(self: *const App, btn: Rect, label: []const u8, shortcut: []const u8, cp: theme.ChromePalette) void {
+    fn drawPointerTooltip(self: *const App, btn: Rect, label: []const u8, shortcut: []const u8, cp: theme.ChromePalette, opacity: f32) void {
+        if (opacity <= 0) return;
         const sc_w: f32 = if (shortcut.len > 0) platform.measureTextUi(shortcut, 4) + 10.0 else 0.0;
         const gap: f32 = if (sc_w > 0) 8.0 else 0.0;
         const max_label_w = @max(0, @min(520, self.client_w - 24 - sc_w - gap));
@@ -4569,11 +4585,12 @@ pub const App = struct {
 
         const bg = theme.mix(cp.pane_bg, cp.text_primary, 0.05);
         const border = theme.mix(bg, cp.text_primary, 0.18);
-        platform.drawRoundedRect(x - 2.0, y - 1.0, w + 4.0, h + 4.0, 7.0, 0, 0x000000, 38);
-        platform.drawRoundedRect(x, y, w, h, 5.0, 0, border, 255);
-        platform.drawRoundedRect(x + 1.0, y + 1.0, w - 2.0, h - 2.0, 4.0, 0, bg, 255);
+        platform.drawRoundedRect(x - 2.0, y - 1.0, w + 4.0, h + 4.0, 7.0, 0, 0x000000, @intFromFloat(38 * opacity));
+        const fade: u8 = @intFromFloat(255 * opacity);
+        platform.drawRoundedRect(x, y, w, h, 5.0, 0, bg, fade);
+        platform.drawRoundedRect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 4.5, 1.0, border, fade);
 
-        platform.drawTextUi(x + 8.0, y + 4.0, label_w + 2.0, 16.0, label, 4, cp.text_primary, 245);
+        platform.drawTextUi(x + 8.0, y + 4.0, label_w + 2.0, 16.0, label, 4, cp.text_primary, @intFromFloat(245 * opacity));
         if (sc_w > 0) {
             const sx = x + 8.0 + label_w + gap;
             platform.drawRoundedRect(sx, y + 4.0, sc_w, 16.0, 3.5, 0, theme.mix(bg, cp.text_primary, 0.10), 255);
@@ -4905,6 +4922,7 @@ pub const App = struct {
         const self: *App = @ptrCast(@alignCast(ctx.?));
         if (!down) return false;
         defer self.resumeWorkspaceIndex();
+        self.dismissTabPath();
 
         const ctrl = (mods & platform.c.SWEEP_MOD_CTRL) != 0;
         const shift = (mods & platform.c.SWEEP_MOD_SHIFT) != 0;
@@ -5585,6 +5603,7 @@ pub const App = struct {
 
     fn onScroll(ctx: ?*anyopaque, delta_y: i32, delta_x: i32, x: f32, y: f32, mods: u32) callconv(.c) void {
         const self: *App = @ptrCast(@alignCast(ctx.?));
+        self.dismissTabPath();
         if (self.completion_popup) |popup| {
             if (delta_y != 0 and popup.bounds.contains(x, y)) {
                 const steps: usize = @max(1, @abs(@divTrunc(delta_y, 120))) * 3;
@@ -5800,6 +5819,7 @@ pub const App = struct {
         self.context_menu.close();
         self.setTerminalHover(null);
         self.clearTerminalLinkHover();
+        self.dismissTabPath();
         if (self.tab_bar.setHover(.none)) platform.c.sweep_window_invalidate();
     }
 
@@ -5922,6 +5942,7 @@ pub const App = struct {
     fn onMouseButton(ctx: ?*anyopaque, btn: u32, down: bool, clicks: u32, x: f32, y: f32, mods: u32) callconv(.c) void {
         const self: *App = @ptrCast(@alignCast(ctx.?));
         defer self.resumeWorkspaceIndex();
+        if (down) self.dismissTabPath();
         if (btn == 0) {
             if (!down and self.completion_pressed != null) {
                 const pressed = self.completion_pressed.?;
@@ -6309,6 +6330,14 @@ pub const App = struct {
 
         var hover_dirty = false;
         if (self.tab_bar.setHover(tab_hit)) hover_dirty = true;
+        if (self.tab_bar.updatePathHover(self.docs.items, tab_hit, platform.tickMs())) {
+            self.rescheduleLspWake();
+            if (self.tab_bar.path_visible != null) {
+                if (!platform.c.sweep_animations_enabled()) _ = self.tab_bar.tickPath(0, false);
+                platform.c.sweep_window_request_animation_frame();
+                hover_dirty = true;
+            }
+        }
         const sb_target = if (self.scrollbarHitAt(x, y)) |sb| sb.target else scrollbar_mod.Target.none;
         if (self.scrollbars.setHovered(sb_target, platform.tickMs())) {
             hover_dirty = true;
@@ -6489,6 +6518,7 @@ pub const App = struct {
         }
 
         if (self.tab_bar.tick(dt_s, anim_on)) any_anim = true;
+        if (self.tab_bar.tickPath(dt_ms, anim_on)) any_anim = true;
         if (self.scrollbars.tick(now)) any_anim = true;
         if (self.context_menu.isAnimating(now_ms, anim_on)) any_anim = true;
 

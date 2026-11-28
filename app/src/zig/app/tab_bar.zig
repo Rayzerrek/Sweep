@@ -15,6 +15,8 @@ pub const Hit = union(enum) {
     close: usize,
 };
 
+const PathTarget = struct { index: usize, doc_id: u32 };
+
 pub const TabBarState = struct {
     first: usize = 0,
     count: usize = 0,
@@ -31,6 +33,10 @@ pub const TabBarState = struct {
     drag_grab: f32 = 0,
     drag_x: ?f32 = null,
     slot_offsets: [32]motion.Spring1D = @splat(.{}),
+    path_target: ?PathTarget = null,
+    path_visible: ?PathTarget = null,
+    path_deadline: ?i64 = null,
+    path_progress: f32 = 0,
 
     pub fn layout(self: *TabBarState, docs: []const *Document, active_id: ?u32, client_w: f32, height: f32, right_reserved: f32) void {
         self.total = docs.len;
@@ -96,6 +102,60 @@ pub const TabBarState = struct {
         if (std.meta.eql(self.hovered, hit)) return false;
         self.hovered = hit;
         return true;
+    }
+
+    pub fn updatePathHover(self: *TabBarState, docs: []const *Document, hit: Hit, now: i64) bool {
+        const next: ?PathTarget = if (hit == .tab and hit.tab < docs.len and docs[hit.tab].path != null)
+            .{ .index = hit.tab, .doc_id = docs[hit.tab].id }
+        else
+            null;
+        if (std.meta.eql(next, self.path_target)) return false;
+        self.path_target = next;
+        self.path_deadline = null;
+        if (next != null) {
+            if (self.path_visible != null) {
+                if (!std.meta.eql(next, self.path_visible)) self.path_progress = 1;
+                self.path_visible = next;
+            } else {
+                self.path_deadline = now + 400;
+            }
+        }
+        return true;
+    }
+
+    pub fn showPathIfDue(self: *TabBarState, now: i64) bool {
+        if (now < (self.path_deadline orelse return false)) return false;
+        self.path_deadline = null;
+        self.path_visible = self.path_target;
+        return self.path_visible != null;
+    }
+
+    pub fn dismissPath(self: *TabBarState) bool {
+        const visible = self.path_visible != null;
+        self.path_target = null;
+        self.path_visible = null;
+        self.path_deadline = null;
+        self.path_progress = 0;
+        return visible;
+    }
+
+    pub fn tickPath(self: *TabBarState, dt_ms: f32, anim_enabled: bool) bool {
+        if (self.path_visible == null) return false;
+        if (self.path_target != null) {
+            self.path_progress = if (anim_enabled) @min(1.0, self.path_progress + dt_ms / 125.0) else 1.0;
+            return self.path_progress < 1.0;
+        }
+        self.path_progress = if (anim_enabled) @max(0.0, self.path_progress - dt_ms / 125.0) else 0.0;
+        if (self.path_progress == 0) self.path_visible = null;
+        return self.path_visible != null;
+    }
+
+    pub fn pathTooltip(self: *const TabBarState, docs: []const *Document) ?struct { x: f32, path: []const u8, opacity: f32 } {
+        const target = self.path_visible orelse return null;
+        const i = target.index;
+        if (i < self.first or i >= self.first + self.count or i >= docs.len or docs[i].id != target.doc_id) return null;
+        const path = std.fs.path.dirname(docs[i].path orelse return null) orelse return null;
+        return .{ .x = self.tabX(i), .path = path, .opacity = motion.easeOut(self.path_progress) };
     }
 
     pub fn beginDrag(self: *TabBarState, doc_id: u32, idx: usize, x: f32) void {
