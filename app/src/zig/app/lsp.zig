@@ -65,6 +65,7 @@ pub const ServerKind = enum(u32) {
     json = 8,
     html = 9,
     css = 10,
+    svelte = 11,
 
     pub fn label(self: ServerKind) []const u8 {
         return switch (self) {
@@ -79,6 +80,7 @@ pub const ServerKind = enum(u32) {
             .json => "JSON",
             .html => "HTML",
             .css => "CSS",
+            .svelte => "Svelte",
         };
     }
 
@@ -95,6 +97,7 @@ pub const ServerKind = enum(u32) {
             .json => "json-ls",
             .html => "html-ls",
             .css => "css-ls",
+            .svelte => "svelte-ls",
         };
     }
 };
@@ -139,6 +142,7 @@ fn language(path: []const u8) ?Language {
         .{ ".css", .css, "css" },
         .{ ".scss", .css, "scss" },
         .{ ".less", .css, "less" },
+        .{ ".svelte", .svelte, "svelte" },
     }) |entry| {
         if (std.ascii.eqlIgnoreCase(ext, entry[0])) return .{ .kind = entry[1], .id = entry[2] };
     }
@@ -2043,6 +2047,7 @@ fn hasLanguageMarker(dir: []const u8, kind: ServerKind) bool {
         .lua => &.{ ".luarc.json", ".luarc.jsonc", "stylua.toml" },
         .json => &.{ "package.json", "tsconfig.json" },
         .html, .css => &.{"package.json"},
+        .svelte => &.{ "svelte.config.js", "svelte.config.mjs", "svelte.config.cjs", "svelte.config.ts", "package.json" },
     };
     for (markers) |marker| {
         if (hasMarker(dir, marker)) return true;
@@ -2901,6 +2906,9 @@ test "LSP language detection supports all 11 families" {
     try std.testing.expectEqualStrings("c", language("include/header.c").?.id);
     try std.testing.expectEqual(ServerKind.cpp, language("include/header.h").?.kind);
     try std.testing.expectEqual(ServerKind.typescript, language("index.tsx").?.kind);
+    const svelte = language("src\\routes\\+page.SVELTE").?;
+    try std.testing.expectEqual(ServerKind.svelte, svelte.kind);
+    try std.testing.expectEqualStrings("svelte", svelte.id);
     try std.testing.expectEqual(ServerKind.python, language("app.py").?.kind);
     try std.testing.expectEqual(ServerKind.zig, language("build.zig").?.kind);
     try std.testing.expectEqual(ServerKind.rust, language("lib.rs").?.kind);

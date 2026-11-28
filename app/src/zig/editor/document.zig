@@ -1649,7 +1649,7 @@ pub const Document = struct {
                 else
                     null;
             },
-            .plain, .zig, .python => null,
+            .plain, .zig, .python, .svelte => null,
         };
     }
 

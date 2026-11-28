@@ -263,22 +263,28 @@ constexpr CandidateSpec kCssCandidates[] = {
     { L"vscode-css-languageserver", "css-ls", L"--stdio" },
 };
 
+constexpr CandidateSpec kSvelteCandidates[] = {
+    { L"svelteserver", "svelte-ls", L"--stdio" },
+};
+
 constexpr struct ServerKindSpec {
     const wchar_t* overrideEnv;
     const CandidateSpec* candidates;
     size_t candidateCount;
+    bool checkNodeModules = false;
 } servers[] = {
-    { L"SWEEP_LSP_TYPESCRIPT", kTsCandidates, ARRAYSIZE(kTsCandidates) },
-    { L"SWEEP_LSP_PYTHON", kPythonCandidates, ARRAYSIZE(kPythonCandidates) },
+    { L"SWEEP_LSP_TYPESCRIPT", kTsCandidates, ARRAYSIZE(kTsCandidates), true },
+    { L"SWEEP_LSP_PYTHON", kPythonCandidates, ARRAYSIZE(kPythonCandidates), true },
     { L"SWEEP_LSP_JAVA", kJavaCandidates, ARRAYSIZE(kJavaCandidates) },
     { L"SWEEP_LSP_ZIG", kZigCandidates, ARRAYSIZE(kZigCandidates) },
     { L"SWEEP_LSP_CPP", kCppCandidates, ARRAYSIZE(kCppCandidates) },
     { L"SWEEP_LSP_RUST", kRustCandidates, ARRAYSIZE(kRustCandidates) },
     { L"SWEEP_LSP_GO", kGoCandidates, ARRAYSIZE(kGoCandidates) },
     { L"SWEEP_LSP_LUA", kLuaCandidates, ARRAYSIZE(kLuaCandidates) },
-    { L"SWEEP_LSP_JSON", kJsonCandidates, ARRAYSIZE(kJsonCandidates) },
-    { L"SWEEP_LSP_HTML", kHtmlCandidates, ARRAYSIZE(kHtmlCandidates) },
-    { L"SWEEP_LSP_CSS", kCssCandidates, ARRAYSIZE(kCssCandidates) },
+    { L"SWEEP_LSP_JSON", kJsonCandidates, ARRAYSIZE(kJsonCandidates), true },
+    { L"SWEEP_LSP_HTML", kHtmlCandidates, ARRAYSIZE(kHtmlCandidates), true },
+    { L"SWEEP_LSP_CSS", kCssCandidates, ARRAYSIZE(kCssCandidates), true },
+    { L"SWEEP_LSP_SVELTE", kSvelteCandidates, ARRAYSIZE(kSvelteCandidates), true },
 };
 
 // Windows Conda/Pixi activation puts these directories before PATH.
@@ -719,7 +725,7 @@ bool resolveWorkspace(const SweepLsp& server, const LaunchEnvironment& env, cons
                 }
             }
         }
-        if (server.kind == 0 || server.kind == 1 || server.kind == 8 || server.kind == 9 || server.kind == 10) {
+        if (kindSpec.checkNodeModules) {
             for (size_t i = 0; i < kindSpec.candidateCount; ++i) {
                 if (findLauncher(root, len, L"node_modules\\.bin", kindSpec.candidates[i].binary, image, cmd)) {
                     *prefix = L'\0';

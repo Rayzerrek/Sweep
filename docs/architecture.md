@@ -16,7 +16,7 @@ Application Coordinator + Workspace + Editor Core + libghostty-vt (Zig 0.17.1)
 | `app/src/zig/workspace/` | Sublime-style fuzzy scorer (`fuzzy.zig`), Graphite and Paper palettes (`theme.zig`), editor/terminal settings & layout metrics (`settings.zig`), command catalog (`commands.zig`), directory tree (`file_tree.zig`), binary split pane tree (`pane_tree.zig`) |
 | `app/src/zig/terminal/` | `libghostty-vt` dynamic FFI (`ghostty_api.zig`) and ConPTY session state (`terminal_session.zig`) |
 | `app/src/zig/app/` | Unified input routing, GPU workspace painting, sidebar file operations, and modal orchestration (`application.zig`); motion curves & springs (`motion.zig`); pill tab strip (`tab_bar.zig`); overlay scrollbars (`scrollbar.zig`); origin-scaled context menu (`context_menu.zig`); IntelliSense popovers (`intellisense_ui.zig`); LSP snippet expander (`snippet.zig`) |
-| `app/src/zig/app/lsp.zig` + `app/src/windows/platform/windows_lsp.cpp` | Full LSP client (completion + `completionItem/resolve`, signature help, live diagnostics, hover, go to definition) across 11 language families with universal system-wide server discovery and bounded asynchronous JSON-RPC over stdio |
+| `app/src/zig/app/lsp.zig` + `app/src/windows/platform/windows_lsp.cpp` | Full LSP client (completion + `completionItem/resolve`, signature help, live diagnostics, hover, go to definition) across 12 language families with universal system-wide server discovery and bounded asynchronous JSON-RPC over stdio |
 | `app/src/zig/app/formatter.zig`, `format_save.zig` + `app/src/windows/platform/windows_formatter.cpp` | Save-time formatter discovery, background save jobs, and a deadline- and size-bounded Win32 stdio runner |
 | `app/src/windows/platform/` | C ABI boundary (`sweep_platform.h`), RAII COM helper, Win32 filesystem/clipboard/COM file dialogs, DLL loader (`windows_system.cpp`) |
 | `app/src/windows/renderer/` | DirectWrite font metrics & ligatures (`font_manager.cpp`), D3D12 instanced SDF + glyph atlas renderer (`glyph_renderer.cpp`), swapchain & DirectComposition Mica (`windows_renderer.cpp`) |
@@ -24,6 +24,10 @@ Application Coordinator + Workspace + Editor Core + libghostty-vt (Zig 0.17.1)
 | `app/src/windows/dialogs/` | Owned Win32 modals, floating non-blocking Find/Replace, and tabbed Settings (`windows_dialog.cpp`, `dialog_controls.cpp`, `dialog_paint.cpp`) |
 | `app/src/windows/window/` | Borderless 100%-client Mica Win32 frame, Snap Layouts, custom caption buttons, high-DPI, drag-and-drop, and `--smoke-test` harness (`windows_window.cpp`) |
 | `app/vendor/` | Prebuilt `ghostty-vt.dll`, `conpty.dll`, and `OpenConsole.exe` |
+
+## Svelte
+
+Sweep highlights `.svelte` markup, template expressions, and embedded JS/TS and CSS without a language server. For completions, diagnostics and navigation, install `svelte-language-server` as a project dev dependency or put its `svelteserver` executable on `PATH`. Sweep launches it only for trusted workspaces, using the same asynchronous LSP transport as other languages.
 
 ## Key Performance Design Choices
 

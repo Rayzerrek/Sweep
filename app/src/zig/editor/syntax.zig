@@ -13,6 +13,7 @@ pub const Language = enum {
     json,
     jsonc,
     html_css,
+    svelte,
     markdown,
     shell,
     hlsl,
@@ -31,6 +32,7 @@ pub const Language = enum {
             .json => "JSON",
             .jsonc => "JSON with Comments",
             .html_css => "HTML / CSS",
+            .svelte => "Svelte",
             .markdown => "Markdown",
             .shell => "Shell",
             .hlsl => "HLSL",
@@ -42,7 +44,7 @@ pub const Language = enum {
             .zig, .c_cpp, .rust, .go, .ts_js, .java, .hlsl, .jsonc => "//",
             .python, .shell => "#",
             .lua => "--",
-            .plain, .json, .html_css, .markdown => null,
+            .plain, .json, .html_css, .svelte, .markdown => null,
         };
     }
 
@@ -83,6 +85,7 @@ pub const Language = enum {
         if (eqlIgnoreCase(ext, "lua")) return .lua;
         if (eqlIgnoreCase(ext, "jsonc")) return .jsonc;
         if (eqlIgnoreCase(ext, "json") or eqlIgnoreCase(ext, "toml")) return .json;
+        if (eqlIgnoreCase(ext, "svelte")) return .svelte;
         if (eqlIgnoreCase(ext, "html") or eqlIgnoreCase(ext, "htm") or
             eqlIgnoreCase(ext, "css") or eqlIgnoreCase(ext, "scss") or
             eqlIgnoreCase(ext, "less") or eqlIgnoreCase(ext, "xml") or
@@ -130,7 +133,7 @@ pub const Token = struct {
     kind: TokenKind,
 };
 
-pub const LexState = enum(u8) {
+pub const LexState = enum(u16) {
     normal = 0,
     block_comment = 1,
     multiline_string = 2,
@@ -148,6 +151,7 @@ pub const LexState = enum(u8) {
     py_f_raw_triple_single = 14,
     rust_raw_0 = 15,
     rust_raw_1 = 16,
+    _,
 };
 
 pub const SyntaxCache = struct {
@@ -235,6 +239,22 @@ fn tokenizeInternal(
     base_offset: usize,
     out_tokens: ?*std.ArrayList(Token),
     depth: u8,
+) error{OutOfMemory}!LexState {
+    if (lang == .svelte) return tokenizeSvelte(gpa, line, start_state, base_offset, out_tokens);
+    return tokenizeCode(gpa, lang, line, start_state, base_offset, out_tokens, depth, null);
+}
+
+const SvelteExpression = struct { braces: u6, end: usize };
+
+fn tokenizeCode(
+    gpa: std.mem.Allocator,
+    lang: Language,
+    line: []const u8,
+    start_state: LexState,
+    base_offset: usize,
+    out_tokens: ?*std.ArrayList(Token),
+    depth: u8,
+    expression: ?*SvelteExpression,
 ) error{OutOfMemory}!LexState {
     if (line.len == 0) return start_state;
 
@@ -331,6 +351,17 @@ fn tokenizeInternal(
                 try emitToken(gpa, out_tokens, base_offset + i, 1, .punctuation);
                 i += 1;
                 continue;
+            }
+        }
+
+        if (expression) |expr| {
+            if (ch == '{') expr.braces +|= 1;
+            if (ch == '}') {
+                expr.braces -= 1;
+                if (expr.braces == 0) {
+                    expr.end = i;
+                    return .normal;
+                }
             }
         }
 
@@ -574,6 +605,191 @@ fn tokenizeInternal(
     if (ts_expr_depth == 1) return .ts_template_expr_1;
     if (ts_expr_depth >= 2) return .ts_template_expr_2;
     return .normal;
+}
+
+const SvelteState = packed struct(u16) {
+    mode: enum(u3) { markup, tag, script_tag, style_tag, script, style, comment } = .markup,
+    quote: enum(u2) { none, single, double, unquoted } = .none,
+    embedded: u3 = 0,
+    braces: u6 = 0,
+    expect_value: bool = false,
+    // Keep packed Svelte states separate from the other languages' enum values.
+    svelte: bool = true,
+
+    fn decode(state: LexState) SvelteState {
+        return if (state == .normal) .{} else @bitCast(@backingInt(state));
+    }
+
+    fn encode(self: SvelteState) LexState {
+        const bits: u16 = @bitCast(self);
+        return if (bits == 0x8000) .normal else @fromBackingInt(@intCast(bits));
+    }
+};
+
+fn tokenizeSvelte(
+    gpa: std.mem.Allocator,
+    line: []const u8,
+    start_state: LexState,
+    base: usize,
+    out: ?*std.ArrayList(Token),
+) error{OutOfMemory}!LexState {
+    var state = SvelteState.decode(start_state);
+    var i: usize = 0;
+    while (i < line.len) {
+        const start = i;
+        const ch = line[i];
+        if (state.braces != 0) {
+            var expr = SvelteExpression{ .braces = state.braces, .end = line.len - i };
+            const end_state = try tokenizeCode(gpa, .ts_js, line[i..], @fromBackingInt(@intCast(state.embedded)), base + i, out, 0, &expr);
+            state.embedded = @intCast(@backingInt(end_state));
+            state.braces = expr.braces;
+            i += expr.end;
+            if (state.braces == 0) {
+                try emitToken(gpa, out, base + i, 1, .operator);
+                i += 1;
+            }
+            continue;
+        }
+        if (state.mode == .comment or (state.mode == .markup and std.mem.startsWith(u8, line[i..], "<!--"))) {
+            const from = if (state.mode == .comment) i else i + 4;
+            const close = std.mem.indexOfPos(u8, line, from, "-->");
+            i = if (close) |pos| pos + 3 else line.len;
+            try emitToken(gpa, out, base + start, i - start, .comment);
+            state.mode = if (close == null) .comment else .markup;
+            continue;
+        }
+        if (state.mode == .script or state.mode == .style) {
+            const script = state.mode == .script;
+            const close = svelteRawEnd(line, i, if (script) "</script" else "</style");
+            const end = close orelse line.len;
+            const end_state = try tokenizeCode(gpa, if (script) .ts_js else .html_css, line[i..end], @fromBackingInt(@intCast(state.embedded)), base + i, out, 0, null);
+            i = end;
+            if (close == null) {
+                state.embedded = @intCast(@backingInt(end_state));
+            } else {
+                state = .{};
+            }
+            continue;
+        }
+        if (ch == '{') {
+            i += 1;
+            try emitToken(gpa, out, base + start, 1, .operator);
+            if (state.mode == .markup and i < line.len and std.mem.indexOfScalar(u8, "#:/@", line[i]) != null) {
+                var end = i + 1;
+                while (end < line.len and isIdentChar(line[end])) : (end += 1) {}
+                if (eqlAny(line[i..end], &.{
+                    "#if",     "#each",   "#await", "#key", "#snippet", ":else", ":then",  ":catch",
+                    "/if",     "/each",   "/await", "/key", "/snippet", "@html", "@debug", "@const",
+                    "@render", "@attach",
+                })) {
+                    try emitToken(gpa, out, base + i, end - i, .keyword);
+                    i = end;
+                }
+            }
+            if (state.expect_value) {
+                state.expect_value = false;
+                state.quote = .unquoted;
+            }
+            state.braces = 1;
+            continue;
+        }
+        if (state.mode == .markup) {
+            const closing = ch == '<' and i + 1 < line.len and line[i + 1] == '/';
+            const name_start = i + 1 + @as(usize, @intFromBool(closing));
+            if (ch == '<' and name_start < line.len and isIdentStart(line[name_start])) {
+                try emitToken(gpa, out, base + i, name_start - i, .punctuation);
+                i = name_start + 1;
+                while (i < line.len and isSvelteNameChar(line[i])) : (i += 1) {}
+                const name = line[name_start..i];
+                try emitToken(gpa, out, base + name_start, name.len, if (std.ascii.isUpper(name[0])) .type_name else .keyword);
+                state.mode = if (!closing and std.mem.eql(u8, name, "script")) .script_tag else if (!closing and std.mem.eql(u8, name, "style")) .style_tag else .tag;
+            } else {
+                i += 1;
+                while (i < line.len and line[i] != '<' and line[i] != '{') : (i += 1) {}
+                try emitToken(gpa, out, base + start, i - start, .plain);
+            }
+            continue;
+        }
+        if (state.quote == .single or state.quote == .double) {
+            const quote: u8 = if (state.quote == .single) '\'' else '"';
+            while (i < line.len and line[i] != '{') {
+                const done = line[i] == quote;
+                i += 1;
+                if (done) {
+                    state.quote = .none;
+                    break;
+                }
+            }
+            try emitToken(gpa, out, base + start, i - start, .string);
+            continue;
+        }
+        if (std.ascii.isWhitespace(ch)) {
+            state.quote = .none;
+            i += 1;
+            while (i < line.len and std.ascii.isWhitespace(line[i])) : (i += 1) {}
+            try emitToken(gpa, out, base + start, i - start, .plain);
+            continue;
+        }
+        const self_close = ch == '/' and i + 1 < line.len and line[i + 1] == '>';
+        if (ch == '>' or self_close) {
+            const mode = state.mode;
+            i += if (self_close) @as(usize, 2) else 1;
+            try emitToken(gpa, out, base + start, i - start, .punctuation);
+            state = .{};
+            if (!self_close) state.mode = switch (mode) {
+                .script_tag => .script,
+                .style_tag => .style,
+                else => .markup,
+            };
+            continue;
+        }
+        if (state.expect_value) {
+            state.expect_value = false;
+            state.quote = switch (ch) {
+                '\'' => .single,
+                '"' => .double,
+                else => .unquoted,
+            };
+            if (state.quote != .unquoted) {
+                try emitToken(gpa, out, base + i, 1, .string);
+                i += 1;
+                continue;
+            }
+        }
+        if (state.quote == .unquoted) {
+            i += 1;
+            while (i < line.len and !std.ascii.isWhitespace(line[i]) and line[i] != '{' and line[i] != '>' and
+                !(line[i] == '/' and i + 1 < line.len and line[i + 1] == '>')) : (i += 1)
+            {}
+            try emitToken(gpa, out, base + start, i - start, .string);
+            continue;
+        }
+        if (ch == '=') {
+            state.expect_value = true;
+            try emitToken(gpa, out, base + i, 1, .operator);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        while (i < line.len and isSvelteNameChar(line[i])) : (i += 1) {}
+        try emitToken(gpa, out, base + start, i - start, .attribute);
+    }
+    if (state.quote == .unquoted and state.braces == 0) state.quote = .none;
+    return state.encode();
+}
+
+fn isSvelteNameChar(ch: u8) bool {
+    return isIdentChar(ch) or ch == '-' or ch == ':' or ch == '.' or ch == '$';
+}
+
+fn svelteRawEnd(line: []const u8, from: usize, prefix: []const u8) ?usize {
+    var i = from;
+    while (std.mem.indexOfPos(u8, line, i, prefix)) |pos| {
+        const next = pos + prefix.len;
+        if (next == line.len or line[next] == '>' or std.ascii.isWhitespace(line[next])) return pos;
+        i = next;
+    }
+    return null;
 }
 
 const StringCfg = struct {
@@ -2012,6 +2228,49 @@ fn findTokenForSubstring(line: []const u8, tokens: []const Token, sub: []const u
         }
     }
     return null;
+}
+
+test "Svelte highlights markup, directives and embedded code across lines" {
+    try std.testing.expectEqual(Language.svelte, Language.fromPath("src/routes/+page.SVELTE"));
+    const Case = struct { line: []const u8, needle: []const u8, kind: TokenKind };
+    const cases = [_]Case{
+        .{ .line = "<script", .needle = "script", .kind = .keyword },
+        .{ .line = "  lang=\"ts\">", .needle = "lang", .kind = .attribute },
+        .{ .line = "  let count: number = 0;", .needle = "number", .kind = .type_name },
+        .{ .line = "</script><!-- comment", .needle = "comment", .kind = .comment },
+        .{ .line = "-->{#if count > 0}", .needle = "#if", .kind = .keyword },
+        .{ .line = "<Row", .needle = "Row", .kind = .type_name },
+        .{ .line = "  description=\"a long {`,", .needle = "a long", .kind = .string },
+        .{ .line = "  } still inside the template`}", .needle = "inside", .kind = .string },
+        .{ .line = "  description continues\" onclick={() => {", .needle = "onclick", .kind = .attribute },
+        .{ .line = "    count += 1; /* } not the close", .needle = "not the close", .kind = .comment },
+        .{ .line = "    */ }} />", .needle = "/>", .kind = .punctuation },
+        .{ .line = "{:else if false}it’s plain text{/if}", .needle = "it’s plain text", .kind = .plain },
+        .{ .line = "<style>.row { opacity: 0.5; }", .needle = "0.5", .kind = .number },
+        .{ .line = "</style><p>done</p>", .needle = "done", .kind = .plain },
+    };
+    var tokens: std.ArrayList(Token) = .empty;
+    defer tokens.deinit(std.testing.allocator);
+    var state: LexState = .normal;
+    for (cases) |case| {
+        const next = try tokenizeLine(std.testing.allocator, .svelte, case.line, state, &tokens);
+        try std.testing.expectEqual(next, advanceLineState(.svelte, case.line, state));
+        state = next;
+        const begin = std.mem.indexOf(u8, case.line, case.needle).?;
+        var covered: usize = 0;
+        var checked = false;
+        for (tokens.items) |tok| {
+            try std.testing.expectEqual(covered, tok.start);
+            covered += tok.len;
+            if (tok.start <= begin and covered >= begin + case.needle.len) {
+                try std.testing.expectEqual(case.kind, tok.kind);
+                checked = true;
+            }
+        }
+        try std.testing.expectEqual(case.line.len, covered);
+        try std.testing.expect(checked);
+    }
+    try std.testing.expectEqual(LexState.normal, state);
 }
 
 test "syntax language detection and tokenization" {
