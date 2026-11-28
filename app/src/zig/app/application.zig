@@ -27,6 +27,8 @@ const session_mod = @import("session.zig");
 const format_save = @import("format_save.zig");
 const formatter = @import("formatter.zig");
 const workspace_trust = @import("workspace_trust.zig");
+const render_frame = @import("render/frame.zig");
+const render_sidebar = @import("render/sidebar.zig");
 
 const Document = doc_mod.Document;
 const Selection = doc_mod.Selection;
@@ -39,12 +41,12 @@ const PaneSlot = pane_tree.PaneSlot;
 const Rect = pane_tree.Rect;
 const TerminalSession = term_sess.TerminalSession;
 
-const TerminalButton = enum {
+pub const TerminalButton = enum {
     profiles,
     kill,
     close,
 
-    fn bounds(self: TerminalButton, pane: Rect) ?Rect {
+    pub fn bounds(self: TerminalButton, pane: Rect) ?Rect {
         if (pane.width < 68 or pane.height < terminal_header_h) return null;
         const offset_from_right: f32 = switch (self) {
             .close => 23,
@@ -59,7 +61,7 @@ const TerminalButton = enum {
         };
     }
 
-    fn tooltip(self: TerminalButton) struct { label: []const u8, shortcut: []const u8 } {
+    pub fn tooltip(self: TerminalButton) struct { label: []const u8, shortcut: []const u8 } {
         return switch (self) {
             .profiles => .{ .label = "Terminal Profiles...", .shortcut = "" },
             .kill => .{ .label = "Kill Terminal Session", .shortcut = "Ctrl+Shift+Q" },
@@ -68,25 +70,25 @@ const TerminalButton = enum {
     }
 };
 
-const TerminalButtonHit = struct { pane_id: u32, button: TerminalButton };
-const TerminalLinkHit = struct {
+pub const TerminalButtonHit = struct { pane_id: u32, button: TerminalButton };
+pub const TerminalLinkHit = struct {
     pane_id: u32,
     terminal_id: u32,
     viewport_revision: u64,
     link: term_sess.Link,
 };
-const terminal_header_h: f32 = 22;
-const terminal_pad_x: f32 = 7;
-const terminal_pad_y: f32 = 3;
+pub const terminal_header_h: f32 = 22;
+pub const terminal_pad_x: f32 = 7;
+pub const terminal_pad_y: f32 = 3;
 
-const SidebarInlineKind = enum {
+pub const SidebarInlineKind = enum {
     none,
     new_file,
     new_folder,
     rename,
 };
 
-const SidebarActionKind = enum {
+pub const SidebarActionKind = enum {
     open_folder,
     header_new_file,
     header_new_folder,
@@ -97,16 +99,16 @@ const SidebarActionKind = enum {
     row_new_file,
 };
 
-const sidebar_header_actions = [_]SidebarActionKind{ .header_new_file, .header_new_folder, .header_refresh, .header_close_folder };
+pub const sidebar_header_actions = [_]SidebarActionKind{ .header_new_file, .header_new_folder, .header_refresh, .header_close_folder };
 
-const SidebarActionHit = struct {
+pub const SidebarActionHit = struct {
     kind: SidebarActionKind,
     node_idx: ?usize = null,
 };
 
-const CloseMode = enum { others, right };
+pub const CloseMode = enum { others, right };
 
-const CompletionWake = struct {
+pub const CompletionWake = struct {
     doc_id: u32,
     revision: u64,
     head: usize,
@@ -114,9 +116,9 @@ const CompletionWake = struct {
     trigger: ?u8,
 };
 
-const CompletionPopup = intellisense_ui.CompletionPopup;
+pub const CompletionPopup = intellisense_ui.CompletionPopup;
 
-const ActiveDialog = enum {
+pub const ActiveDialog = enum {
     none,
     command_palette,
     quick_open,
@@ -1079,21 +1081,21 @@ pub const App = struct {
         if (pending != .none) self.requestWorkspaceRefresh(pending == .manual);
     }
 
-    fn findDoc(self: *const App, doc_id: u32) ?*Document {
+    pub fn findDoc(self: *const App, doc_id: u32) ?*Document {
         for (self.docs.items) |d| {
             if (d.id == doc_id) return d;
         }
         return null;
     }
 
-    fn findTerminal(self: *const App, term_id: u32) ?*TerminalSession {
+    pub fn findTerminal(self: *const App, term_id: u32) ?*TerminalSession {
         for (self.terminals.items) |t| {
             if (t.id == term_id) return t;
         }
         return null;
     }
 
-    fn activeEditorDoc(self: *const App) ?*Document {
+    pub fn activeEditorDoc(self: *const App) ?*Document {
         if (self.panes.focusedLeaf()) |leaf| {
             if (leaf.kind == .editor) {
                 if (leaf.active_doc_id) |id| {
@@ -1696,11 +1698,11 @@ pub const App = struct {
         self.system_is_dark = platform.c.sweep_system_uses_dark_theme();
     }
 
-    fn currentAppearance(self: *const App) *const theme.Appearance {
+    pub fn currentAppearance(self: *const App) *const theme.Appearance {
         return self.settings.theme.appearanceFor(self.system_is_dark);
     }
 
-    fn currentChromePalette(self: *const App) theme.ChromePalette {
+    pub fn currentChromePalette(self: *const App) theme.ChromePalette {
         return self.currentAppearance().chrome;
     }
 
@@ -1761,7 +1763,7 @@ pub const App = struct {
         platform.c.sweep_window_invalidate();
     }
 
-    fn effectiveSidebarWidth(self: *const App) f32 {
+    pub fn effectiveSidebarWidth(self: *const App) f32 {
         if (self.sidebar_anim_active) return self.sidebar_anim_width;
         return if (self.settings.show_sidebar) self.settings.sidebar_width else 0.0;
     }
@@ -1793,7 +1795,7 @@ pub const App = struct {
         return .{ .x = x, .y = y, .width = w, .height = h };
     }
 
-    fn sidebarRect(self: *const App) Rect {
+    pub fn sidebarRect(self: *const App) Rect {
         const m = self.settings.metrics();
         return .{
             .x = 0,
@@ -1803,7 +1805,7 @@ pub const App = struct {
         };
     }
 
-    fn gutterWidth(self: *const App, doc: *const Document) f32 {
+    pub fn gutterWidth(self: *const App, doc: *const Document) f32 {
         if (!self.settings.show_line_numbers) return 0.0;
         const m = self.settings.metrics();
         const digits: f32 = @floatFromInt(digitCount(doc.table.lineCount()));
@@ -1814,7 +1816,7 @@ pub const App = struct {
         return (if (leaf.active_doc_id) |id| self.findDoc(id) else null) orelse self.activeEditorDoc();
     }
 
-    fn editorViewportRect(self: *const App, pane: *const PaneSlot) Rect {
+    pub fn editorViewportRect(self: *const App, pane: *const PaneSlot) Rect {
         const m = self.settings.metrics();
         const header_h: f32 = if (self.multiplePanesVisible()) m.pane_header_height else 0;
         return .{
@@ -1837,19 +1839,19 @@ pub const App = struct {
         return self.gutterWidth(doc) + m.code_padding_left + doc.max_line_w + 24.0;
     }
 
-    fn editorVMetrics(self: *const App, leaf: *const PaneSlot, doc: *const Document, hover_t: f32) scrollbar_mod.Metrics {
+    pub fn editorVMetrics(self: *const App, leaf: *const PaneSlot, doc: *const Document, hover_t: f32) scrollbar_mod.Metrics {
         const vp = self.editorViewportRect(leaf);
         const has_h = self.editorHContentLen(doc, vp.width) > vp.width + 1.0;
         return scrollbar_mod.computeVertical(vp, self.maxScrollY(doc, vp.height) + vp.height, doc.scroll_y, hover_t, has_h);
     }
 
-    fn editorHMetrics(self: *const App, leaf: *const PaneSlot, doc: *const Document, hover_t: f32) scrollbar_mod.Metrics {
+    pub fn editorHMetrics(self: *const App, leaf: *const PaneSlot, doc: *const Document, hover_t: f32) scrollbar_mod.Metrics {
         const vp = self.editorViewportRect(leaf);
         const has_v = self.maxScrollY(doc, vp.height) > 1.0;
         return scrollbar_mod.computeHorizontal(vp, self.editorHContentLen(doc, vp.width), doc.scroll_x, hover_t, has_v);
     }
 
-    fn sidebarScrollMetrics(self: *const App, hover_t: f32) scrollbar_mod.Metrics {
+    pub fn sidebarScrollMetrics(self: *const App, hover_t: f32) scrollbar_mod.Metrics {
         const sr = self.sidebarRect();
         const extra: usize = if (self.sidebar_inline_kind == .new_file or self.sidebar_inline_kind == .new_folder) 1 else 0;
         const rows: f32 = @floatFromInt(self.tree.visible_indices.items.len + extra);
@@ -1959,7 +1961,7 @@ pub const App = struct {
         platform.c.sweep_window_invalidate();
     }
 
-    fn updateTabLayout(self: *App) void {
+    pub fn updateTabLayout(self: *App) void {
         const pane = self.panes.focusedLeaf();
         const active_id = if (pane) |leaf| leaf.active_doc_id else null;
         self.tab_bar.layout(self.docs.items, active_id, self.client_w, self.settings.metrics().titlebar_height, 138.0);
@@ -2066,7 +2068,7 @@ pub const App = struct {
             doc.target_scroll_x = doc.scroll_x;
         }
     }
-    fn multiplePanesVisible(self: *const App) bool {
+    pub fn multiplePanesVisible(self: *const App) bool {
         if (self.panes.zoomed_pane_id != null) return false;
         if (self.panes.root) |r| return r.kind == .branch;
         return false;
@@ -3412,152 +3414,12 @@ pub const App = struct {
 
     // ---- Rendering ----
     fn render(self: *App) void {
-        const appearance = self.currentAppearance();
-        const cp = self.currentChromePalette();
-        const sp = appearance.syntax;
-        const m = self.settings.metrics();
-
-        if (self.panes.focused_pane_id != self.pane_focus_last_id) {
-            self.pane_focus_last_id = self.panes.focused_pane_id;
-            if (platform.c.sweep_animations_enabled()) {
-                self.pane_focus_t = 0.0;
-                platform.c.sweep_window_request_animation_frame();
-            } else {
-                self.pane_focus_t = 1.0;
-            }
-        }
-
-        self.renderTitlebar(cp, m);
-
-        // Sidebar
-        if (self.effectiveSidebarWidth() > 0.5) {
-            self.renderSidebar(cp, sp, m);
-        }
-
-        // Workspace Panes
-        self.render_leaves.clearRetainingCapacity();
-        self.panes.collectLeaves(self.gpa, &self.render_leaves) catch return;
-
-        const multi = self.multiplePanesVisible();
-        var focused_vp: ?Rect = null;
-        for (self.render_leaves.items) |leaf| {
-            if (self.panes.zoomed_pane_id) |zid| {
-                if (leaf.id != zid) continue;
-            }
-            const focused = leaf.id == self.panes.focused_pane_id;
-            if (focused) self.observeLspFocus(leaf.active_doc_id, leaf.kind == .editor);
-            if (leaf.kind == .editor) {
-                if (focused) {
-                    self.session_editor_focus = leaf.id;
-                    focused_vp = self.editorViewportRect(leaf);
-                }
-                self.renderEditorPane(leaf, focused, multi, cp, sp, m);
-            } else {
-                self.renderTerminalPane(leaf, focused, multi, cp, m);
-            }
-            const pane_rad: f32 = if (m.pane_gap > 1) 6 else 0;
-            if (multi and !focused and self.settings.inactive_pane_dim) {
-                // Dim inactive split panes so focus reads immediately (like Windows Rex).
-                const dim_alpha: u8 = if (cp.is_dark) 44 else 28;
-                platform.drawRoundedRect(leaf.bounds.x, leaf.bounds.y, leaf.bounds.width, leaf.bounds.height, pane_rad, 0, cp.pane_bg, dim_alpha);
-            }
-            const active_border = focused and !self.sidebar_focused;
-            const border_alpha: u8 = if (multi and active_border)
-                @intFromFloat(@round(75.0 + 85.0 * self.pane_focus_t))
-            else
-                75;
-            platform.drawRoundedRect(leaf.bounds.x, leaf.bounds.y, leaf.bounds.width, leaf.bounds.height, pane_rad, 1.0, cp.border, border_alpha);
-        }
-
-        self.completion_popup = null;
-        if (self.completionEditor()) |cdoc| {
-            if (focused_vp) |vp| {
-                const code_x = vp.x + self.gutterWidth(cdoc) + m.code_padding_left;
-                self.completion_popup = intellisense_ui.layoutCompletion(
-                    &self.lsp,
-                    cdoc,
-                    vp,
-                    code_x,
-                    self.ed_cell_w,
-                    self.ed_cell_h,
-                    &self.completion_first,
-                    &self.line_buf,
-                    self.gpa,
-                );
-                if (self.completion_popup) |popup| {
-                    if (!self.completion_was_open) {
-                        self.completion_was_open = true;
-                        self.completion_opened_ms = platform.timeMs();
-                        self.completion_sel_init = false;
-                        if (platform.c.sweep_animations_enabled()) platform.c.sweep_window_request_animation_frame();
-                    }
-                    intellisense_ui.drawCompletion(
-                        &self.lsp,
-                        cdoc,
-                        popup,
-                        self.completion_hover,
-                        self.completion_pressed,
-                        self.completion_opened_ms,
-                        &self.completion_sel_y,
-                        &self.completion_sel_init,
-                        cp,
-                        sp,
-                    );
-                } else {
-                    self.completion_was_open = false;
-                    self.completion_sel_init = false;
-                }
-
-                if (self.lsp.signatureFor(cdoc)) |sh| {
-                    intellisense_ui.drawSignatureHelp(
-                        sh,
-                        cdoc,
-                        vp,
-                        code_x,
-                        self.ed_cell_w,
-                        self.ed_cell_h,
-                        self.completion_popup,
-                        &self.line_buf,
-                        self.gpa,
-                        cp,
-                    );
-                }
-
-                self.hover_bounds = null;
-                if (self.completion_popup == null and !self.context_menu.is_open) {
-                    const hv_opt = self.lsp.hoverFor(cdoc);
-                    const diags = self.lsp.diagnosticsFor(cdoc);
-                    if (hv_opt != null or self.hover_active_offset != null) {
-                        self.hover_bounds = intellisense_ui.drawHoverPopover(
-                            hv_opt,
-                            diags,
-                            self.hover_active_offset,
-                            cdoc,
-                            vp,
-                            code_x,
-                            self.ed_cell_w,
-                            self.ed_cell_h,
-                            &self.line_buf,
-                            self.gpa,
-                            cp,
-                        );
-                    }
-                }
-            }
-        } else {
-            self.completion_was_open = false;
-            self.completion_sel_init = false;
-            self.hover_bounds = null;
-        }
-
-        // Paint tooltips and popup last, above the workspace.
-        self.renderPointerTooltip(cp);
-        self.context_menu.render(cp, platform.timeMs(), platform.c.sweep_animations_enabled());
+        render_frame.render(self);
     }
 
     // Paint already traverses the focused pane. Defer activation to the window
     // queue so opening a document never serializes text inside a GPU frame.
-    fn observeLspFocus(self: *App, doc_id: ?u32, is_editor: bool) void {
+    pub fn observeLspFocus(self: *App, doc_id: ?u32, is_editor: bool) void {
         const next = if (is_editor) doc_id else null;
         if (!self.lsp_enabled or self.lsp_focused_doc == next) return;
         self.lsp_focused_doc = next;
@@ -3679,7 +3541,7 @@ pub const App = struct {
         return self.findDoc(pane.active_doc_id orelse return null);
     }
 
-    fn completionEditor(self: *const App) ?*Document {
+    pub fn completionEditor(self: *const App) ?*Document {
         if (self.sidebar_focused or (self.active_dialog != .none and self.active_dialog != .find_replace) or self.context_menu.is_open) return null;
         return self.focusedEditorDocument();
     }
@@ -3937,713 +3799,8 @@ pub const App = struct {
         if (platform.c.sweep_animations_enabled()) platform.c.sweep_window_request_animation_frame();
     }
 
-    fn renderTitlebar(self: *App, cp: theme.ChromePalette, m: settings_mod.UiMetrics) void {
-        const has_backdrop = platform.c.sweep_window_has_backdrop();
-        const win_active = platform.c.sweep_window_is_active();
-        if (!has_backdrop) {
-            platform.drawRect(0, 0, self.client_w, m.titlebar_height, cp.titlebar_bg, 255);
-            platform.drawLine(0, m.titlebar_height - 0.5, self.client_w, m.titlebar_height - 0.5, 1.0, false, cp.border, 130);
-        }
-
-        self.updateTabLayout();
-        self.tab_bar.render(self.docs.items, cp, has_backdrop, win_active);
-        platform.c.sweep_window_set_caption_drag_region(self.tab_bar.captionStart(), 138.0, m.titlebar_height);
-    }
-
-    fn renderSidebarInlineBox(
-        self: *const App,
-        slide_x: f32,
-        full_w: f32,
-        ry: f32,
-        depth: u16,
-        is_dir: bool,
-        cp: theme.ChromePalette,
-        sp: theme.SyntaxPalette,
-    ) void {
-        const row_h: f32 = 24;
-        const indent = 12.0 + @as(f32, @floatFromInt(depth)) * 14.0;
-        if (is_dir) {
-            const cx = slide_x + indent + 4;
-            const cy = ry + row_h * 0.5;
-            platform.drawLine(cx - 1.5, cy - 3, cx + 2, cy, 1.2, true, cp.text_muted, 220);
-            platform.drawLine(cx + 2, cy, cx - 1.5, cy + 3, 1.2, true, cp.text_muted, 220);
-        }
-
-        const box_x = slide_x + indent + 11.0;
-        const box_y = ry + 1.0;
-        const box_w = @max(full_w - indent - 18.0, 48.0);
-        const box_h: f32 = 22.0;
-
-        platform.drawRoundedRect(box_x, box_y, box_w, box_h, 4, 0, cp.pane_bg, 255);
-        platform.drawRoundedRect(box_x, box_y, box_w, box_h, 4, 1.0, cp.text_muted, 195);
-
-        platform.pushClip(box_x + 3.0, box_y + 1.0, @max(box_w - 6.0, 10.0), box_h - 2.0);
-        defer platform.popClip();
-
-        const txt = self.sidebar_inline_buf.items;
-        const inner_x = box_x + 5.0;
-        const inner_w = @max(box_w - 10.0, 8.0);
-        const text_y = box_y + 2.5;
-
-        const c_idx = @min(self.sidebar_inline_cursor, txt.len);
-        const a_idx = @min(self.sidebar_inline_anchor, txt.len);
-        const caret_w = if (c_idx > 0) platform.c.sweep_measure_text_ui(txt.ptr, c_idx, 0) else 0.0;
-        const scroll_x: f32 = if (caret_w > inner_w - 3.0) caret_w - (inner_w - 3.0) else 0.0;
-
-        if (txt.len > 0) {
-            if (a_idx != c_idx) {
-                const s_idx = @min(a_idx, c_idx);
-                const e_idx = @max(a_idx, c_idx);
-                const sx = if (s_idx > 0) platform.c.sweep_measure_text_ui(txt.ptr, s_idx, 0) else 0.0;
-                const ex = if (e_idx > 0) platform.c.sweep_measure_text_ui(txt.ptr, e_idx, 0) else 0.0;
-                if (ex > sx) {
-                    platform.drawRoundedRect(inner_x + sx - scroll_x, box_y + 3.0, ex - sx, box_h - 6.0, 2.5, 0, sp.selection_bg, 255);
-                }
-            }
-            platform.drawTextUi(inner_x - scroll_x, text_y, @max(inner_w + scroll_x + 32.0, 200.0), box_h - 4.0, txt, 0, cp.text_primary, 255);
-        } else {
-            const ph = if (self.sidebar_inline_kind == .new_folder) "folder name" else "file.ext";
-            platform.drawTextUi(inner_x, text_y, inner_w, box_h - 4.0, ph, 0, cp.text_muted, 150);
-        }
-
-        if (self.cursor_visible) {
-            const cx = std.math.clamp(inner_x + caret_w - scroll_x, inner_x, box_x + box_w - 4.0);
-            platform.drawRect(cx, box_y + 4.0, 1.5, box_h - 8.0, cp.text_primary, 240);
-        }
-    }
-
-    fn sidebarHeaderActionX(width: f32, action: u8) f32 {
-        return width - 96.0 + 22.0 * @as(f32, @floatFromInt(action));
-    }
-
-    fn renderSidebar(self: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette, m: settings_mod.UiMetrics) void {
-        const sr = self.sidebarRect();
-        if (sr.width <= 0.5) return;
-        const full_w = @max(m.sidebar_width, 140.0);
-        const slide_x = sr.width - full_w;
-
-        const has_backdrop = platform.c.sweep_window_has_backdrop();
-        if (has_backdrop) {
-            // Subtle translucent tint over Windows 11 Mica Alt keeps sidebar hierarchy clear.
-            const tint_a: u8 = if (cp.is_dark) 42 else 56;
-            platform.drawRect(sr.x, sr.y, sr.width, sr.height, cp.sidebar_bg, tint_a);
-        } else {
-            platform.drawRect(sr.x, sr.y, sr.width, sr.height, cp.sidebar_bg, 255);
-            platform.drawLine(sr.x + sr.width - 0.5, sr.y, sr.x + sr.width - 0.5, sr.y + sr.height, 1.0, false, cp.border, 150);
-        }
-
-        platform.pushClip(sr.x, sr.y, sr.width - 1, sr.height);
-        defer platform.popClip();
-
-        if (self.tree.root_path == null) {
-            const btn_x = slide_x + 14.0;
-            const btn_y = sr.y + 16.0;
-            const btn_w = full_w - 28.0;
-            const bg = if (self.hovered_sidebar_action == .open_folder) cp.active_tab_bg else cp.inactive_tab_hover_bg;
-            platform.drawRoundedRect(btn_x, btn_y, btn_w, 28, 6, 0, bg, 220);
-            platform.drawRoundedRect(btn_x, btn_y, btn_w, 28, 6, 1.0, cp.border, 160);
-            platform.drawTextUi(btn_x + 12, btn_y + 5, btn_w - 24, 18, "Open Folder...", 1, cp.text_primary, 240);
-            return;
-        }
-
-        const root_label = baseName(self.tree.root_path.?);
-        platform.drawTextUi(slide_x + 12, sr.y + 8, full_w - 110, 18, root_label, 1, cp.text_muted, 235);
-
-        const act_y = sr.y + 6.0;
-        for (sidebar_header_actions, 0..) |kind, i| {
-            const x = sidebarHeaderActionX(sr.width, @intCast(i));
-            if (self.hovered_sidebar_action == kind) {
-                const pressed = if (self.pressed_sidebar_btn) |hit| hit.kind == kind else false;
-                platform.drawRoundedRect(x, act_y, 20, 20, 4, 0, cp.inactive_tab_hover_bg, if (pressed) 255 else 235);
-            }
-            const ic = if (self.hovered_sidebar_action == kind) cp.text_primary else cp.text_muted;
-            const cx = x + 10.0;
-            const cy = act_y + 10.0;
-            if (kind == .header_new_file) {
-                platform.drawLine(cx - 4, cy, cx + 4, cy, 1.2, true, ic, 230);
-                platform.drawLine(cx, cy - 4, cx, cy + 4, 1.2, true, ic, 230);
-            } else if (kind == .header_new_folder) {
-                platform.drawRoundedRect(cx - 5.5, cy - 3.5, 11, 8, 1.5, 1.1, ic, 225);
-                platform.drawLine(cx - 5.0, cy - 5.0, cx - 1.0, cy - 5.0, 1.2, true, ic, 225);
-            } else if (kind == .header_refresh) {
-                const points = [_][2]f32{ .{ 4.5, 0.5 }, .{ 3.2, 3.6 }, .{ 0, 4.8 }, .{ -3.4, 3.4 }, .{ -4.8, 0 }, .{ -3.4, -3.4 }, .{ 0, -4.8 }, .{ 3.4, -3.4 }, .{ 4.5, -1.7 } };
-                for (points[0 .. points.len - 1], points[1..]) |a, b| {
-                    platform.drawLine(cx + a[0], cy + a[1], cx + b[0], cy + b[1], 1.2, true, ic, 230);
-                }
-                platform.drawLine(cx + 4.5, cy - 1.7, cx + 4.5, cy - 5.2, 1.2, true, ic, 230);
-                platform.drawLine(cx + 4.5, cy - 1.7, cx + 1.0, cy - 1.7, 1.2, true, ic, 230);
-            } else {
-                platform.drawLine(cx - 3, cy - 3, cx + 3, cy + 3, 1.2, true, ic, 230);
-                platform.drawLine(cx - 3, cy + 3, cx + 3, cy - 3, 1.2, true, ic, 230);
-            }
-        }
-
-        if (self.workspace_index_initial and self.sidebar_inline_kind == .none) {
-            platform.drawTextUi(slide_x + 12, sr.y + 39, full_w - 24, 18, "Indexing files…", 0, cp.text_muted, 235);
-            return;
-        }
-
-        const active_doc = self.activeEditorDoc();
-        const active_path = if (active_doc) |d| d.path else null;
-
-        const row_h: f32 = 24;
-        const top_y = sr.y + 34;
-        const now_ms = platform.timeMs();
-        const inserting = (self.sidebar_inline_kind == .new_file or self.sidebar_inline_kind == .new_folder);
-
-        if (inserting) {
-            const ins_ry = top_y + @as(f32, @floatFromInt(self.sidebar_inline_insert_vis_idx)) * row_h - self.sidebar_scroll;
-            if (ins_ry + row_h >= sr.y + 28 and ins_ry <= sr.y + sr.height) {
-                self.renderSidebarInlineBox(slide_x, full_w, ins_ry, self.sidebar_inline_depth, self.sidebar_inline_kind == .new_folder, cp, sp);
-            }
-        }
-
-        const first_row: usize = @intFromFloat(@max(0, @floor(self.sidebar_scroll / row_h) - 1));
-        const first_vis = @min(self.tree.visible_indices.items.len, if (inserting and first_row > self.sidebar_inline_insert_vis_idx) first_row - 1 else first_row);
-        for (self.tree.visible_indices.items[first_vis..], first_vis..) |node_idx, vis_i| {
-            const shift_row: usize = if (inserting and vis_i >= self.sidebar_inline_insert_vis_idx) vis_i + 1 else vis_i;
-            const ry = top_y + @as(f32, @floatFromInt(shift_row)) * row_h - self.sidebar_scroll;
-            if (ry + row_h < sr.y + 28) continue;
-            if (ry > sr.y + sr.height) break;
-
-            const node = self.tree.nodes.items[node_idx];
-            if (self.sidebar_inline_kind == .rename and self.sidebar_inline_target_node == node_idx) {
-                self.renderSidebarInlineBox(slide_x, full_w, ry, node.depth, node.is_dir, cp, sp);
-                continue;
-            }
-
-            const is_active_doc = if (active_path) |ap| std.ascii.eqlIgnoreCase(ap, node.full_path) else false;
-            const is_selected = is_active_doc or (self.selected_sidebar_node == node_idx);
-            const is_row_hover = self.hovered_sidebar_row == vis_i;
-
-            if (is_selected) {
-                if (has_backdrop) {
-                    const sel_veil: u32 = if (cp.is_dark) 0xFFFFFF else 0x000000;
-                    platform.drawRoundedRect(slide_x + 6, ry + 1, full_w - 12, row_h - 2, 5, 0, sel_veil, if (cp.is_dark) 22 else 16);
-                } else {
-                    platform.drawRoundedRect(slide_x + 6, ry + 1, full_w - 12, row_h - 2, 5, 0, cp.active_tab_bg, 255);
-                }
-            } else if (is_row_hover) {
-                const ha: u8 = @intFromFloat(@round((if (has_backdrop) @as(f32, if (cp.is_dark) 16.0 else 11.0) else 205.0) * self.sidebar_hover_alpha));
-                if (ha > 2) {
-                    const hover_col = if (has_backdrop) (if (cp.is_dark) @as(u32, 0xFFFFFF) else 0x000000) else cp.inactive_tab_hover_bg;
-                    platform.drawRoundedRect(slide_x + 6, ry + 1, full_w - 12, row_h - 2, 5, 0, hover_col, ha);
-                }
-            }
-
-            const indent = 12.0 + @as(f32, @floatFromInt(node.depth)) * 14.0;
-            if (node.is_dir) {
-                const cx = slide_x + indent + 4;
-                const cy = ry + row_h * 0.5;
-                var open_t: f32 = if (node.expanded) 1.0 else 0.0;
-                if (self.last_toggled_dir_idx == node_idx and platform.c.sweep_animations_enabled()) {
-                    const el: f32 = @floatCast(@max(0.0, (now_ms - self.dir_expand_start_ms) / 140.0));
-                    if (el < 1.0) {
-                        const e = motion.easeOut(el);
-                        open_t = if (node.expanded) e else (1.0 - e);
-                    }
-                }
-                const ax = cx - 1.5 - 1.5 * open_t;
-                const ay = cy - 3.0 + 1.5 * open_t;
-                const bx = cx + 2.0 - 2.0 * open_t;
-                const by = cy + 2.0 * open_t;
-                const ccx = cx - 1.5 + 4.5 * open_t;
-                const ccy = cy + 3.0 - 4.5 * open_t;
-                platform.drawLine(ax, ay, bx, by, 1.2, true, cp.text_muted, 220);
-                platform.drawLine(bx, by, ccx, ccy, 1.2, true, cp.text_muted, 220);
-            }
-
-            const action_reserve: f32 = if (is_row_hover) (if (node.is_dir) 66.0 else 46.0) else 22.0;
-            const label_col = if (is_selected) cp.text_primary else if (node.is_dir) cp.text_primary else cp.text_muted;
-            platform.drawTextUi(slide_x + indent + 14, ry + 3, @max(full_w - indent - action_reserve, 20.0), row_h - 4, node.name, if (node.is_dir) 1 else 0, label_col, 255);
-
-            // Inline hover action icons on row right edge
-            if (is_row_hover) {
-                const rx_del = slide_x + full_w - 26.0;
-                const rx_ren = rx_del - 20.0;
-                const rx_new = rx_ren - 20.0;
-                const ay = ry + 3.0;
-
-                if (node.is_dir) {
-                    if (self.hovered_sidebar_action == .row_new_file) {
-                        platform.drawRoundedRect(rx_new, ay, 18, 18, 4, 0, cp.active_tab_bg, 235);
-                    }
-                    const ic3 = if (self.hovered_sidebar_action == .row_new_file) cp.text_primary else cp.text_muted;
-                    platform.drawLine(rx_new + 5, ay + 9, rx_new + 13, ay + 9, 1.1, true, ic3, 225);
-                    platform.drawLine(rx_new + 9, ay + 5, rx_new + 9, ay + 13, 1.1, true, ic3, 225);
-                }
-
-                if (self.hovered_sidebar_action == .row_rename) {
-                    platform.drawRoundedRect(rx_ren, ay, 18, 18, 4, 0, cp.active_tab_bg, 235);
-                }
-                const ic4 = if (self.hovered_sidebar_action == .row_rename) cp.text_primary else cp.text_muted;
-                platform.drawLine(rx_ren + 5, ay + 13, rx_ren + 12.5, ay + 5.5, 1.2, true, ic4, 225);
-                platform.drawLine(rx_ren + 5, ay + 13, rx_ren + 8, ay + 13, 1.1, true, ic4, 200);
-
-                if (self.hovered_sidebar_action == .row_delete) {
-                    platform.drawRoundedRect(rx_del, ay, 18, 18, 4, 0, cp.active_tab_bg, 235);
-                }
-                const ic5 = if (self.hovered_sidebar_action == .row_delete) cp.text_primary else cp.text_muted;
-                platform.drawLine(rx_del + 5.5, ay + 5.5, rx_del + 12.5, ay + 12.5, 1.1, true, ic5, 225);
-                platform.drawLine(rx_del + 12.5, ay + 5.5, rx_del + 5.5, ay + 12.5, 1.1, true, ic5, 225);
-            }
-        }
-
-        // Native-feel overlay scrollbar for sidebar
-        const sb_hover = self.scrollbars.hoverFor(.sidebar_v);
-        const sb_m = self.sidebarScrollMetrics(sb_hover);
-        scrollbar_mod.render(sb_m, .vertical, cp, sb_hover, self.scrollbars.isDragging(.sidebar_v), self.scrollbars.activity_t);
-    }
-
-    fn renderEditorPane(
-        self: *App,
-        pane: *const PaneSlot,
-        focused: bool,
-        multi: bool,
-        cp: theme.ChromePalette,
-        sp: theme.SyntaxPalette,
-        m: settings_mod.UiMetrics,
-    ) void {
-        const b = pane.bounds;
-        const pane_rad: f32 = if (m.pane_gap > 1) 6 else 0;
-        platform.drawRoundedRect(b.x, b.y, b.width, b.height, pane_rad, 0, cp.pane_bg, 255);
-
-        const doc = (if (pane.active_doc_id) |id| self.findDoc(id) else null) orelse self.activeEditorDoc() orelse return;
-        const header_h: f32 = if (multi) m.pane_header_height else 0;
-        if (multi) {
-            if (pane_rad > 0) {
-                platform.pushClip(b.x, b.y, b.width, header_h);
-                platform.drawRoundedRect(b.x, b.y, b.width, header_h + pane_rad, pane_rad, 0, cp.pane_header_bg, 255);
-                platform.popClip();
-            } else {
-                platform.drawRect(b.x, b.y, b.width, header_h, cp.pane_header_bg, 255);
-            }
-            platform.drawTextUi(b.x + 12, b.y + (header_h - 17) * 0.5, b.width - 40, 18, doc.display_name, if (focused) 1 else 0, if (focused) cp.text_primary else cp.text_muted, 240);
-            platform.drawLine(b.x, b.y + header_h - 0.5, b.x + b.width, b.y + header_h - 0.5, 1.0, false, cp.border, 120);
-        }
-
-        const content_y = b.y + header_h;
-        const content_h = @max(b.height - header_h, 0);
-        if (content_h <= 2) return;
-
-        platform.pushClip(b.x, content_y, b.width, content_h);
-        defer platform.popClip();
-
-        const total_lines = doc.table.lineCount();
-        const gutter_w = self.gutterWidth(doc);
-        const code_x = b.x + gutter_w + m.code_padding_left;
-
-        const first_vis_line: usize = @intFromFloat(@max(0.0, @floor(doc.scroll_y / self.ed_cell_h)));
-        const vis_rows: usize = @intFromFloat(@ceil(content_h / self.ed_cell_h) + 2);
-        const last_vis_line = @min(total_lines, first_vis_line + vis_rows);
-
-        const prim_lc = doc.table.offsetToLineCol(doc.cursors.primarySelection().head);
-
-        const highlight = self.settings.syntax_highlighting and doc.language != .plain and !doc.usesLargeFileMode();
-        const tracks_state = highlight and doc.language.tracksLineState();
-        if (tracks_state) doc.ensureSyntaxStateBefore(self.gpa, first_vis_line) catch {};
-
-        var num_buf: [16]u8 = undefined;
-        var max_vis_cols: usize = 0;
-        const diags = self.lsp.diagnosticsFor(doc);
-        const search_matches = doc.search.matches.items;
-
-        for (first_vis_line..last_vis_line) |line_idx| {
-            const ly = content_y + 4.0 + @as(f32, @floatFromInt(line_idx)) * self.ed_cell_h - doc.scroll_y;
-            const range = doc.table.lineRange(line_idx);
-            const line_len = range.end - range.start;
-            const draw_end = range.start + @min(line_len, 4096);
-            // Read at most one extra byte to see if the display limit splits a UTF-8 sequence.
-            const read_end = draw_end + @intFromBool(draw_end < range.end);
-            const bytes = doc.table.contiguousSlice(range.start, read_end) orelse blk: {
-                self.line_buf.resize(self.gpa, read_end - range.start) catch continue;
-                _ = doc.table.copyRange(range.start, read_end, self.line_buf.items);
-                break :blk self.line_buf.items;
-            };
-            var draw_len = draw_end - range.start;
-            if (read_end != draw_end) {
-                while (draw_len > 0 and bytes[draw_len] & 0xC0 == 0x80) draw_len -= 1;
-            }
-            const line_slice = bytes[0..draw_len];
-
-            // Active line highlight
-            if (self.settings.highlight_active_line and line_idx == prim_lc.line) {
-                platform.drawRect(b.x, ly, b.width, self.ed_cell_h, sp.active_line_bg, 255);
-            }
-
-            // Line number
-            if (self.settings.show_line_numbers) {
-                const num_str = std.fmt.bufPrint(&num_buf, "{d}", .{line_idx + 1}) catch "";
-                const num_x = b.x + gutter_w - m.gutter_padding * 0.5 - @as(f32, @floatFromInt(num_str.len)) * self.ed_cell_w;
-                const num_col = if (line_idx == prim_lc.line) sp.gutter_active_fg else sp.gutter_fg;
-                platform.drawTextCode(num_x, ly, gutter_w, self.ed_cell_h, num_str, 0, num_col, 255, false);
-            }
-
-            // Seek per visible row so a clipped line with many matches cannot stall paint.
-            const first_match = doc.search.firstMatchEndingAfter(range.start);
-            for (search_matches[first_match..], first_match..) |m_range, m_idx| {
-                if (m_range.start >= range.start + line_slice.len) break;
-                const hs_b = @min(@max(m_range.start, range.start) - range.start, line_slice.len);
-                const he_b = @min(@min(m_range.end, range.end) - range.start, line_slice.len);
-                const hs = visual_col.visualColAtByte(line_slice, hs_b, doc.tab_size);
-                const he = visual_col.visualColAtByte(line_slice, he_b, doc.tab_size);
-                if (he > hs) {
-                    const hx = code_x + @as(f32, @floatFromInt(hs)) * self.ed_cell_w - doc.scroll_x;
-                    const hw = @as(f32, @floatFromInt(he - hs)) * self.ed_cell_w;
-                    const is_cur = doc.search.active_match == m_idx;
-                    platform.drawRoundedRect(hx, ly, hw, self.ed_cell_h, 3, 0, if (is_cur) sp.search_active_bg else sp.search_match_bg, 230);
-                }
-            }
-
-            // Selection highlights on this line
-            for (doc.cursors.items.items) |sel| {
-                if (sel.isEmpty()) continue;
-                const s = sel.start();
-                const e = sel.end();
-                if (e <= range.start or s > range.end_with_eol) continue;
-                const b_s = if (s <= range.start) 0 else @min(s - range.start, line_slice.len);
-                const b_e = if (e >= range.end) line_slice.len else @min(e - range.start, line_slice.len);
-                const vis_s = visual_col.visualColAtByte(line_slice, b_s, doc.tab_size);
-                const vis_e = visual_col.visualColAtByte(line_slice, b_e, doc.tab_size) + @intFromBool(e > range.end);
-                if (vis_e > vis_s) {
-                    const sx = code_x + @as(f32, @floatFromInt(vis_s)) * self.ed_cell_w - doc.scroll_x;
-                    const sw = @as(f32, @floatFromInt(vis_e - vis_s)) * self.ed_cell_w;
-                    platform.drawRect(sx, ly, sw, self.ed_cell_h, sp.selection_bg, 255);
-                }
-            }
-
-            // Diagnostics squiggles & gutter dot on this line
-            intellisense_ui.drawLineDiagnostics(
-                diags,
-                range.start,
-                range.end,
-                line_slice,
-                doc.tab_size,
-                b.x,
-                code_x,
-                doc.scroll_x,
-                ly,
-                self.ed_cell_w,
-                self.ed_cell_h,
-                b.x + b.width,
-                cp,
-            );
-
-            if (line_slice.len != 0 or (tracks_state and doc.syntax_cache.dirty_from == line_idx)) {
-                const plain_run = [1]syntax.Token{.{ .start = 0, .len = @intCast(line_slice.len), .kind = .plain }};
-                var runs: []const syntax.Token = &plain_run;
-                if (highlight and (!tracks_state or doc.syntax_cache.dirty_from >= line_idx)) {
-                    const st_before = if (tracks_state) doc.syntax_cache.stateBeforeLine(line_idx) else .normal;
-                    if (syntax.tokenizeLine(self.gpa, doc.language, line_slice, st_before, &self.tokens_buf)) |st_after| {
-                        runs = self.tokens_buf.items;
-                        if (tracks_state and doc.syntax_cache.dirty_from == line_idx and draw_len == line_len) {
-                            doc.syntax_cache.recordEndState(self.gpa, line_idx, st_after) catch {};
-                        }
-                    } else |_| {}
-                    // A clipped or failed token pass cannot establish the next line's state.
-                    if (tracks_state and doc.syntax_cache.dirty_from == line_idx) {
-                        doc.ensureSyntaxStateBefore(self.gpa, line_idx + 1) catch {};
-                    }
-                }
-
-                var col_cursor: usize = 0;
-                for (runs) |tok| {
-                    const tok_slice = line_slice[tok.start .. tok.start + tok.len];
-                    const tok_vis_w = visual_col.visualSpanWidth(tok_slice, col_cursor, doc.tab_size);
-                    const tx = code_x + @as(f32, @floatFromInt(col_cursor)) * self.ed_cell_w - doc.scroll_x;
-                    const tw = @as(f32, @floatFromInt(tok_vis_w)) * self.ed_cell_w + 8.0;
-                    if (tx + tw >= code_x and tx < b.x + b.width) {
-                        var has_ink = false;
-                        for (tok_slice) |ch| {
-                            if (ch != ' ' and ch != '\t') {
-                                has_ink = true;
-                                break;
-                            }
-                        }
-                        if (has_ink) {
-                            const draw_slice = visual_col.expandTabs(self.gpa, tok_slice, col_cursor, doc.tab_size, &self.tab_expand_buf) catch tok_slice;
-                            const t_col = sp.colorForToken(tok.kind);
-                            platform.drawTextCode(tx, ly, tw, self.ed_cell_h, draw_slice, 0, t_col, 255, false);
-                        }
-                    }
-                    col_cursor += tok_vis_w;
-                }
-                max_vis_cols = @max(max_vis_cols, col_cursor);
-            }
-
-            // Draw carets from the same visible line data as the text, with no input lag.
-            if (focused and self.cursor_visible) {
-                for (doc.cursors.items.items) |sel| {
-                    if (sel.head >= range.start and (sel.head <= range.end or sel.head < range.end_with_eol)) {
-                        const col_bytes = @min(sel.head - range.start, line_slice.len);
-                        const visual_c = visual_col.visualColAtByte(line_slice, col_bytes, doc.tab_size);
-                        const cx = code_x + @as(f32, @floatFromInt(visual_c)) * self.ed_cell_w - doc.scroll_x;
-                        platform.drawRoundedRect(cx, ly + 1, 2.0, self.ed_cell_h - 2, 1.0, 0, sp.cursor, 255);
-                    }
-                }
-            }
-        }
-
-        const vis_w = @as(f32, @floatFromInt(max_vis_cols)) * self.ed_cell_w;
-        if (first_vis_line == 0 and last_vis_line == total_lines) {
-            doc.max_line_w = vis_w;
-        } else if (vis_w > doc.max_line_w) {
-            doc.max_line_w = vis_w;
-        }
-
-        // Native-feel vertical & horizontal overlay scrollbars
-        const v_t = scrollbar_mod.Target{ .editor_v = pane.id };
-        const h_t = scrollbar_mod.Target{ .editor_h = pane.id };
-        const v_hover = self.scrollbars.hoverFor(v_t);
-        const h_hover = self.scrollbars.hoverFor(h_t);
-        const vm = self.editorVMetrics(pane, doc, v_hover);
-        const hm = self.editorHMetrics(pane, doc, h_hover);
-        scrollbar_mod.render(vm, .vertical, cp, v_hover, self.scrollbars.isDragging(v_t), self.scrollbars.activity_t);
-        scrollbar_mod.render(hm, .horizontal, cp, h_hover, self.scrollbars.isDragging(h_t), self.scrollbars.activity_t);
-    }
-
-    fn renderTerminalPane(
-        self: *App,
-        pane: *const PaneSlot,
-        focused: bool,
-        _: bool,
-        cp: theme.ChromePalette,
-        m: settings_mod.UiMetrics,
-    ) void {
-        const tid = pane.terminal_id orelse return;
-        const term = self.findTerminal(tid) orelse return;
-        const b = pane.bounds;
-        const pane_rad: f32 = if (m.pane_gap > 1) 6 else 0;
-        platform.drawRoundedRect(b.x, b.y, b.width, b.height, pane_rad, 0, cp.pane_bg, 255);
-
-        const header_h = @min(terminal_header_h, b.height);
-        platform.pushClip(b.x, b.y, b.width, header_h);
-        platform.drawRoundedRect(b.x, b.y, b.width, header_h + pane_rad, pane_rad, 0, cp.pane_header_bg, 255);
-        const label_w = b.width - 74;
-        if (label_w > 0) {
-            platform.drawTextUi(b.x + terminal_pad_x, b.y + (header_h - 18) * 0.5, label_w, 18, term.profile.label(), 4, if (focused) cp.text_primary else cp.text_muted, 255);
-        }
-        inline for (.{ TerminalButton.profiles, TerminalButton.kill, TerminalButton.close }) |button| {
-            if (button.bounds(b)) |r| self.drawTerminalButton(pane.id, button, r, cp);
-        }
-        platform.popClip();
-        platform.drawLine(b.x, b.y + header_h - 0.5, b.x + b.width, b.y + header_h - 0.5, 1.0, false, cp.border, 120);
-
-        if (term.starting) {
-            const width = b.width - terminal_pad_x * 2;
-            if (width > 0 and b.height >= header_h + 18) {
-                platform.drawTextUi(b.x + terminal_pad_x, b.y + header_h + terminal_pad_y, width, 16, "Starting shell...", 4, cp.text_muted, 255);
-            }
-            return;
-        }
-
-        term.updateSnapshot(self.gpa) catch return;
-
-        const gx = b.x + terminal_pad_x;
-        const gy = b.y + header_h + terminal_pad_y;
-        platform.pushClip(b.x, b.y + header_h, b.width, @max(b.height - header_h, 0));
-        defer platform.popClip();
-
-        const cols: usize = term.grid.cols;
-        if (term.cells.items.len >= cols * term.grid.rows) {
-            for (0..term.grid.rows) |r| {
-                const ry = gy + @as(f32, @floatFromInt(r)) * self.term_cell_h;
-                const row_cells = term.cells.items[r * cols .. (r + 1) * cols];
-
-                // Merge contiguous non-default cell backgrounds on each row.
-                var bg_c: usize = 0;
-                while (bg_c < row_cells.len) {
-                    const bg_col = row_cells[bg_c].bg;
-                    if (bg_col == term.default_bg) {
-                        bg_c += 1;
-                        continue;
-                    }
-                    var bg_end = bg_c + 1;
-                    while (bg_end < row_cells.len and row_cells[bg_end].bg == bg_col) : (bg_end += 1) {}
-                    const bx = gx + @as(f32, @floatFromInt(bg_c)) * self.term_cell_w;
-                    const bw = @as(f32, @floatFromInt(bg_end - bg_c)) * self.term_cell_w;
-                    platform.drawRect(bx, ry, bw, self.term_cell_h, bg_col, 255);
-                    bg_c = bg_end;
-                }
-
-                // Batch contiguous same-style ASCII runs while preserving exact grid placement for wide/Unicode cells.
-                var c_idx: usize = 0;
-                while (c_idx < row_cells.len) {
-                    const cell = &row_cells[c_idx];
-                    if (cell.wide == 2 or cell.text_len == 0) {
-                        c_idx += 1;
-                        continue;
-                    }
-                    const cx = gx + @as(f32, @floatFromInt(c_idx)) * self.term_cell_w;
-                    const style_flags: u32 = (@as(u32, @intFromBool(cell.bold))) | (@as(u32, @intFromBool(cell.italic)) << 1);
-                    const cell_txt = term.cellText(cell);
-                    if (cell.wide == 1 or cell_txt.len != 1 or cell_txt[0] >= 0x80) {
-                        const w_cells: f32 = if (cell.wide == 1) 2.0 else 1.0;
-                        platform.drawTextCode(cx, ry, self.term_cell_w * w_cells + 4.0, self.term_cell_h, cell_txt, style_flags, cell.fg, 255, true);
-                        if (cell.underline or cell.hyperlink) {
-                            platform.drawLine(cx, ry + self.term_cell_h - 2, cx + self.term_cell_w * w_cells, ry + self.term_cell_h - 2, 1.0, false, cell.fg, 220);
-                        }
-                        c_idx += 1;
-                        continue;
-                    }
-
-                    self.line_buf.clearRetainingCapacity();
-                    var run_end = c_idx;
-                    while (run_end < row_cells.len) {
-                        const rc = &row_cells[run_end];
-                        if (rc.wide != 0 or rc.fg != cell.fg or rc.bold != cell.bold or rc.italic != cell.italic or
-                            rc.underline != cell.underline or rc.hyperlink != cell.hyperlink) break;
-                        if (rc.text_len == 0) {
-                            if (run_end + 1 < row_cells.len) {
-                                const nxt = &row_cells[run_end + 1];
-                                const nxt_txt = if (nxt.text_len > 0) term.cellText(nxt) else "";
-                                if (nxt.wide == 0 and nxt_txt.len == 1 and nxt_txt[0] < 0x80 and
-                                    nxt.hyperlink == cell.hyperlink and
-                                    nxt.fg == cell.fg and nxt.bold == cell.bold and nxt.italic == cell.italic and nxt.underline == cell.underline)
-                                {
-                                    self.line_buf.append(self.gpa, ' ') catch break;
-                                    run_end += 1;
-                                    continue;
-                                }
-                            }
-                            break;
-                        }
-                        const rt = term.cellText(rc);
-                        if (rt.len != 1 or rt[0] >= 0x80) break;
-                        self.line_buf.append(self.gpa, rt[0]) catch break;
-                        run_end += 1;
-                    }
-                    const run_cols = run_end - c_idx;
-                    if (self.line_buf.items.len > 0) {
-                        const run_w = self.term_cell_w * @as(f32, @floatFromInt(run_cols));
-                        platform.drawTextCode(cx, ry, run_w + 6.0, self.term_cell_h, self.line_buf.items, style_flags, cell.fg, 255, true);
-                        if (cell.underline or cell.hyperlink) {
-                            platform.drawLine(cx, ry + self.term_cell_h - 2, cx + run_w, ry + self.term_cell_h - 2, 1.0, false, cell.fg, 220);
-                        }
-                    }
-                    c_idx = @max(run_end, c_idx + 1);
-                }
-            }
-        }
-        if (self.terminal_link_hover) |hit| {
-            if (hit.pane_id == pane.id and hit.terminal_id == tid and hit.viewport_revision == term.viewport_revision) {
-                const range = hit.link.cells;
-                for (range.start / cols..(range.end - 1) / cols + 1) |row| {
-                    const first = range.start -| (row * cols);
-                    const last = @min(cols, range.end - row * cols);
-                    const y = gy + @as(f32, @floatFromInt(row + 1)) * self.term_cell_h - 2;
-                    platform.drawLine(gx + @as(f32, @floatFromInt(first)) * self.term_cell_w, y, gx + @as(f32, @floatFromInt(last)) * self.term_cell_w, y, 1, false, cp.accent, 255);
-                }
-            }
-        }
-
-        if (focused and term.cursor.visible and self.cursor_visible) {
-            const cx = gx + @as(f32, @floatFromInt(term.cursor.col)) * self.term_cell_w;
-            const cy = gy + @as(f32, @floatFromInt(term.cursor.row)) * self.term_cell_h;
-            if (term.cursor.style == 1) {
-                platform.drawRect(cx, cy, self.term_cell_w, self.term_cell_h, cp.accent, 140);
-            } else {
-                platform.drawRect(cx, cy + 1, 2.0, self.term_cell_h - 2, cp.accent, 255);
-            }
-        }
-    }
-
-    fn drawTerminalButton(self: *const App, pane_id: u32, button: TerminalButton, r: Rect, cp: theme.ChromePalette) void {
-        const hit = TerminalButtonHit{ .pane_id = pane_id, .button = button };
-        const hovered = std.meta.eql(self.terminal_hover, @as(?TerminalButtonHit, hit));
-        const pressed = std.meta.eql(self.terminal_press, @as(?TerminalButtonHit, hit));
-        if (hovered) {
-            platform.drawRoundedRect(r.x, r.y, r.width, r.height, 3, 0, cp.text_primary, if (pressed) 43 else 24);
-        }
-        const cx = r.x + r.width * 0.5;
-        const cy = r.y + r.height * 0.5;
-        const color = if (hovered) cp.text_primary else cp.text_muted;
-        switch (button) {
-            .profiles => {
-                platform.drawLine(cx - 3, cy - 1.5, cx, cy + 1.5, 1.2, true, color, 255);
-                platform.drawLine(cx, cy + 1.5, cx + 3, cy - 1.5, 1.2, true, color, 255);
-            },
-            .kill => {
-                platform.drawLine(cx - 4.0, cy - 2.5, cx + 4.0, cy - 2.5, 1.1, true, color, 255);
-                platform.drawRoundedRect(cx - 3.0, cy - 1.5, 6.0, 6.0, 1.2, 1.1, color, 255);
-                platform.drawLine(cx - 1.2, cy - 4.0, cx + 1.2, cy - 4.0, 1.1, true, color, 255);
-            },
-            .close => {
-                platform.drawLine(cx - 3, cy - 3, cx + 3, cy + 3, 1.2, true, color, 255);
-                platform.drawLine(cx - 3, cy + 3, cx + 3, cy - 3, 1.2, true, color, 255);
-            },
-        }
-    }
-
     fn dismissTabPath(self: *App) void {
         if (self.tab_bar.dismissPath()) platform.c.sweep_window_invalidate();
-    }
-
-    fn renderPointerTooltip(self: *const App, cp: theme.ChromePalette) void {
-        if (self.context_menu.is_open or self.active_dialog != .none) return;
-        if (self.terminal_link_hover) |hit| {
-            const term = self.findTerminal(hit.terminal_id) orelse return;
-            if (self.terminal_link_press != null or hit.viewport_revision != term.viewport_revision) return;
-            if (self.panes.zoomed_pane_id) |zoomed| {
-                if (zoomed != hit.pane_id) return;
-            }
-            const pane = self.panes.findLeaf(hit.pane_id) orelse return;
-            const col = hit.link.cells.start % term.snapshot_cols;
-            const row = hit.link.cells.start / term.snapshot_cols;
-            self.drawPointerTooltip(.{
-                .x = pane.bounds.x + terminal_pad_x + @as(f32, @floatFromInt(col)) * self.term_cell_w,
-                .y = pane.bounds.y + terminal_header_h + terminal_pad_y + @as(f32, @floatFromInt(row)) * self.term_cell_h,
-                .width = self.term_cell_w,
-                .height = self.term_cell_h,
-            }, self.terminal_link_uri[0..hit.link.uri_len], "", cp, 520);
-        } else if (self.terminal_hover) |hit| {
-            if (self.terminal_press != null) return;
-            const pane = self.panes.findLeaf(hit.pane_id) orelse return;
-            if (pane.kind != .terminal) return;
-            const btn = hit.button.bounds(pane.bounds) orelse return;
-            const info = hit.button.tooltip();
-            self.drawPointerTooltip(btn, info.label, info.shortcut, cp, 520);
-        } else if (self.hovered_sidebar_action) |kind| {
-            if (self.pressed_sidebar_btn != null) return;
-            const label = switch (kind) {
-                .header_refresh => "Refresh File Tree",
-                .header_close_folder => "Close Folder",
-                else => return,
-            };
-            const sidebar = self.sidebarRect();
-            const i = std.mem.indexOfScalar(SidebarActionKind, &sidebar_header_actions, kind).?;
-            self.drawPointerTooltip(.{ .x = sidebarHeaderActionX(sidebar.width, @intCast(i)), .y = sidebar.y + 6, .width = 20, .height = 20 }, label, "", cp, 520);
-        } else if (platform.c.sweep_window_is_active()) {
-            if (self.tab_bar.pathTooltip(self.docs.items)) |tip| {
-                self.drawPointerTooltip(.{ .x = tip.x, .y = 0, .width = self.tab_bar.width, .height = self.tab_bar.height }, tip.path, "", cp, self.client_w);
-            }
-        }
-    }
-
-    fn drawPointerTooltip(self: *const App, btn: Rect, label: []const u8, shortcut: []const u8, cp: theme.ChromePalette, width_limit: f32) void {
-        const sc_w: f32 = if (shortcut.len > 0) platform.measureTextUi(shortcut, 4) + 10.0 else 0.0;
-        const gap: f32 = if (sc_w > 0) 8.0 else 0.0;
-        const max_label_w = @max(0, @min(width_limit, self.client_w - 24 - sc_w - gap));
-        const label_w = @min(max_label_w, platform.measureTextUi(label, 4));
-        const w = label_w + gap + sc_w + 16.0;
-        const h: f32 = 24.0;
-        const m = self.settings.metrics();
-        const x = std.math.clamp(btn.x + btn.width * 0.5 - w * 0.5, 4.0, @max(4.0, self.client_w - w - 4.0));
-        const above_y = btn.y - h - 5.0;
-        const y = if (above_y >= m.titlebar_height + 2.0) above_y else btn.y + btn.height + 5.0;
-
-        const bg = theme.mix(cp.pane_bg, cp.text_primary, 0.05);
-        const border = theme.mix(bg, cp.text_primary, 0.18);
-        platform.drawRoundedRect(x - 2.0, y - 1.0, w + 4.0, h + 4.0, 7.0, 0, 0x000000, 38);
-        platform.drawRoundedRect(x, y, w, h, 5.0, 0, bg, 255);
-        platform.drawRoundedRect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 4.5, 1.0, border, 255);
-
-        platform.drawTextUi(x + 8.0, y + 4.0, label_w + 2.0, 16.0, label, 4, cp.text_primary, 245);
-        if (sc_w > 0) {
-            const sx = x + 8.0 + label_w + gap;
-            platform.drawRoundedRect(sx, y + 4.0, sc_w, 16.0, 3.5, 0, theme.mix(bg, cp.text_primary, 0.10), 255);
-            platform.drawTextUi(sx + 5.0, y + 4.0, sc_w - 8.0, 16.0, shortcut, 4, cp.text_muted, 240);
-        }
     }
 
     fn hitTerminalButton(self: *const App, x: f32, y: f32) ?TerminalButtonHit {
@@ -5768,7 +4925,7 @@ pub const App = struct {
         if (y < m.titlebar_height + 32.0) {
             if (y < m.titlebar_height + 6.0 or y >= m.titlebar_height + 26.0) return null;
             for (sidebar_header_actions, 0..) |kind, i| {
-                const hx = sidebarHeaderActionX(sb_w, @intCast(i));
+                const hx = render_sidebar.headerActionX(sb_w, @intCast(i));
                 if (x >= hx and x < hx + 20.0) return .{ .kind = kind };
             }
             return null;
@@ -6940,7 +6097,7 @@ pub const App = struct {
     }
 };
 
-fn baseName(path: []const u8) []const u8 {
+pub fn baseName(path: []const u8) []const u8 {
     var i = path.len;
     while (i > 0) : (i -= 1) {
         if (path[i - 1] == '/' or path[i - 1] == '\\') return path[i..];
@@ -6948,7 +6105,7 @@ fn baseName(path: []const u8) []const u8 {
     return path;
 }
 
-fn digitCount(n_in: usize) usize {
+pub fn digitCount(n_in: usize) usize {
     var n = n_in;
     var count: usize = 1;
     while (n >= 10) : (n /= 10) count += 1;
