@@ -590,6 +590,13 @@ bool createDialogControls() {
         }
 
         refreshSettingsVisibility();
+    } else if (state.kind == SWEEP_DIALOG_WORKSPACE_TRUST) {
+        complete = makeButton(idClose, L"Keep Restricted") && makeButton(idTrustFolder, L"Trust Folder") &&
+            makeLabel(idTrustExplanation, L"Trust enables language servers (LSP) and project tools like formatters. "
+                                          L"Only trust folders from sources you know.") &&
+            makeLabel(idTrustHint, L"You can still browse and edit files without trust.");
+        HWND path = complete ? makeEdit(idTrustPath, state.description, nullptr) : nullptr;
+        complete = path && SendMessageW(path, EM_SETREADONLY, TRUE, 0);
     } else if (state.kind == SWEEP_DIALOG_CONFIRM_CLOSE) {
         if (wcsstr(state.title, L"Delete") != nullptr) {
             complete = makeButton(idSaveClose, L"Delete") && makeButton(idClose, L"Cancel");
@@ -612,7 +619,7 @@ void refreshDialogControlMetrics() {
         const int id = GetDlgCtrlID(ctrl);
         HFONT font = state.font;
         if (id == idTitle) font = state.boldFont;
-        else if (id == idMatchBadge || id == idShellHint || id == idShellStatus) font = state.smallFont;
+        else if (id == idMatchBadge || id == idShellHint || id == idShellStatus || id == idTrustHint) font = state.smallFont;
         SendMessageW(ctrl, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
         if (id == idList) {
             clampListScroll(ctrl);
@@ -723,6 +730,12 @@ void layoutDialogControls() {
         place(idShellArgs, fieldX, px(305), right - fieldX - px(6), px(25));
         place(idShellAdd, right - px(108), px(348), px(108), px(30));
         place(idShellStatus, px(24), px(355), right - px(148), px(22));
+    } else if (state.kind == SWEEP_DIALOG_WORKSPACE_TRUST) {
+        place(idTrustExplanation, px(24), px(62), w - px(48), px(42));
+        place(idTrustPath, px(30), px(116), w - px(60), px(22));
+        place(idTrustHint, px(24), px(152), w - px(48), px(20));
+        place(idClose, w - px(268), h - px(50), px(126), px(32));
+        place(idTrustFolder, w - px(134), h - px(50), px(110), px(32));
     } else if (state.kind == SWEEP_DIALOG_CONFIRM_CLOSE) {
         if (GetDlgItem(state.window, idDiscardClose)) {
             place(idSaveClose, w - px(294), h - px(48), px(86), px(32));

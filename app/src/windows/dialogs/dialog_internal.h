@@ -18,6 +18,10 @@ constexpr int idReplaceOne = 110;
 constexpr int idReplaceAll = 111;
 constexpr int idCaseToggle = 112;
 constexpr int idMatchBadge = 113;
+constexpr int idTrustFolder = 114;
+constexpr int idTrustPath = 115;
+constexpr int idTrustExplanation = 116;
+constexpr int idTrustHint = 117;
 
 constexpr int idPageEditor = 130;
 constexpr int idPageTerminal = 132;
@@ -98,7 +102,7 @@ struct DialogState {
     uint32_t kind = 0;
     uint32_t selected = 0;
     wchar_t title[128] = {};
-    wchar_t description[512] = {};
+    wchar_t description[SWEEP_WORKSPACE_TRUST_PATH_BYTES] = {};
     wchar_t initialQuery[512] = {};
     wchar_t replaceText[512] = {};
     SweepChromePalette palette = {};

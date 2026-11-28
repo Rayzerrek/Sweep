@@ -28,7 +28,10 @@ pub const Store = struct {
     }
 
     pub fn load(gpa: Allocator) !Store {
-        comptime std.debug.assert(max_bytes == platform.c.SWEEP_WORKSPACE_TRUST_MAX_BYTES);
+        comptime {
+            std.debug.assert(max_bytes == platform.c.SWEEP_WORKSPACE_TRUST_MAX_BYTES);
+            std.debug.assert(max_path_bytes == platform.c.SWEEP_WORKSPACE_TRUST_PATH_BYTES);
+        }
         var ptr: [*c]u8 = null;
         var len: usize = 0;
         switch (platform.c.sweep_read_workspace_trust(&ptr, &len)) {

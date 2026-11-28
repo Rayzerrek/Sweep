@@ -124,6 +124,7 @@ const ActiveDialog = enum {
     find_replace,
     settings,
     confirm_close,
+    workspace_trust,
     sidebar_rename,
     sidebar_confirm_delete,
 };
@@ -223,6 +224,7 @@ pub const App = struct {
     context_menu: context_menu_mod.ContextMenu = .{},
     lsp: lsp_mod.Manager = .{},
     trust: workspace_trust.Store = .{},
+    trust_prompt_pending: bool = false,
     completion_wake: ?CompletionWake = null,
     lsp_warm_deadline: ?i64 = null,
     doc_sync_deadline: ?i64 = null,
@@ -410,6 +412,7 @@ pub const App = struct {
             .await_startup_state = if (load_in_background) onAwaitStartupState else null,
             .workspace_index_wake = onWorkspaceIndexWake,
             .workspace_changed = onWorkspaceChanged,
+            .workspace_trust_prompt = onWorkspaceTrustPrompt,
             .system_theme_changed = onSystemThemeChanged,
         };
 
@@ -478,7 +481,7 @@ pub const App = struct {
             const path = platform.absolutePath(self.gpa, arg) catch continue;
             defer self.gpa.free(path);
             switch (platform.c.sweep_path_kind(path.ptr, path.len)) {
-                platform.c.SWEEP_PATH_DIRECTORY => try self.openFolder(path),
+                platform.c.SWEEP_PATH_DIRECTORY => try self.openFolder(path, .explicit),
                 platform.c.SWEEP_PATH_FILE => try self.openFile(path),
                 else => {},
             }
@@ -492,7 +495,7 @@ pub const App = struct {
         const state = saved.value;
         if (restore_workspace) {
             if (state.folder) |folder| {
-                if (platform.c.sweep_path_is_dir(folder.ptr, folder.len)) self.openFolder(folder) catch {};
+                if (platform.c.sweep_path_is_dir(folder.ptr, folder.len)) self.openFolder(folder, .restore) catch {};
             }
         }
 
@@ -905,9 +908,13 @@ pub const App = struct {
         }
     }
 
-    fn openFolder(self: *App, dir_path: []const u8) !void {
+    fn openFolder(self: *App, dir_path: []const u8, source: enum { explicit, restore }) !void {
         if (!self.initial_layout_pending) self.stopWorkspaceTools(null);
         try self.tree.setRoot(self.gpa, dir_path);
+        self.dismissWorkspaceTrustPrompt();
+        const prompt_was_pending = self.trust_prompt_pending;
+        self.trust_prompt_pending = source == .explicit;
+        defer if (!prompt_was_pending) self.queueWorkspaceTrustPrompt();
         self.cancelWorkspaceIndex();
         if (self.sidebar_inline_kind != .none) self.cancelSidebarInline();
         self.context_menu.close();
@@ -931,6 +938,8 @@ pub const App = struct {
 
     fn closeFolder(self: *App) void {
         if (self.tree.root_path == null) return;
+        self.trust_prompt_pending = false;
+        self.dismissWorkspaceTrustPrompt();
         _ = platform.c.sweep_window_watch_workspace(null, 0, null);
         self.cancelWorkspaceIndex();
         self.cancelSidebarInline();
@@ -2182,7 +2191,7 @@ pub const App = struct {
     fn openDialog(self: *App, dialog_kind: ActiveDialog, req: platform.c.SweepDialogRequest) void {
         self.prepareForModal(false);
         self.active_dialog = dialog_kind;
-        _ = platform.c.sweep_dialog_open(req);
+        if (platform.c.sweep_dialog_open(req) != 0) self.active_dialog = .none;
         platform.c.sweep_window_invalidate();
     }
 
@@ -3052,7 +3061,7 @@ pub const App = struct {
                 var buf: [4096]u8 = undefined;
                 var len: usize = 0;
                 if (platform.c.sweep_open_folder_dialog(&buf, buf.len, &len) and len > 0) {
-                    self.openFolder(buf[0..len]) catch {};
+                    self.openFolder(buf[0..len], .explicit) catch {};
                 }
             },
             .save_file => if (doc_opt) |d| {
@@ -3247,6 +3256,67 @@ pub const App = struct {
         platform.c.sweep_window_invalidate();
     }
 
+    fn queueWorkspaceTrustPrompt(self: *App) void {
+        if (!self.trust_prompt_pending or self.initial_layout_pending) return;
+        self.trust_prompt_pending = platform.c.sweep_window_post_workspace_trust_prompt();
+    }
+
+    fn dismissWorkspaceTrustPrompt(self: *App) void {
+        if (self.active_dialog != .workspace_trust) return;
+        self.active_dialog = .none;
+        platform.c.sweep_dialog_close();
+    }
+
+    fn onWorkspaceTrustPrompt(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *App = @ptrCast(@alignCast(ctx.?));
+        if (!self.trust_prompt_pending) return;
+        self.trust_prompt_pending = false;
+        if (self.active_dialog != .none) return;
+        const root = self.tree.root_path orelse return;
+        var scratch: workspace_trust.PathBuffer = undefined;
+        const folder = workspace_trust.effectiveFolder(root, null, &scratch) catch return;
+        self.trust.ensureLoaded(self.gpa);
+        if (self.trust.isTrusted(folder)) return;
+
+        self.openDialog(.workspace_trust, .{
+            .kind = platform.c.SWEEP_DIALOG_WORKSPACE_TRUST,
+            .selected = 0,
+            .title = platform.text("Trust this folder?"),
+            .description = platform.text(folder),
+            .initial_query = platform.text(""),
+            .replace_text = platform.text(""),
+            .items = null,
+            .item_count = 0,
+            .settings = self.makeUserSettingsStruct(),
+            .palette = self.currentChromeStruct(),
+            .find_replace_mode = false,
+            .find_case_sensitive = false,
+            .find_whole_word = false,
+            .match_current = 0,
+            .match_total = 0,
+        });
+    }
+
+    fn acceptWorkspaceTrust(self: *App, shown_folder: []const u8) void {
+        if (self.active_dialog != .workspace_trust) return;
+        self.active_dialog = .none;
+        // A directory link may have been redirected while the prompt was open.
+        const root = self.tree.root_path orelse return;
+        var scratch: workspace_trust.PathBuffer = undefined;
+        const folder = workspace_trust.effectiveFolder(root, null, &scratch) catch return;
+        if (!workspace_trust.sameFolder(shown_folder, folder)) return;
+        if (self.approveWorkspaceFolder(folder)) platform.c.sweep_window_invalidate();
+    }
+
+    fn approveWorkspaceFolder(self: *App, folder: []const u8) bool {
+        self.trust.approve(self.gpa, folder) catch {
+            self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Could Not Save Trust", "The folder remains restricted.");
+            return false;
+        };
+        self.lsp_focused_doc = null;
+        return true;
+    }
+
     fn workspaceTrustAction(self: *App, doc: ?*Document, approve: ?bool) void {
         const path = if (doc) |d| d.path else null;
         var scratch: workspace_trust.PathBuffer = undefined;
@@ -3257,11 +3327,7 @@ pub const App = struct {
         self.trust.ensureLoaded(self.gpa);
         if (approve) |allow| {
             if (allow) {
-                self.trust.approve(self.gpa, folder) catch {
-                    self.showToast(platform.c.SWEEP_NOTICE_ERROR, "Could Not Save Trust", "The folder remains restricted.");
-                    return;
-                };
-                self.lsp_focused_doc = null;
+                if (!self.approveWorkspaceFolder(folder)) return;
             } else {
                 self.stopWorkspaceTools(folder);
                 self.trust.revoke(self.gpa, folder) catch {
@@ -4705,6 +4771,7 @@ pub const App = struct {
         } else if (self.restore_session and self.session_lock == null) {
             self.showToast(platform.c.SWEEP_NOTICE_WARNING, "Session recovery unavailable", "Only one Sweep window can own the session store at a time.");
         }
+        self.queueWorkspaceTrustPrompt();
     }
 
     fn onPaint(ctx: ?*anyopaque) callconv(.c) void {
@@ -6419,7 +6486,7 @@ pub const App = struct {
         if (path_utf8 == null or len == 0) return;
         const p = path_utf8[0..len];
         if (platform.c.sweep_path_is_dir(p.ptr, p.len)) {
-            self.openFolder(p) catch {};
+            self.openFolder(p, .explicit) catch {};
         } else {
             self.openFile(p) catch {};
         }
@@ -6623,6 +6690,7 @@ pub const App = struct {
         const t2 = if (text2_ptr != null and len2 > 0) text2_ptr[0..len2] else "";
 
         switch (ev) {
+            platform.c.SWEEP_DIALOG_EV_TRUST_FOLDER => self.acceptWorkspaceTrust(t1),
             platform.c.SWEEP_DIALOG_EV_CANCEL => {
                 if (self.active_dialog == .find_replace) {
                     if (self.activeEditorDoc()) |d| d.search.clear();

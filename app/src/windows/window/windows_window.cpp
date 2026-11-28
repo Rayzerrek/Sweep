@@ -59,6 +59,7 @@ constexpr UINT kLspOutputMessage = WM_APP + 3;
 constexpr UINT kFormatterDoneMessage = WM_APP + 4;
 constexpr UINT kWorkspaceChangedMessage = WM_APP + 6;
 constexpr UINT kWorkspaceIndexDoneMessage = WM_APP + 7;
+constexpr UINT kWorkspaceTrustPromptMessage = WM_APP + 8;
 constexpr UINT_PTR kWorkspaceIndexTimerId = 8;
 
 HWND mainHwnd = nullptr;
@@ -917,6 +918,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case kFormatterDoneMessage:
         if (gCallbacks.formatter_done) gCallbacks.formatter_done(gCallbacks.context, reinterpret_cast<void*>(lp));
         return 0;
+    case kWorkspaceTrustPromptMessage:
+        if (gCallbacks.workspace_trust_prompt) gCallbacks.workspace_trust_prompt(gCallbacks.context);
+        return 0;
     case WM_TIMER:
         if (wp == kGraphicsStartupTimerId) {
             if (gRenderer.finishStartup(hwnd)) {
@@ -1168,6 +1172,10 @@ extern "C" void sweep_window_request_animation_frame(void) {
 
 extern "C" void sweep_window_close(void) {
     if (mainHwnd) PostMessageW(mainHwnd, WM_CLOSE, 0, 0);
+}
+
+extern "C" bool sweep_window_post_workspace_trust_prompt(void) {
+    return mainHwnd && PostMessageW(mainHwnd, kWorkspaceTrustPromptMessage, 0, 0);
 }
 
 extern "C" void sweep_window_set_title(const uint8_t* utf8, size_t len) {

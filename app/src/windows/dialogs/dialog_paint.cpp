@@ -242,6 +242,19 @@ void paintDialogBackground(HDC dc, RECT client) {
         return;
     }
 
+    if (state.kind == SWEEP_DIALOG_WORKSPACE_TRUST) {
+        RECT titleRc = { px(24), px(20), client.right - px(24), px(50) };
+        HGDIOBJ old = SelectObject(dc, state.headingFont);
+        SetTextColor(dc, ink);
+        DrawTextW(dc, state.title, -1, &titleRc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        SelectObject(dc, old);
+
+        drawEditFrame(dc, idTrustPath);
+        const int footer = client.bottom - px(64);
+        fillSolid(dc, { px(24), footer, client.right - px(24), footer + 1 }, border);
+        return;
+    }
+
     if (state.kind == SWEEP_DIALOG_CONFIRM_CLOSE) {
         RECT titleRc = { px(24), px(20), client.right - px(24), px(50) };
         HGDIOBJ old = SelectObject(dc, state.headingFont);
@@ -528,7 +541,7 @@ static void drawButtonItem(const DRAWITEMSTRUCT& dis) {
     const COLORREF border = focused ? focusBorder() : toColorRef(state.palette.border);
     FillRect(dis.hDC, &dis.rcItem, state.bgBrush);
 
-    const bool primary = id == idSaveClose || id == idFindNext || id == idShellAdd ||
+    const bool primary = id == idSaveClose || id == idTrustFolder || id == idFindNext || id == idShellAdd ||
         (id == idClose && state.kind == SWEEP_DIALOG_SETTINGS);
     const bool pageTab = id == idPageEditor || id == idPageTerminal;
     bool isToggleOn = false;
@@ -547,7 +560,7 @@ static void drawButtonItem(const DRAWITEMSTRUCT& dis) {
     wchar_t text[128] = {};
     if (id != idCaseToggle) GetWindowTextW(dis.hwndItem, text, ARRAYSIZE(text));
     SetBkMode(dis.hDC, TRANSPARENT);
-    const bool emphasized = state.kind != SWEEP_DIALOG_SETTINGS && (primary || isToggleOn);
+    const bool emphasized = state.boldFont && state.kind != SWEEP_DIALOG_SETTINGS && (primary || isToggleOn);
     HGDIOBJ old = SelectObject(dis.hDC, emphasized ? state.boldFont : state.font);
     SetTextColor(dis.hDC, ink);
     RECT tRc = dis.rcItem;

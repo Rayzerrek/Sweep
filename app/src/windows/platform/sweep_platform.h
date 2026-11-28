@@ -65,7 +65,8 @@ typedef enum {
     SWEEP_DIALOG_QUICK_INPUT = 3,
     SWEEP_DIALOG_FIND_REPLACE = 4,
     SWEEP_DIALOG_SETTINGS = 6,
-    SWEEP_DIALOG_CONFIRM_CLOSE = 7
+    SWEEP_DIALOG_CONFIRM_CLOSE = 7,
+    SWEEP_DIALOG_WORKSPACE_TRUST = 8
 } SweepDialogKind;
 
 typedef enum {
@@ -80,14 +81,15 @@ typedef enum {
     SWEEP_DIALOG_EV_FIND_OPTIONS = 9,
     SWEEP_DIALOG_EV_SAVE_CLOSE = 10,
     SWEEP_DIALOG_EV_DISCARD_CLOSE = 11,
-    SWEEP_DIALOG_EV_FIND_SELECT_ALL = 12
+    SWEEP_DIALOG_EV_FIND_SELECT_ALL = 12,
+    SWEEP_DIALOG_EV_TRUST_FOLDER = 13
 } SweepDialogEvent;
 
 typedef struct {
     uint32_t kind;
     uint32_t selected;
     SweepText title;
-    SweepText description;
+    SweepText description; // Canonical folder path for SWEEP_DIALOG_WORKSPACE_TRUST.
     SweepText initial_query;
     SweepText replace_text;
     const SweepDialogItem* items;
@@ -154,6 +156,7 @@ typedef struct {
     void (*workspace_index_wake)(void* ctx);
     // Called when the watcher arms, batches a change, or fails to arm (rescan = false).
     void (*workspace_changed)(void* ctx, bool rescan);
+    void (*workspace_trust_prompt)(void* ctx);
     // Called on the window thread when Windows theme or accent color changes.
     void (*system_theme_changed)(void* ctx);
 } SweepWindowCallbacks;
@@ -169,6 +172,7 @@ int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test);
 void sweep_window_invalidate(void);
 void sweep_window_request_animation_frame(void);
 void sweep_window_close(void);
+bool sweep_window_post_workspace_trust_prompt(void);
 void sweep_window_set_title(const uint8_t* utf8, size_t len);
 void sweep_window_set_chrome_palette(SweepChromePalette palette);
 void sweep_window_set_fonts(const uint8_t* family_utf8, size_t len, float editor_size, float terminal_size, float* out_ed_w, float* out_ed_h, float* out_term_w, float* out_term_h);
@@ -252,6 +256,7 @@ void sweep_remove_recovery(const uint8_t* key);
 void sweep_prune_recovery(const uint8_t* keys, size_t count);
 // Per-user external tool approvals, independent of workspace files and Lua configuration.
 #define SWEEP_WORKSPACE_TRUST_MAX_BYTES (1024 * 1024)
+#define SWEEP_WORKSPACE_TRUST_PATH_BYTES 4096
 int sweep_read_workspace_trust(uint8_t** out_bytes, size_t* out_len);
 bool sweep_write_workspace_trust(const uint8_t* bytes, size_t len);
 // Final path: 1 if resolved, 2 if the file leaf truly does not exist, 0 otherwise.
