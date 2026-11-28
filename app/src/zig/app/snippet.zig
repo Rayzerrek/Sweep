@@ -91,6 +91,42 @@ const Parser = struct {
         return i;
     }
 
+    const Snapshot = struct {
+        len: usize,
+        best_tabstop: ?Tabstop,
+        has_zero: bool,
+        zero_start: usize,
+        zero_end: usize,
+    };
+
+    fn save(self: *const Parser) Snapshot {
+        return .{
+            .len = self.out.items.len,
+            .best_tabstop = self.best_tabstop,
+            .has_zero = self.has_zero,
+            .zero_start = self.zero_start,
+            .zero_end = self.zero_end,
+        };
+    }
+
+    fn restore(self: *Parser, snap: Snapshot) void {
+        self.out.items.len = snap.len;
+        self.best_tabstop = snap.best_tabstop;
+        self.has_zero = snap.has_zero;
+        self.zero_start = snap.zero_start;
+        self.zero_end = snap.zero_end;
+    }
+
+    fn parseBracedBody(self: *Parser, body: []const u8, depth: u8) error{OutOfMemory}!?usize {
+        const snap = self.save();
+        const consumed = try self.parseSegment(body, true, depth);
+        if (consumed >= body.len or body[consumed] != '}') {
+            self.restore(snap);
+            return null;
+        }
+        return consumed + 1;
+    }
+
     fn tryBraceExpr(self: *Parser, rest: []const u8, depth: u8) error{OutOfMemory}!?usize {
         if (rest.len == 0) return null;
         if (std.ascii.isDigit(rest[0])) {
@@ -103,23 +139,10 @@ const Parser = struct {
                 return j + 1;
             }
             if (j < rest.len and rest[j] == ':') {
-                const saved_len = self.out.items.len;
-                const saved_best = self.best_tabstop;
-                const saved_has_zero = self.has_zero;
-                const saved_zs = self.zero_start;
-                const saved_ze = self.zero_end;
-                const body_consumed = try self.parseSegment(rest[j + 1 ..], true, depth);
-                const end_idx = j + 1 + body_consumed;
-                if (end_idx >= rest.len or rest[end_idx] != '}') {
-                    self.out.items.len = saved_len;
-                    self.best_tabstop = saved_best;
-                    self.has_zero = saved_has_zero;
-                    self.zero_start = saved_zs;
-                    self.zero_end = saved_ze;
-                    return null;
-                }
-                self.recordTabstop(num, saved_len, self.out.items.len);
-                return end_idx + 1;
+                const start = self.out.items.len;
+                const consumed = try self.parseBracedBody(rest[j + 1 ..], depth) orelse return null;
+                self.recordTabstop(num, start, self.out.items.len);
+                return j + 1 + consumed;
             }
             if (j < rest.len and rest[j] == '|') {
                 if (findClosingChoice(rest[j + 1 ..])) |end_rel| {
@@ -137,22 +160,8 @@ const Parser = struct {
             while (j < rest.len and isVarChar(rest[j])) : (j += 1) {}
             if (j < rest.len and rest[j] == '}') return j + 1;
             if (j < rest.len and rest[j] == ':') {
-                const saved_len = self.out.items.len;
-                const saved_best = self.best_tabstop;
-                const saved_has_zero = self.has_zero;
-                const saved_zs = self.zero_start;
-                const saved_ze = self.zero_end;
-                const body_consumed = try self.parseSegment(rest[j + 1 ..], true, depth);
-                const end_idx = j + 1 + body_consumed;
-                if (end_idx >= rest.len or rest[end_idx] != '}') {
-                    self.out.items.len = saved_len;
-                    self.best_tabstop = saved_best;
-                    self.has_zero = saved_has_zero;
-                    self.zero_start = saved_zs;
-                    self.zero_end = saved_ze;
-                    return null;
-                }
-                return end_idx + 1;
+                const consumed = try self.parseBracedBody(rest[j + 1 ..], depth) orelse return null;
+                return j + 1 + consumed;
             }
         }
         return null;
@@ -195,14 +204,6 @@ fn isVarStart(c: u8) bool {
 
 fn isVarChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_';
-}
-
-fn remapOffset(raw_offset: usize, raw_pos: usize, out_pos: usize, tracked: usize, mapped: *usize, done: *bool) void {
-    if (!done.* and tracked <= raw_pos) {
-        mapped.* = out_pos - (raw_pos - tracked);
-        done.* = true;
-    }
-    _ = raw_offset;
 }
 
 pub fn expand(gpa: std.mem.Allocator, raw: []const u8, opts: Options) !Expanded {

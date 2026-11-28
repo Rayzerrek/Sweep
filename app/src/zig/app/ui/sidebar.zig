@@ -116,6 +116,44 @@ pub fn cancelSidebarInline(app: *App) void {
     platform.c.sweep_window_invalidate();
 }
 
+pub fn renamePath(app: *App, old_path: []const u8, raw_name: []const u8, is_dir: bool, select_node: bool) void {
+    const new_name = std.mem.trim(u8, raw_name, " \t\r\n");
+    if (new_name.len == 0 or old_path.len == 0 or std.mem.eql(u8, new_name, app_mod.baseName(old_path))) return;
+    if (!file_tree.isSafeRelativeName(new_name, false)) {
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Invalid Name", "Name cannot contain path separators or traversal segments.");
+        return;
+    }
+
+    const parent = std.fs.path.dirname(old_path) orelse "";
+    const new_path = (if (parent.len > 0)
+        std.fs.path.join(app.gpa, &.{ parent, new_name })
+    else
+        app.gpa.dupe(u8, new_name)) catch return;
+    defer app.gpa.free(new_path);
+
+    if (!platform.c.sweep_rename_path(old_path.ptr, old_path.len, new_path.ptr, new_path.len)) {
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Rename Failed", new_name);
+        return;
+    }
+
+    for (app.docs.items) |d| {
+        if (d.path) |dp| {
+            if (std.ascii.eqlIgnoreCase(dp, old_path)) {
+                lifecycle_workspace.setDocumentPath(app, d, new_path) catch {};
+            } else if (is_dir and dp.len > old_path.len and (dp[old_path.len] == '\\' or dp[old_path.len] == '/') and std.ascii.eqlIgnoreCase(dp[0..old_path.len], old_path)) {
+                if (std.fmt.allocPrint(app.gpa, "{s}{s}", .{ new_path, dp[old_path.len..] })) |updated| {
+                    defer app.gpa.free(updated);
+                    lifecycle_workspace.setDocumentPath(app, d, updated) catch {};
+                } else |_| {}
+            }
+        }
+    }
+    ui_layout.updateWindowTitle(app);
+    lifecycle_workspace.refreshFileTree(app, null) catch {};
+    if (select_node) app.selected_sidebar_node = findNodeByPath(app, new_path);
+    ui_layout.showToast(app, platform.c.SWEEP_NOTICE_SUCCESS, "Renamed", app_mod.baseName(new_path));
+}
+
 pub fn commitSidebarInline(app: *App) void {
     const kind = app.sidebar_inline_kind;
     if (kind == .none) return;
@@ -130,46 +168,10 @@ pub fn commitSidebarInline(app: *App) void {
     }
 
     if (kind == .rename) {
-        if (!file_tree.isSafeRelativeName(raw_text, false)) {
-            ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Invalid Name", "Name cannot contain path separators or traversal segments.");
-            platform.c.sweep_window_invalidate();
-            return;
-        }
         if (target_node_opt) |tidx| {
             if (tidx < app.tree.nodes.items.len) {
                 const node = app.tree.nodes.items[tidx];
-                const old_path = node.full_path;
-                const is_dir = node.is_dir;
-                if (!std.mem.eql(u8, raw_text, node.name)) {
-                    const parent_dir = std.fs.path.dirname(old_path) orelse "";
-                    const new_path_res = if (parent_dir.len > 0)
-                        std.fs.path.join(app.gpa, &.{ parent_dir, raw_text })
-                    else
-                        app.gpa.dupe(u8, raw_text);
-                    if (new_path_res) |new_path| {
-                        defer app.gpa.free(new_path);
-                        if (platform.c.sweep_rename_path(old_path.ptr, old_path.len, new_path.ptr, new_path.len)) {
-                            for (app.docs.items) |d| {
-                                if (d.path) |dp| {
-                                    if (std.ascii.eqlIgnoreCase(dp, old_path)) {
-                                        lifecycle_workspace.setDocumentPath(app, d, new_path) catch {};
-                                    } else if (is_dir and dp.len > old_path.len and (dp[old_path.len] == '\\' or dp[old_path.len] == '/') and std.ascii.eqlIgnoreCase(dp[0..old_path.len], old_path)) {
-                                        if (std.fmt.allocPrint(app.gpa, "{s}{s}", .{ new_path, dp[old_path.len..] })) |updated| {
-                                            defer app.gpa.free(updated);
-                                            lifecycle_workspace.setDocumentPath(app, d, updated) catch {};
-                                        } else |_| {}
-                                    }
-                                }
-                            }
-                            ui_layout.updateWindowTitle(app);
-                            lifecycle_workspace.refreshFileTree(app, null) catch {};
-                            app.selected_sidebar_node = findNodeByPath(app, new_path);
-                            ui_layout.showToast(app, platform.c.SWEEP_NOTICE_SUCCESS, "Renamed", app_mod.baseName(new_path));
-                        } else {
-                            ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Rename Failed", raw_text);
-                        }
-                    } else |_| {}
-                }
+                renamePath(app, node.full_path, raw_text, node.is_dir, true);
             }
         }
         platform.c.sweep_window_invalidate();
@@ -400,23 +402,12 @@ pub fn beginSidebarDelete(app: *App, path: []const u8, is_dir: bool) void {
     const name = app_mod.baseName(path);
     const title = if (is_dir) "Delete Folder" else "Delete File";
     const desc = std.fmt.bufPrint(&msg_buf, "Move '{s}' to the Recycle Bin?", .{name}) catch "Move item to Recycle Bin?";
-    ui_dialogs.openDialog(app, .sidebar_confirm_delete, .{
-        .kind = platform.c.SWEEP_DIALOG_CONFIRM_CLOSE,
-        .selected = 0,
-        .title = platform.text(title),
-        .description = platform.text(desc),
-        .initial_query = platform.text(""),
-        .replace_text = platform.text(""),
-        .items = null,
-        .item_count = 0,
-        .settings = ui_dialogs.makeUserSettingsStruct(app),
-        .palette = ui_layout.currentChromeStruct(app),
-        .find_replace_mode = false,
-        .find_case_sensitive = false,
-        .find_whole_word = false,
-        .match_current = 0,
-        .match_total = 0,
-    });
+    ui_dialogs.openDialog(app, .sidebar_confirm_delete, ui_dialogs.request(
+        app,
+        platform.c.SWEEP_DIALOG_CONFIRM_CLOSE,
+        title,
+        desc,
+    ));
 }
 
 pub fn collapseAllFolders(app: *App) void {

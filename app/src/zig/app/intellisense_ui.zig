@@ -200,11 +200,7 @@ pub fn layoutCompletion(
     const width = @min(@min(max_row_w, 500.0), vp.x + vp.width - code_x);
     if (width < 140) return null;
 
-    const range = doc.table.lineRange(lc.line);
-    const prefix_len = @min(caret - range.start, 4096);
-    line_buf.resize(gpa, prefix_len) catch return null;
-    _ = doc.table.copyRange(range.start, range.start + prefix_len, line_buf.items);
-    const col = visual_col.visualColAtByte(line_buf.items, prefix_len, doc.tab_size);
+    const col = visualColAtOffset(doc, lc.line, caret, line_buf, gpa) orelse return null;
     const caret_x = code_x + @as(f32, @floatFromInt(col)) * ed_cell_w - doc.scroll_x;
     const height = @as(f32, @floatFromInt(count)) * completion_row_height + insets;
     const popup_x = std.math.clamp(caret_x - 32.0, code_x, vp.x + vp.width - width);
@@ -428,64 +424,77 @@ fn drawDocCard(db: Rect, item: lsp_mod.Item, bg: u32, border: u32, cp: theme.Chr
     }
 }
 
-fn countWrappedSmallLines(text: []const u8, max_w: f32) usize {
-    const approx_chars: usize = @max(@as(usize, @intFromFloat(@floor(max_w / 6.3))), 16);
-    var count: usize = 0;
-    var lines_it = std.mem.splitScalar(u8, text, '\n');
-    while (lines_it.next()) |raw_line| {
-        const line = std.mem.trimEnd(u8, raw_line, " \t\r");
-        if (line.len == 0) {
-            count += 1;
-            continue;
-        }
-        var off: usize = 0;
-        while (off < line.len) {
-            var end = @min(off + approx_chars, line.len);
-            if (end < line.len) {
-                while (end > off and (line[end] & 0xC0) == 0x80) end -= 1;
-                if (std.mem.lastIndexOfScalar(u8, line[off..end], ' ')) |sp_idx| {
-                    if (sp_idx > approx_chars / 3) end = off + sp_idx;
-                }
-                if (end == off) end = @min(off + approx_chars, line.len);
+fn visualColAtOffset(
+    doc: *const Document,
+    line: usize,
+    offset: usize,
+    line_buf: *std.ArrayList(u8),
+    gpa: std.mem.Allocator,
+) ?usize {
+    const range = doc.table.lineRange(line);
+    const prefix_len = @min(offset - range.start, 4096);
+    line_buf.resize(gpa, prefix_len) catch return null;
+    _ = doc.table.copyRange(range.start, range.start + prefix_len, line_buf.items);
+    return visual_col.visualColAtByte(line_buf.items, prefix_len, doc.tab_size);
+}
+
+const WrapLine = union(enum) { blank, text: []const u8 };
+
+const WrapIter = struct {
+    lines: std.mem.SplitIterator(u8, .scalar),
+    cur_line: []const u8 = "",
+    off: usize = 0,
+    approx_chars: usize,
+
+    fn init(text: []const u8, max_w: f32) WrapIter {
+        return .{
+            .lines = std.mem.splitScalar(u8, text, '\n'),
+            .approx_chars = @max(@as(usize, @intFromFloat(@floor(max_w / 6.3))), 16),
+        };
+    }
+
+    fn next(self: *WrapIter) ?WrapLine {
+        while (true) {
+            if (self.off >= self.cur_line.len) {
+                const raw = self.lines.next() orelse return null;
+                self.cur_line = std.mem.trimEnd(u8, raw, " \t\r");
+                self.off = 0;
+                if (self.cur_line.len == 0) return .blank;
             }
-            const part = std.mem.trimStart(u8, line[off..end], " ");
-            if (part.len > 0) count += 1;
-            off = end;
-            while (off < line.len and line[off] == ' ') off += 1;
+            var end = @min(self.off + self.approx_chars, self.cur_line.len);
+            if (end < self.cur_line.len) {
+                while (end > self.off and (self.cur_line[end] & 0xC0) == 0x80) end -= 1;
+                if (std.mem.lastIndexOfScalar(u8, self.cur_line[self.off..end], ' ')) |sp_idx| {
+                    if (sp_idx > self.approx_chars / 3) end = self.off + sp_idx;
+                }
+                if (end == self.off) end = @min(self.off + self.approx_chars, self.cur_line.len);
+            }
+            const part = std.mem.trimStart(u8, self.cur_line[self.off..end], " ");
+            self.off = end;
+            while (self.off < self.cur_line.len and self.cur_line[self.off] == ' ') self.off += 1;
+            if (part.len > 0) return .{ .text = part };
         }
     }
+};
+
+fn countWrappedSmallLines(text: []const u8, max_w: f32) usize {
+    var it = WrapIter.init(text, max_w);
+    var count: usize = 0;
+    while (it.next() != null) count += 1;
     return @max(count, 1);
 }
 
 fn drawWrappedSmallLines(x: f32, start_y: f32, max_w: f32, max_y: f32, text: []const u8, rgb: u32, alpha: u8) f32 {
     var y = start_y;
-    const approx_chars: usize = @max(@as(usize, @intFromFloat(@floor(max_w / 6.3))), 16);
-    var lines_it = std.mem.splitScalar(u8, text, '\n');
-    while (lines_it.next()) |raw_line| {
+    var it = WrapIter.init(text, max_w);
+    while (it.next()) |item| {
         if (y + 14.0 > max_y) break;
-        const line = std.mem.trimEnd(u8, raw_line, " \t\r");
-        if (line.len == 0) {
-            y += 7.0;
-            continue;
-        }
-        var off: usize = 0;
-        while (off < line.len) {
-            if (y + 14.0 > max_y) return y;
-            var end = @min(off + approx_chars, line.len);
-            if (end < line.len) {
-                while (end > off and (line[end] & 0xC0) == 0x80) end -= 1;
-                if (std.mem.lastIndexOfScalar(u8, line[off..end], ' ')) |sp_idx| {
-                    if (sp_idx > approx_chars / 3) end = off + sp_idx;
-                }
-                if (end == off) end = @min(off + approx_chars, line.len);
-            }
-            const part = std.mem.trimStart(u8, line[off..end], " ");
-            if (part.len > 0) {
+        switch (item) {
+            .blank => y += 7.0,
+            .text => |part| {
                 platform.drawTextUi(x, y, max_w, 16.0, part, 4, rgb, alpha);
                 y += 15.5;
-            }
-            off = end;
-            while (off < line.len and line[off] == ' ') off += 1;
+            },
         }
     }
     return y;
@@ -513,11 +522,7 @@ pub fn drawSignatureHelp(
     const caret_bottom = caret_top + ed_cell_h;
     if (caret_bottom <= vp.y or caret_top >= vp.y + vp.height) return;
 
-    const range = doc.table.lineRange(lc.line);
-    const prefix_len = @min(caret - range.start, 4096);
-    line_buf.resize(gpa, prefix_len) catch return;
-    _ = doc.table.copyRange(range.start, range.start + prefix_len, line_buf.items);
-    const col = visual_col.visualColAtByte(line_buf.items, prefix_len, doc.tab_size);
+    const col = visualColAtOffset(doc, lc.line, caret, line_buf, gpa) orelse return;
     const caret_x = code_x + @as(f32, @floatFromInt(col)) * ed_cell_w - doc.scroll_x;
 
     var count_buf: [24]u8 = undefined;
@@ -709,11 +714,7 @@ pub fn drawHoverPopover(
     if (matching_count == 0 and hover_opt == null) return null;
 
     const lc = doc.table.offsetToLineCol(off);
-    const line_r = doc.table.lineRange(lc.line);
-    const prefix_len = @min(off - line_r.start, 4096);
-    line_buf.resize(gpa, prefix_len) catch return null;
-    _ = doc.table.copyRange(line_r.start, line_r.start + prefix_len, line_buf.items);
-    const col = visual_col.visualColAtByte(line_buf.items, prefix_len, doc.tab_size);
+    const col = visualColAtOffset(doc, lc.line, off, line_buf, gpa) orelse return null;
 
     const anchor_x = code_x + @as(f32, @floatFromInt(col)) * ed_cell_w - doc.scroll_x;
     const line_top = vp.y + 4.0 + @as(f32, @floatFromInt(lc.line)) * ed_cell_h - doc.scroll_y;

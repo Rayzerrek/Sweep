@@ -254,23 +254,12 @@ pub fn onWorkspaceTrustPrompt(ctx: ?*anyopaque) callconv(.c) void {
     app.trust.ensureLoaded(app.gpa);
     if (app.trust.isTrusted(folder)) return;
 
-    ui_dialogs.openDialog(app, .workspace_trust, .{
-        .kind = platform.c.SWEEP_DIALOG_WORKSPACE_TRUST,
-        .selected = 0,
-        .title = platform.text("Trust this folder?"),
-        .description = platform.text(folder),
-        .initial_query = platform.text(""),
-        .replace_text = platform.text(""),
-        .items = null,
-        .item_count = 0,
-        .settings = ui_dialogs.makeUserSettingsStruct(app),
-        .palette = ui_layout.currentChromeStruct(app),
-        .find_replace_mode = false,
-        .find_case_sensitive = false,
-        .find_whole_word = false,
-        .match_current = 0,
-        .match_total = 0,
-    });
+    ui_dialogs.openDialog(app, .workspace_trust, ui_dialogs.request(
+        app,
+        platform.c.SWEEP_DIALOG_WORKSPACE_TRUST,
+        "Trust this folder?",
+        folder,
+    ));
 }
 
 pub fn acceptWorkspaceTrust(app: *App, shown_folder: []const u8) void {

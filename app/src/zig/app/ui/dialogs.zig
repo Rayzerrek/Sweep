@@ -13,6 +13,7 @@ const lifecycle_workspace = @import("../lifecycle/workspace.zig");
 const ui_commands = @import("commands.zig");
 const ui_layout = @import("layout.zig");
 const ui_lsp = @import("lsp_bridge.zig");
+const ui_sidebar = @import("sidebar.zig");
 const input_pointer = @import("../input/pointer.zig");
 
 const App = app_mod.App;
@@ -104,6 +105,31 @@ pub fn prepareForModal(app: *App, close_existing_dialog: bool) void {
     }
 }
 
+pub fn request(
+    app: *const App,
+    kind: u32,
+    title: []const u8,
+    description: []const u8,
+) platform.c.SweepDialogRequest {
+    return .{
+        .kind = kind,
+        .selected = 0,
+        .title = platform.text(title),
+        .description = platform.text(description),
+        .initial_query = platform.text(""),
+        .replace_text = platform.text(""),
+        .items = null,
+        .item_count = 0,
+        .settings = makeUserSettingsStruct(app),
+        .palette = ui_layout.currentChromeStruct(app),
+        .find_replace_mode = false,
+        .find_case_sensitive = false,
+        .find_whole_word = false,
+        .match_current = 0,
+        .match_total = 0,
+    };
+}
+
 pub fn openDialog(app: *App, dialog_kind: ActiveDialog, req: platform.c.SweepDialogRequest) void {
     prepareForModal(app, false);
     app.active_dialog = dialog_kind;
@@ -113,45 +139,19 @@ pub fn openDialog(app: *App, dialog_kind: ActiveDialog, req: platform.c.SweepDia
 
 pub fn openCommandPalette(app: *App) void {
     filterCommandPaletteItems(app, "") catch return;
-    openDialog(app, .command_palette, .{
-        .kind = platform.c.SWEEP_DIALOG_COMMAND_PALETTE,
-        .selected = 0,
-        .title = platform.text("Command Palette"),
-        .description = platform.text(""),
-        .initial_query = platform.text(""),
-        .replace_text = platform.text(""),
-        .items = app.dialog_items.items.ptr,
-        .item_count = app.dialog_items.items.len,
-        .settings = makeUserSettingsStruct(app),
-        .palette = ui_layout.currentChromeStruct(app),
-        .find_replace_mode = false,
-        .find_case_sensitive = false,
-        .find_whole_word = false,
-        .match_current = 0,
-        .match_total = 0,
-    });
+    var req = request(app, platform.c.SWEEP_DIALOG_COMMAND_PALETTE, "Command Palette", "");
+    req.items = app.dialog_items.items.ptr;
+    req.item_count = app.dialog_items.items.len;
+    openDialog(app, .command_palette, req);
 }
 
 pub fn openQuickOpen(app: *App) void {
     app.quick_open_query.clearRetainingCapacity();
     filterQuickOpenItems(app, "") catch return;
-    openDialog(app, .quick_open, .{
-        .kind = platform.c.SWEEP_DIALOG_QUICK_OPEN,
-        .selected = 0,
-        .title = platform.text("Quick Open"),
-        .description = platform.text(""),
-        .initial_query = platform.text(""),
-        .replace_text = platform.text(""),
-        .items = if (app.dialog_items.items.len > 0) app.dialog_items.items.ptr else null,
-        .item_count = app.dialog_items.items.len,
-        .settings = makeUserSettingsStruct(app),
-        .palette = ui_layout.currentChromeStruct(app),
-        .find_replace_mode = false,
-        .find_case_sensitive = false,
-        .find_whole_word = false,
-        .match_current = 0,
-        .match_total = 0,
-    });
+    var req = request(app, platform.c.SWEEP_DIALOG_QUICK_OPEN, "Quick Open", "");
+    req.items = if (app.dialog_items.items.len > 0) app.dialog_items.items.ptr else null;
+    req.item_count = app.dialog_items.items.len;
+    openDialog(app, .quick_open, req);
 }
 
 pub fn updateQuickOpenItems(app: *App, query: []const u8) void {
@@ -164,23 +164,12 @@ pub fn updateQuickOpenItems(app: *App, query: []const u8) void {
 }
 
 pub fn openGoToLine(app: *App) void {
-    openDialog(app, .goto_line, .{
-        .kind = platform.c.SWEEP_DIALOG_QUICK_INPUT,
-        .selected = 0,
-        .title = platform.text("Go to Line[:Column]"),
-        .description = platform.text("Enter line number (e.g. 42 or 42:10)"),
-        .initial_query = platform.text(""),
-        .replace_text = platform.text(""),
-        .items = null,
-        .item_count = 0,
-        .settings = makeUserSettingsStruct(app),
-        .palette = ui_layout.currentChromeStruct(app),
-        .find_replace_mode = false,
-        .find_case_sensitive = false,
-        .find_whole_word = false,
-        .match_current = 0,
-        .match_total = 0,
-    });
+    openDialog(app, .goto_line, request(
+        app,
+        platform.c.SWEEP_DIALOG_QUICK_INPUT,
+        "Go to Line[:Column]",
+        "Enter line number (e.g. 42 or 42:10)",
+    ));
 }
 
 pub fn openFindReplace(app: *App, replace_mode: bool) void {
@@ -197,88 +186,32 @@ pub fn openFindReplace(app: *App, replace_mode: bool) void {
             doc.search.findAll(app.gpa, &doc.table, prim.start()) catch {};
         }
     }
-    const cur: u32 = if (doc.search.active_match) |idx| @intCast(idx + 1) else 0;
-    const tot: u32 = @intCast(doc.search.matches.items.len);
-    openDialog(app, .find_replace, .{
-        .kind = platform.c.SWEEP_DIALOG_FIND_REPLACE,
-        .selected = 0,
-        .title = platform.text("Find"),
-        .description = platform.text(""),
-        .initial_query = platform.text(app.search_query.items),
-        .replace_text = platform.text(app.replace_query.items),
-        .items = null,
-        .item_count = 0,
-        .settings = makeUserSettingsStruct(app),
-        .palette = ui_layout.currentChromeStruct(app),
-        .find_replace_mode = replace_mode,
-        .find_case_sensitive = doc.search.options.case_sensitive,
-        .find_whole_word = doc.search.options.whole_word,
-        .match_current = cur,
-        .match_total = tot,
-    });
+    var req = request(app, platform.c.SWEEP_DIALOG_FIND_REPLACE, "Find", "");
+    req.initial_query = platform.text(app.search_query.items);
+    req.replace_text = platform.text(app.replace_query.items);
+    req.find_replace_mode = replace_mode;
+    req.find_case_sensitive = doc.search.options.case_sensitive;
+    req.find_whole_word = doc.search.options.whole_word;
+    req.match_current = if (doc.search.active_match) |idx| @intCast(idx + 1) else 0;
+    req.match_total = @intCast(doc.search.matches.items.len);
+    openDialog(app, .find_replace, req);
 }
 
 pub fn openSettings(app: *App) void {
     lifecycle_terminal.ensureShellProfilesLoaded(app);
-    openDialog(app, .settings, .{
-        .kind = platform.c.SWEEP_DIALOG_SETTINGS,
-        .selected = 0,
-        .title = platform.text("Settings"),
-        .description = platform.text(""),
-        .initial_query = platform.text(""),
-        .replace_text = platform.text(""),
-        .items = null,
-        .item_count = 0,
-        .settings = makeUserSettingsStruct(app),
-        .palette = ui_layout.currentChromeStruct(app),
-        .find_replace_mode = false,
-        .find_case_sensitive = false,
-        .find_whole_word = false,
-        .match_current = 0,
-        .match_total = 0,
-    });
+    openDialog(app, .settings, request(app, platform.c.SWEEP_DIALOG_SETTINGS, "Settings", ""));
 }
 
 pub fn openQuickInput(app: *App, kind: ActiveDialog, title: []const u8, desc: []const u8, initial: []const u8) void {
-    openDialog(app, kind, .{
-        .kind = platform.c.SWEEP_DIALOG_QUICK_INPUT,
-        .selected = 0,
-        .title = platform.text(title),
-        .description = platform.text(desc),
-        .initial_query = platform.text(initial),
-        .replace_text = platform.text(""),
-        .items = null,
-        .item_count = 0,
-        .settings = makeUserSettingsStruct(app),
-        .palette = ui_layout.currentChromeStruct(app),
-        .find_replace_mode = false,
-        .find_case_sensitive = false,
-        .find_whole_word = false,
-        .match_current = 0,
-        .match_total = 0,
-    });
+    var req = request(app, platform.c.SWEEP_DIALOG_QUICK_INPUT, title, desc);
+    req.initial_query = platform.text(initial);
+    openDialog(app, kind, req);
 }
 
 pub fn openConfirmCloseDialog(app: *App, file_name: []const u8) void {
     var msg_buf: [512]u8 = undefined;
     const desc = std.fmt.bufPrint(&msg_buf, "Do you want to save changes to '{s}' before closing?", .{file_name}) catch "Save changes before closing?";
-    openDialog(app, .confirm_close, .{
-        .kind = platform.c.SWEEP_DIALOG_CONFIRM_CLOSE,
-        .selected = 0,
-        .title = platform.text("Unsaved Changes"),
-        .description = platform.text(desc),
-        .initial_query = platform.text(""),
-        .replace_text = platform.text(""),
-        .items = null,
-        .item_count = 0,
-        .settings = makeUserSettingsStruct(app),
-        .palette = ui_layout.currentChromeStruct(app),
-        .find_replace_mode = false,
-        .find_case_sensitive = false,
-        .find_whole_word = false,
-        .match_current = 0,
-        .match_total = 0,
-    });
+    openDialog(app, .confirm_close, request(app, platform.c.SWEEP_DIALOG_CONFIRM_CLOSE, "Unsaved Changes", desc));
 }
 
 pub fn onDialogEvent(
@@ -368,44 +301,7 @@ pub fn onDialogEvent(
                         }
                     }
                 },
-                .sidebar_rename => {
-                    const new_name = std.mem.trim(u8, t1, " \t\r\n");
-                    const old_path = app.sidebar_target_path.items;
-                    if (new_name.len > 0 and old_path.len > 0 and !std.mem.eql(u8, new_name, app_mod.baseName(old_path))) {
-                        if (!file_tree.isSafeRelativeName(new_name, false)) {
-                            ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Invalid Name", "Name cannot contain path separators or traversal segments.");
-                            platform.c.sweep_window_invalidate();
-                            return;
-                        }
-                        const parent = std.fs.path.dirname(old_path) orelse "";
-                        const new_path_res = if (parent.len > 0)
-                            std.fs.path.join(app.gpa, &.{ parent, new_name })
-                        else
-                            app.gpa.dupe(u8, new_name);
-                        if (new_path_res) |new_path| {
-                            defer app.gpa.free(new_path);
-                            if (platform.c.sweep_rename_path(old_path.ptr, old_path.len, new_path.ptr, new_path.len)) {
-                                for (app.docs.items) |d| {
-                                    if (d.path) |dp| {
-                                        if (std.ascii.eqlIgnoreCase(dp, old_path)) {
-                                            lifecycle_workspace.setDocumentPath(app, d, new_path) catch {};
-                                        } else if (app.sidebar_target_is_dir and dp.len > old_path.len and (dp[old_path.len] == '\\' or dp[old_path.len] == '/') and std.ascii.eqlIgnoreCase(dp[0..old_path.len], old_path)) {
-                                            if (std.fmt.allocPrint(app.gpa, "{s}{s}", .{ new_path, dp[old_path.len..] })) |updated| {
-                                                defer app.gpa.free(updated);
-                                                lifecycle_workspace.setDocumentPath(app, d, updated) catch {};
-                                            } else |_| {}
-                                        }
-                                    }
-                                }
-                                ui_layout.updateWindowTitle(app);
-                                lifecycle_workspace.refreshFileTree(app, null) catch {};
-                                ui_layout.showToast(app, platform.c.SWEEP_NOTICE_SUCCESS, "Renamed", new_name);
-                            } else {
-                                ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Rename Failed", new_name);
-                            }
-                        } else |_| {}
-                    }
-                },
+                .sidebar_rename => ui_sidebar.renamePath(app, app.sidebar_target_path.items, t1, app.sidebar_target_is_dir, false),
                 else => {},
             }
             platform.c.sweep_window_invalidate();

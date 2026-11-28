@@ -131,6 +131,17 @@ fn sidebarVisibleRowAt(app: *const App, y: f32) ?usize {
     return raw_row;
 }
 
+fn rowActionAt(x: f32, sb_w: f32, full_w: f32, is_dir: bool) ?SidebarActionKind {
+    const slide_x = sb_w - full_w;
+    const rx_del = slide_x + full_w - 26.0;
+    const rx_ren = rx_del - 20.0;
+    const rx_new = rx_ren - 20.0;
+    if (x >= rx_del and x < rx_del + 18.0) return .row_delete;
+    if (x >= rx_ren and x < rx_ren + 18.0) return .row_rename;
+    if (is_dir and x >= rx_new and x < rx_new + 18.0) return .row_new_file;
+    return null;
+}
+
 fn hitSidebarAction(app: *const App, x: f32, y: f32) ?SidebarActionHit {
     const m = app.settings.metrics();
     const sb_w = ui_layout.effectiveSidebarWidth(app);
@@ -157,14 +168,8 @@ fn hitSidebarAction(app: *const App, x: f32, y: f32) ?SidebarActionHit {
         (if (app.pressed_sidebar_btn) |p| p.node_idx == node_idx else false);
     if (!allow_row_actions) return null;
     const full_w = @max(m.sidebar_width, 140.0);
-    const slide_x = sb_w - full_w;
-    const rx_del = slide_x + full_w - 26.0;
-    const rx_ren = rx_del - 20.0;
-    const rx_new = rx_ren - 20.0;
-    if (x >= rx_del and x < rx_del + 18.0) return .{ .kind = .row_delete, .node_idx = node_idx };
-    if (x >= rx_ren and x < rx_ren + 18.0) return .{ .kind = .row_rename, .node_idx = node_idx };
-    if (node.is_dir and x >= rx_new and x < rx_new + 18.0) return .{ .kind = .row_new_file, .node_idx = node_idx };
-    return null;
+    const kind = rowActionAt(x, sb_w, full_w, node.is_dir) orelse return null;
+    return .{ .kind = kind, .node_idx = node_idx };
 }
 
 fn finishSidebarClick(app: *App, x: f32, y: f32) void {
@@ -723,33 +728,17 @@ pub fn onMouseMove(ctx: ?*anyopaque, x: f32, y: f32, mods: u32) callconv(.c) u32
     var new_sb_action: ?SidebarActionKind = null;
     const sb_w = ui_layout.effectiveSidebarWidth(app);
     if (sb_w > 10.0 and ui_layout.sidebarRect(app).contains(x, y)) {
-        const full_w = @max(m.sidebar_width, 140.0);
-        const slide_x = sb_w - full_w;
         if (app.tree.root_path == null) {
             if (y >= m.titlebar_height + 16.0 and y <= m.titlebar_height + 44.0) {
                 new_sb_action = .open_folder;
             }
         } else if (y < m.titlebar_height + 32.0) {
             if (hitSidebarAction(app, x, y)) |hit| new_sb_action = hit.kind;
-        } else {
-            const rel_y = y - (m.titlebar_height + 34.0) + app.sidebar_scroll;
-            if (rel_y >= 0) {
-                const raw_row: usize = @intFromFloat(@floor(rel_y / 24.0));
-                const inserting = (app.sidebar_inline_kind == .new_file or app.sidebar_inline_kind == .new_folder);
-                const vis_i_opt: ?usize = if (inserting) blk: {
-                    if (raw_row == app.sidebar_inline_insert_vis_idx) break :blk null;
-                    break :blk if (raw_row > app.sidebar_inline_insert_vis_idx) raw_row - 1 else raw_row;
-                } else raw_row;
-                if (vis_i_opt) |vis_i| {
-                    if (vis_i < app.tree.visible_indices.items.len) {
-                        new_sb_row = vis_i;
-                        const node = app.tree.nodes.items[app.tree.visible_indices.items[vis_i]];
-                        const rx_del = slide_x + full_w - 26.0;
-                        const rx_ren = rx_del - 20.0;
-                        const rx_new = rx_ren - 20.0;
-                        if (x >= rx_del and x < rx_del + 18.0) new_sb_action = .row_delete else if (x >= rx_ren and x < rx_ren + 18.0) new_sb_action = .row_rename else if (node.is_dir and x >= rx_new and x < rx_new + 18.0) new_sb_action = .row_new_file;
-                    }
-                }
+        } else if (sidebarVisibleRowAt(app, y)) |vis_i| {
+            if (vis_i < app.tree.visible_indices.items.len) {
+                new_sb_row = vis_i;
+                const node = app.tree.nodes.items[app.tree.visible_indices.items[vis_i]];
+                new_sb_action = rowActionAt(x, sb_w, @max(m.sidebar_width, 140.0), node.is_dir);
             }
         }
     }

@@ -545,6 +545,13 @@ pub fn checkAndEmitBracePlaceholder(
     }
 }
 
+fn hasForbiddenSpecChar(slice: []const u8, allow_single_quote: bool) bool {
+    for (slice) |c| {
+        if (c == '"' or c == '{' or c == '}' or c == '\n' or c == '\r' or (!allow_single_quote and c == '\'')) return true;
+    }
+    return false;
+}
+
 fn isValidZigFormatBody(body: []const u8) bool {
     if (body.len == 0) return true;
     var p: usize = 0;
@@ -565,12 +572,7 @@ fn isValidZigFormatBody(body: []const u8) bool {
         const c = spec[si];
         if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '*' and c != '?' and c != '!') return false;
     }
-    if (si < spec.len and spec[si] == ':') {
-        for (spec[si + 1 ..]) |c| {
-            if (c == '"' or c == '\'' or c == '{' or c == '}' or c == '\n' or c == '\r') return false;
-        }
-    }
-    return true;
+    return !(si < spec.len and spec[si] == ':' and hasForbiddenSpecChar(spec[si + 1 ..], false));
 }
 
 pub fn matchRustPlaceholder(line: []const u8, open_idx: usize) ?usize {
@@ -596,12 +598,7 @@ fn matchRustPlaceholderBody(body: []const u8) bool {
             return false;
         }
     }
-    if (colon < body.len) {
-        for (body[colon + 1 ..]) |c| {
-            if (c == '"' or c == '\'' or c == '{' or c == '}' or c == '\n' or c == '\r') return false;
-        }
-    }
-    return true;
+    return !(colon < body.len and hasForbiddenSpecChar(body[colon + 1 ..], false));
 }
 
 pub fn emitRustPlaceholder(
@@ -684,9 +681,7 @@ fn isValidPyFormatBody(body: []const u8) bool {
             if (tail.len < 2 or (tail[1] != 'r' and tail[1] != 's' and tail[1] != 'a')) return false;
             if (tail.len > 2 and tail[2] != ':') return false;
         }
-        for (tail) |c| {
-            if (c == '"' or c == '\'' or c == '\n' or c == '\r' or c == '{' or c == '}') return false;
-        }
+        if (hasForbiddenSpecChar(tail, false)) return false;
     }
     return true;
 }
@@ -723,12 +718,7 @@ fn isValidCppFormatBody(body: []const u8) bool {
     for (body[0..colon]) |c| {
         if (!std.ascii.isDigit(c)) return false;
     }
-    if (colon < body.len) {
-        for (body[colon + 1 ..]) |c| {
-            if (c == '"' or c == '\'' or c == '{' or c == '}' or c == '\n' or c == '\r') return false;
-        }
-    }
-    return true;
+    return !(colon < body.len and hasForbiddenSpecChar(body[colon + 1 ..], false));
 }
 
 fn isValidJavaMessageFormatBody(body: []const u8) bool {
@@ -738,10 +728,5 @@ fn isValidJavaMessageFormatBody(body: []const u8) bool {
     for (body[0..comma]) |c| {
         if (!std.ascii.isDigit(c)) return false;
     }
-    if (comma < body.len) {
-        for (body[comma + 1 ..]) |c| {
-            if (c == '"' or c == '{' or c == '}' or c == '\n' or c == '\r') return false;
-        }
-    }
-    return true;
+    return !(comma < body.len and hasForbiddenSpecChar(body[comma + 1 ..], true));
 }
