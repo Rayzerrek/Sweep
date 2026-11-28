@@ -1,31 +1,47 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const editor = @import("../editor/document.zig");
-const fuzzy = @import("../workspace/fuzzy.zig");
 const snippet = @import("snippet.zig");
 const formatter = @import("formatter.zig");
 const trust_mod = @import("workspace_trust.zig");
+const types = @import("lsp/types.zig");
+const uri_mod = @import("lsp/uri.zig");
+const json_rpc = @import("lsp/json_rpc.zig");
+const completion = @import("lsp/completion.zig");
 const platform_mod = if (builtin.is_test) struct {} else @import("../windows/platform.zig");
 const LspHandle = if (builtin.is_test) opaque {} else platform_mod.c.SweepLsp;
 
 const Document = editor.Document;
 const PieceTable = editor.PieceTable;
 const Allocator = std.mem.Allocator;
-pub const Edit = editor.TextEdit;
 
-const max_frame = 8 * 1024 * 1024; // Matches the native transport.
-const max_sessions = 16;
-const max_changes = 256;
-const max_change_text = 256 * 1024;
-const max_items = 64;
-const max_examined_items = 4096;
-const max_prefix = 512;
-const max_extra_edits = 32;
-const max_edit_text = 32 * 1024;
-const max_retained_text = 512 * 1024;
-const max_diagnostics = 256;
-const initialize_id = 1;
-const shutdown_id = 2;
+pub const Edit = types.Edit;
+pub const ServerKind = types.ServerKind;
+pub const supports = types.supports;
+pub const Item = types.Item;
+pub const Diagnostic = types.Diagnostic;
+pub const ParamSpan = types.ParamSpan;
+pub const SignatureItem = types.SignatureItem;
+pub const SignatureHelp = types.SignatureHelp;
+pub const HoverInfo = types.HoverInfo;
+pub const DefinitionTarget = types.DefinitionTarget;
+pub const ByteRange = types.ByteRange;
+pub const Status = types.Status;
+pub const utf16ToOffset = uri_mod.utf16ToOffset;
+pub const uriToWindowsPath = uri_mod.uriToWindowsPath;
+
+const Language = types.Language;
+const Position = types.Position;
+const Range = types.Range;
+const Capabilities = types.Capabilities;
+const PositionCache = uri_mod.PositionCache;
+const Json = json_rpc.Json;
+const ExplicitNull = json_rpc.ExplicitNull;
+const NullArray = json_rpc.NullArray;
+const Raw = json_rpc.Raw;
+const DocText = json_rpc.DocText;
+const Candidate = completion.Candidate;
+const Ranked = completion.Ranked;
 
 fn lspStart(kind: u32, token: u32, root: []const u8, workspace_tools: bool, search_paths: []const u8) ?*LspHandle {
     if (builtin.is_test) return null;
@@ -48,218 +64,6 @@ fn lspServerName(handle: *LspHandle, out: []u8) usize {
     return platform_mod.c.sweep_lsp_server_name(handle, out.ptr, out.len);
 }
 
-fn lspPathExists(path: []const u8) bool {
-    if (builtin.is_test) return false;
-    return platform_mod.c.sweep_path_exists(path.ptr, path.len);
-}
-
-pub const ServerKind = enum(u32) {
-    typescript = 0,
-    python = 1,
-    java = 2,
-    zig = 3,
-    cpp = 4,
-    rust = 5,
-    go = 6,
-    lua = 7,
-    json = 8,
-    html = 9,
-    css = 10,
-    svelte = 11,
-
-    pub fn label(self: ServerKind) []const u8 {
-        return switch (self) {
-            .typescript => "TypeScript / JavaScript",
-            .python => "Python",
-            .java => "Java",
-            .zig => "Zig",
-            .cpp => "C / C++",
-            .rust => "Rust",
-            .go => "Go",
-            .lua => "Lua",
-            .json => "JSON",
-            .html => "HTML",
-            .css => "CSS",
-            .svelte => "Svelte",
-        };
-    }
-
-    pub fn shortLabel(self: ServerKind) []const u8 {
-        return switch (self) {
-            .typescript => "ts-ls",
-            .python => "python",
-            .java => "jdtls",
-            .zig => "zls",
-            .cpp => "clangd",
-            .rust => "rust-analyzer",
-            .go => "gopls",
-            .lua => "lua-ls",
-            .json => "json-ls",
-            .html => "html-ls",
-            .css => "css-ls",
-            .svelte => "svelte-ls",
-        };
-    }
-};
-
-const Language = struct { kind: ServerKind, id: []const u8 };
-
-fn language(path: []const u8) ?Language {
-    const ext = std.fs.path.extension(std.fs.path.basenameWindows(path));
-    for ([_]struct { []const u8, ServerKind, []const u8 }{
-        .{ ".ts", .typescript, "typescript" },
-        .{ ".mts", .typescript, "typescript" },
-        .{ ".cts", .typescript, "typescript" },
-        .{ ".tsx", .typescript, "typescriptreact" },
-        .{ ".js", .typescript, "javascript" },
-        .{ ".mjs", .typescript, "javascript" },
-        .{ ".cjs", .typescript, "javascript" },
-        .{ ".jsx", .typescript, "javascriptreact" },
-        .{ ".py", .python, "python" },
-        .{ ".pyi", .python, "python" },
-        .{ ".pyw", .python, "python" },
-        .{ ".java", .java, "java" },
-        .{ ".zig", .zig, "zig" },
-        .{ ".zon", .zig, "zig" },
-        .{ ".c", .cpp, "c" },
-        .{ ".h", .cpp, "cpp" },
-        .{ ".cpp", .cpp, "cpp" },
-        .{ ".hpp", .cpp, "cpp" },
-        .{ ".cc", .cpp, "cpp" },
-        .{ ".cxx", .cpp, "cpp" },
-        .{ ".hh", .cpp, "cpp" },
-        .{ ".ipp", .cpp, "cpp" },
-        .{ ".ixx", .cpp, "cpp" },
-        .{ ".cppm", .cpp, "cpp" },
-        .{ ".inl", .cpp, "cpp" },
-        .{ ".rs", .rust, "rust" },
-        .{ ".go", .go, "go" },
-        .{ ".lua", .lua, "lua" },
-        .{ ".json", .json, "json" },
-        .{ ".jsonc", .json, "jsonc" },
-        .{ ".html", .html, "html" },
-        .{ ".htm", .html, "html" },
-        .{ ".css", .css, "css" },
-        .{ ".scss", .css, "scss" },
-        .{ ".less", .css, "less" },
-        .{ ".svelte", .svelte, "svelte" },
-    }) |entry| {
-        if (std.ascii.eqlIgnoreCase(ext, entry[0])) return .{ .kind = entry[1], .id = entry[2] };
-    }
-    return null;
-}
-
-pub fn supports(path: []const u8) bool {
-    return language(path) != null;
-}
-
-pub const Item = struct {
-    kind: u8,
-    insert_format: u8 = 1,
-    deprecated: bool = false,
-    resolved: bool = false,
-    label: []const u8,
-    label_detail: []const u8 = "",
-    detail: []const u8 = "",
-    documentation: []const u8 = "",
-    filter_text: []const u8 = "",
-    raw_item: []const u8 = "",
-    edits: []Edit,
-    primary: usize,
-};
-
-pub const Diagnostic = struct {
-    start: usize,
-    end: usize,
-    line: u32,
-    severity: u8,
-    source: []const u8 = "",
-    message: []const u8,
-};
-
-pub const ParamSpan = struct {
-    start: u32,
-    end: u32,
-};
-
-pub const SignatureItem = struct {
-    label: []const u8,
-    documentation: []const u8,
-    params: []ParamSpan,
-    active_param: ?u32 = null,
-};
-
-pub const SignatureHelp = struct {
-    signatures: []SignatureItem,
-    active_signature: usize,
-    active_parameter: usize,
-};
-
-pub const HoverInfo = struct {
-    text: []const u8,
-    range: ByteRange,
-    offset: usize,
-};
-
-pub const DefinitionTarget = struct {
-    path: []u8,
-    line: usize,
-    character: usize,
-    empty_explicit: bool = false,
-
-    pub fn deinit(self: *DefinitionTarget, gpa: Allocator) void {
-        if (self.path.len > 0) gpa.free(self.path);
-        self.* = .{ .path = &.{}, .line = 0, .character = 0, .empty_explicit = false };
-    }
-};
-
-const Position = struct { line: usize, character: usize };
-const Range = struct { start: Position, end: Position };
-pub const ByteRange = struct { start: usize, end: usize };
-const zero_position: Position = .{ .line = 0, .character = 0 };
-const SyncKind = enum { none, full, incremental };
-
-const Capabilities = struct {
-    sync: SyncKind = .none,
-    open_close: bool = false,
-    save: bool = false,
-    include_text: bool = false,
-    completion: bool = false,
-    completion_resolve: bool = false,
-    triggers: std.ArrayList([]u8) = .empty,
-    signature_help: bool = false,
-    sig_triggers: std.ArrayList([]u8) = .empty,
-    sig_retriggers: std.ArrayList([]u8) = .empty,
-    hover: bool = false,
-    definition: bool = false,
-
-    fn deinit(self: *Capabilities, gpa: Allocator) void {
-        for (self.triggers.items) |text| gpa.free(text);
-        self.triggers.deinit(gpa);
-        for (self.sig_triggers.items) |text| gpa.free(text);
-        self.sig_triggers.deinit(gpa);
-        for (self.sig_retriggers.items) |text| gpa.free(text);
-        self.sig_retriggers.deinit(gpa);
-    }
-
-    fn hasTrigger(self: *const Capabilities, text: []const u8) bool {
-        for (self.triggers.items) |trigger| {
-            if (std.mem.eql(u8, trigger, text)) return true;
-        }
-        return false;
-    }
-
-    fn hasSigTrigger(self: *const Capabilities, text: []const u8) bool {
-        for (self.sig_triggers.items) |trigger| {
-            if (std.mem.eql(u8, trigger, text)) return true;
-        }
-        for (self.sig_retriggers.items) |trigger| {
-            if (std.mem.eql(u8, trigger, text)) return true;
-        }
-        return false;
-    }
-};
-
 const Session = struct {
     kind: ServerKind,
     token: u32,
@@ -268,10 +72,10 @@ const Session = struct {
     root_uri: []const u8,
     phase: enum { starting, ready, shutdown, exiting } = .starting,
     caps: Capabilities = .{},
-    last_id: u31 = shutdown_id,
+    last_id: u31 = types.shutdown_id,
 
     fn nextId(self: *Session) u31 {
-        self.last_id = if (self.last_id == std.math.maxInt(u31)) shutdown_id + 1 else self.last_id + 1;
+        self.last_id = if (self.last_id == std.math.maxInt(u31)) types.shutdown_id + 1 else self.last_id + 1;
         return self.last_id;
     }
 
@@ -296,7 +100,7 @@ const OpenDoc = struct {
     opened: bool = false,
     version: i32 = 1,
     synced_revision: u64 = 0,
-    synced_end: Position = zero_position,
+    synced_end: Position = types.zero_position,
     changes: std.ArrayList(Change) = .empty,
     text: std.ArrayList(u8) = .empty,
     collapsed: bool = false,
@@ -342,7 +146,7 @@ const OpenDoc = struct {
         const removed = end - start;
         const delta: isize = @as(isize, @intCast(text.len)) - @as(isize, @intCast(removed));
         const delta_lines: isize = @as(isize, @intCast(std.mem.count(u8, text, "\n"))) -
-            @as(isize, @intCast(countNewlinesInRange(table, start, end)));
+            @as(isize, @intCast(uri_mod.countNewlinesInRange(table, start, end)));
         const edit_line = table.offsetToLineCol(start).line;
         for (self.diagnostics.items) |*d| {
             if (end <= d.start) {
@@ -363,25 +167,27 @@ const OpenDoc = struct {
     }
 
     fn queueChange(self: *OpenDoc, table: *const PieceTable, start: usize, end: usize, text: []const u8) !void {
-        if (self.changes.items.len >= max_changes or text.len > max_change_text - self.text.items.len or
+        if (self.changes.items.len >= types.max_changes or text.len > types.max_change_text - self.text.items.len or
             !std.unicode.utf8ValidateSlice(text)) return error.ChangeTooLarge;
-        const first = positionAt(table, start) orelse return error.InvalidPosition;
-        const last = if (start == end) first else positionAt(table, end) orelse return error.InvalidPosition;
+        const first = uri_mod.positionAt(table, start) orelse return error.InvalidPosition;
+        const last = if (start == end) first else uri_mod.positionAt(table, end) orelse return error.InvalidPosition;
         const offset = self.text.items.len;
         try self.text.appendSlice(self.gpa, text);
         try self.changes.append(self.gpa, .{ .range = .{ .start = first, .end = last }, .offset = offset, .len = text.len });
     }
 };
 
-fn countNewlinesInRange(table: *const PieceTable, start: usize, end: usize) usize {
-    if (start >= end) return 0;
-    var iter = RangeIterator.init(table, start, end);
-    var count: usize = 0;
-    while (iter.next()) |part| {
-        count += std.mem.count(u8, part, "\n");
+const ContentChanges = struct {
+    opened: *const OpenDoc,
+
+    pub fn jsonStringify(self: ContentChanges, out: *std.json.Stringify) !void {
+        try out.beginArray();
+        for (self.opened.changes.items) |change| {
+            try out.write(.{ .range = change.range, .text = self.opened.text.items[change.offset..][0..change.len] });
+        }
+        try out.endArray();
     }
-    return count;
-}
+};
 
 const Context = struct {
     doc: *const Document,
@@ -431,18 +237,6 @@ const PendingDef = struct {
     explicit: bool,
 };
 
-pub const Status = struct {
-    phase: enum { starting, ready },
-    name_buf: [24]u8 = undefined,
-    name_len: usize = 0,
-
-    pub fn name(self: *const Status) []const u8 {
-        return self.name_buf[0..self.name_len];
-    }
-};
-
-const kind_count = @typeInfo(ServerKind).@"enum".field_names.len;
-
 pub const Manager = struct {
     items: std.ArrayList(Item) = .empty,
     selected: usize = 0,
@@ -470,7 +264,7 @@ pub const Manager = struct {
     failure: ?ServerKind = null,
     failure_text: [192]u8 = undefined,
     failure_text_len: usize = 0,
-    blocked_roots: [kind_count]?[]u8 = @splat(null),
+    blocked_roots: [types.kind_count]?[]u8 = @splat(null),
     workspace_tools: bool = true,
     trust: ?*trust_mod.Store = null,
     search_paths: [4096]u8 = undefined,
@@ -532,7 +326,7 @@ pub const Manager = struct {
 
     pub fn isCompletionTrigger(self: *const Manager, doc: *const Document, ch: u8) bool {
         // Identifier characters already schedule an invoked completion.
-        if (wordByte(ch)) return false;
+        if (types.wordByte(ch)) return false;
         if (self.findDocConst(doc)) |opened| {
             if (self.findSessionConst(opened.token)) |session| {
                 if (session.phase == .ready) {
@@ -600,7 +394,7 @@ pub const Manager = struct {
         return self.items.items.len != 0 and context.matches(doc);
     }
 
-    pub fn currentPrefix(self: *const Manager, doc: *const Document, out: *[max_prefix]u8) []const u8 {
+    pub fn currentPrefix(self: *const Manager, doc: *const Document, out: *[types.max_prefix]u8) []const u8 {
         const ctx = self.display_context orelse return "";
         if (ctx.doc != doc or self.items.items.len == 0) return "";
         const sel_idx = @min(self.selected, self.items.items.len - 1);
@@ -706,7 +500,7 @@ pub const Manager = struct {
         const prev_caret = context.caret;
         if (caret > 0 and caret >= prev_caret) {
             if (doc.table.byteAt(caret - 1)) |b| {
-                if (!wordByte(b)) {
+                if (!types.wordByte(b)) {
                     self.hide();
                     return false;
                 }
@@ -716,9 +510,9 @@ pub const Manager = struct {
         const line = doc.table.lineRange(caret_line);
         const delta: isize = @as(isize, @intCast(caret)) - @as(isize, @intCast(prev_caret));
         var kept: usize = 0;
-        var scores: [max_items]struct { tier: u8, score: i32 } = undefined;
-        var prefix_buf: [max_prefix]u8 = undefined;
-        const prefix_start = @max(line.start, caret -| max_prefix);
+        var scores: [types.max_items]struct { tier: u8, score: i32 } = undefined;
+        var prefix_buf: [types.max_prefix]u8 = undefined;
+        const prefix_start = @max(line.start, caret -| types.max_prefix);
         const prefix_len = doc.table.copyRange(prefix_start, caret, &prefix_buf);
         for (self.items.items) |item| {
             if (item.primary >= item.edits.len) continue;
@@ -728,11 +522,10 @@ pub const Manager = struct {
             const match_target = if (item.filter_text.len > 0) item.filter_text else item.label;
             var tier: u8 = 0;
             var score: i32 = 0;
-            if (!rankFilter(prefix_buf[0..prefix_len], match_target, caret - pe.start, &tier, &score)) continue;
+            if (!completion.rankFilter(prefix_buf[0..prefix_len], match_target, caret - pe.start, &tier, &score)) continue;
             scores[kept] = .{ .tier = tier, .score = score };
             const suffix = pe.end -| prev_caret;
             pe.end = @min(caret + suffix, line.end);
-            // Shift any additional edits that appear after the previous caret position.
             for (mutable_item.edits, 0..) |*ed, ei| {
                 if (ei == mutable_item.primary) continue;
                 if (ed.start >= prev_caret) {
@@ -851,7 +644,7 @@ pub const Manager = struct {
 
     pub fn activate(self: *Manager, gpa: Allocator, doc: *Document, workspace: ?[]const u8) void {
         const path = doc.path orelse return;
-        const lang = language(path) orelse return;
+        const lang = types.language(path) orelse return;
         const opened = self.ensureDoc(gpa, doc, path, workspace, lang, false) catch return;
         const session = self.findSession(opened.token) orelse return;
         if (session.phase == .ready) self.open(gpa, session, opened) catch {};
@@ -869,7 +662,7 @@ pub const Manager = struct {
         self.cancelPending(gpa);
         if (explicit) self.hide();
         const path = doc.path orelse return;
-        const lang = language(path) orelse return;
+        const lang = types.language(path) orelse return;
         const selection = doc.cursors.primarySelection();
         if (doc.cursors.items.items.len != 1 or !selection.isEmpty()) return;
         if (explicit) self.failure = null;
@@ -900,7 +693,7 @@ pub const Manager = struct {
         is_retrigger: bool,
     ) void {
         const path = doc.path orelse return;
-        const lang = language(path) orelse return;
+        const lang = types.language(path) orelse return;
         if (doc.cursors.items.items.len != 1) return;
         const caret = doc.cursors.primarySelection().head;
         const opened = self.ensureDoc(gpa, doc, path, workspace, lang, false) catch return;
@@ -910,7 +703,7 @@ pub const Manager = struct {
             self.notify(gpa, session.handle, "$/cancelRequest", .{ .id = ps.id }) catch {};
             self.pending_sig = null;
         }
-        const pos = positionAt(&doc.table, caret) orelse return;
+        const pos = uri_mod.positionAt(&doc.table, caret) orelse return;
         self.open(gpa, session, opened) catch return;
         self.flush(gpa, session, opened) catch return;
         const id = session.nextId();
@@ -934,7 +727,7 @@ pub const Manager = struct {
 
     pub fn requestHover(self: *Manager, gpa: Allocator, doc: *Document, workspace: ?[]const u8, offset: usize) void {
         const path = doc.path orelse return;
-        const lang = language(path) orelse return;
+        const lang = types.language(path) orelse return;
         const opened = self.ensureDoc(gpa, doc, path, workspace, lang, false) catch return;
         const session = self.findSession(opened.token) orelse return;
         if (session.phase != .ready or !session.caps.hover) return;
@@ -943,7 +736,7 @@ pub const Manager = struct {
             self.notify(gpa, session.handle, "$/cancelRequest", .{ .id = ph.id }) catch {};
             self.pending_hover = null;
         }
-        const pos = positionAt(&doc.table, offset) orelse return;
+        const pos = uri_mod.positionAt(&doc.table, offset) orelse return;
         self.open(gpa, session, opened) catch return;
         self.flush(gpa, session, opened) catch return;
         const id = session.nextId();
@@ -961,7 +754,7 @@ pub const Manager = struct {
 
     pub fn requestDefinition(self: *Manager, gpa: Allocator, doc: *Document, workspace: ?[]const u8, offset: usize, explicit: bool) void {
         const path = doc.path orelse return;
-        const lang = language(path) orelse return;
+        const lang = types.language(path) orelse return;
         const opened = self.ensureDoc(gpa, doc, path, workspace, lang, explicit) catch return;
         const session = self.findSession(opened.token) orelse return;
         if (session.phase != .ready or !session.caps.definition) {
@@ -977,7 +770,7 @@ pub const Manager = struct {
             }
             self.pending_def = null;
         }
-        const pos = positionAt(&doc.table, offset) orelse return;
+        const pos = uri_mod.positionAt(&doc.table, offset) orelse return;
         self.open(gpa, session, opened) catch return;
         self.flush(gpa, session, opened) catch return;
         const id = session.nextId();
@@ -996,11 +789,11 @@ pub const Manager = struct {
     pub fn receive(self: *Manager, gpa: Allocator, token: u32, bytes: ?[]const u8, active_doc: ?*Document) bool {
         const session = self.findSession(token) orelse return false;
         const message = bytes orelse return self.lose(gpa, token, active_doc);
-        if (message.len > max_frame) return false;
+        if (message.len > types.max_frame) return false;
         var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();
         const tmp = scratch.allocator();
-        const envelope = readEnvelope(tmp, message) catch return false;
+        const envelope = json_rpc.readEnvelope(tmp, message) catch return false;
         if (envelope.method) |method| {
             if (envelope.id) |id| {
                 self.answer(gpa, tmp, session, method, id, envelope.params) catch {};
@@ -1013,10 +806,10 @@ pub const Manager = struct {
             }
             return false;
         }
-        const id = jsonUInt(envelope.id orelse return false) orelse return false;
+        const id = json_rpc.jsonUInt(envelope.id orelse return false) orelse return false;
         switch (session.phase) {
             .starting => {
-                if (id != initialize_id) return false;
+                if (id != types.initialize_id) return false;
                 const result = envelope.result orelse {
                     const active = if (active_doc) |doc| self.findDoc(doc) else null;
                     if (active != null and active.?.token == token) {
@@ -1024,12 +817,12 @@ pub const Manager = struct {
                     }
                     return self.lose(gpa, token, active_doc);
                 };
-                session.caps = parseCapabilities(gpa, tmp, result) catch return self.lose(gpa, token, active_doc);
+                session.caps = json_rpc.parseCapabilities(gpa, tmp, result) catch return self.lose(gpa, token, active_doc);
                 self.notify(gpa, session.handle, "initialized", struct {}{}) catch return self.lose(gpa, token, active_doc);
                 session.phase = .ready;
                 const blocked = &self.blocked_roots[@backingInt(session.kind)];
                 if (blocked.*) |root| {
-                    if (sameRoot(root, session.root)) {
+                    if (uri_mod.sameRoot(root, session.root)) {
                         gpa.free(root);
                         blocked.* = null;
                     }
@@ -1057,80 +850,9 @@ pub const Manager = struct {
                 };
                 return false;
             },
-            .ready => {
-                if (self.pending) |pending| {
-                    if (pending.context.token == token and id == (pending.id orelse 0)) {
-                        self.pending = null;
-                        const doc = active_doc orelse return false;
-                        if (!pending.context.matches(doc)) return false;
-                        const had_items = self.items.items.len != 0;
-                        const result = envelope.result orelse {
-                            self.hide();
-                            if (pending.explicit) self.failure = session.kind;
-                            return pending.explicit or had_items;
-                        };
-                        self.show(gpa, tmp, result, doc, pending.context) catch {
-                            self.hide();
-                            if (pending.explicit) self.failure = session.kind;
-                            return pending.explicit or had_items;
-                        };
-                        if (self.items.items.len != 0) self.resolveSelected(gpa);
-                        return self.items.items.len != 0 or had_items;
-                    }
-                }
-                if (self.pending_resolve) |pr| {
-                    if (pr.token == token and id == pr.id) {
-                        self.pending_resolve = null;
-                        const result = envelope.result orelse return false;
-                        return self.applyResolvedItem(tmp, pr, result);
-                    }
-                }
-                if (self.pending_sig) |ps| {
-                    if (ps.token == token and id == ps.id) {
-                        self.pending_sig = null;
-                        const doc = active_doc orelse return false;
-                        if (ps.doc != doc or doc.cursors.items.items.len != 1) return false;
-                        const cur_line = doc.table.offsetToLineCol(doc.cursors.primarySelection().head).line;
-                        if (cur_line != ps.line) return false;
-                        const had_sig = self.sig_help != null;
-                        const result = envelope.result orelse {
-                            self.dismissSignatureHelp();
-                            return had_sig;
-                        };
-                        return self.showSignatureHelp(gpa, tmp, result, doc, cur_line) or had_sig;
-                    }
-                }
-                if (self.pending_hover) |ph| {
-                    if (ph.token == token and id == ph.id) {
-                        self.pending_hover = null;
-                        const doc = active_doc orelse return false;
-                        if (ph.doc != doc or ph.revision != doc.table.revision) return false;
-                        const result = envelope.result orelse return false;
-                        return self.showHover(gpa, tmp, result, doc, ph.offset);
-                    }
-                }
-                if (self.pending_def) |pd| {
-                    if (pd.token == token and id == pd.id) {
-                        self.pending_def = null;
-                        if (self.def_result) |*dr| dr.deinit(gpa);
-                        self.def_result = null;
-                        if (envelope.result) |raw| {
-                            if (parseDefinition(gpa, tmp, raw)) |target| {
-                                self.def_result = target;
-                                return true;
-                            } else |_| {}
-                        }
-                        if (pd.explicit) {
-                            self.def_result = .{ .path = &.{}, .line = 0, .character = 0, .empty_explicit = true };
-                            return true;
-                        }
-                        return false;
-                    }
-                }
-                return false;
-            },
+            .ready => return self.handleReadyResponse(gpa, tmp, session, token, id, envelope.result, active_doc),
             .shutdown => {
-                if (id != shutdown_id) return false;
+                if (id != types.shutdown_id) return false;
                 self.send(gpa, session.handle, .{ .jsonrpc = "2.0", .method = "exit" }) catch {
                     self.removeSession(gpa, token);
                     return false;
@@ -1140,6 +862,88 @@ pub const Manager = struct {
             },
             .exiting => return false,
         }
+    }
+
+    fn handleReadyResponse(
+        self: *Manager,
+        gpa: Allocator,
+        tmp: Allocator,
+        session: *Session,
+        token: u32,
+        id: usize,
+        result_opt: ?[]const u8,
+        active_doc: ?*Document,
+    ) bool {
+        if (self.pending) |pending| {
+            if (pending.context.token == token and id == (pending.id orelse 0)) {
+                self.pending = null;
+                const doc = active_doc orelse return false;
+                if (!pending.context.matches(doc)) return false;
+                const had_items = self.items.items.len != 0;
+                const result = result_opt orelse {
+                    self.hide();
+                    if (pending.explicit) self.failure = session.kind;
+                    return pending.explicit or had_items;
+                };
+                self.show(gpa, tmp, result, doc, pending.context) catch {
+                    self.hide();
+                    if (pending.explicit) self.failure = session.kind;
+                    return pending.explicit or had_items;
+                };
+                if (self.items.items.len != 0) self.resolveSelected(gpa);
+                return self.items.items.len != 0 or had_items;
+            }
+        }
+        if (self.pending_resolve) |pr| {
+            if (pr.token == token and id == pr.id) {
+                self.pending_resolve = null;
+                const result = result_opt orelse return false;
+                return self.applyResolvedItem(tmp, pr, result);
+            }
+        }
+        if (self.pending_sig) |ps| {
+            if (ps.token == token and id == ps.id) {
+                self.pending_sig = null;
+                const doc = active_doc orelse return false;
+                if (ps.doc != doc or doc.cursors.items.items.len != 1) return false;
+                const cur_line = doc.table.offsetToLineCol(doc.cursors.primarySelection().head).line;
+                if (cur_line != ps.line) return false;
+                const had_sig = self.sig_help != null;
+                const result = result_opt orelse {
+                    self.dismissSignatureHelp();
+                    return had_sig;
+                };
+                return self.showSignatureHelp(gpa, tmp, result, doc, cur_line) or had_sig;
+            }
+        }
+        if (self.pending_hover) |ph| {
+            if (ph.token == token and id == ph.id) {
+                self.pending_hover = null;
+                const doc = active_doc orelse return false;
+                if (ph.doc != doc or ph.revision != doc.table.revision) return false;
+                const result = result_opt orelse return false;
+                return self.showHover(gpa, tmp, result, doc, ph.offset);
+            }
+        }
+        if (self.pending_def) |pd| {
+            if (pd.token == token and id == pd.id) {
+                self.pending_def = null;
+                if (self.def_result) |*dr| dr.deinit(gpa);
+                self.def_result = null;
+                if (result_opt) |raw| {
+                    if (completion.parseDefinition(gpa, tmp, raw)) |target| {
+                        self.def_result = target;
+                        return true;
+                    } else |_| {}
+                }
+                if (pd.explicit) {
+                    self.def_result = .{ .path = &.{}, .line = 0, .character = 0, .empty_explicit = true };
+                    return true;
+                }
+                return false;
+            }
+        }
+        return false;
     }
 
     fn diagnosticFallbackSource(self: *const Manager, token: u32, buf: *[32]u8) []const u8 {
@@ -1152,8 +956,8 @@ pub const Manager = struct {
     }
 
     fn handleDiagnostics(self: *Manager, gpa: Allocator, tmp: Allocator, token: u32, params: []const u8, active_doc: ?*Document) bool {
-        const fields = objectFields(tmp, params, struct { uri: ?[]const u8 = null, diagnostics: ?[]const u8 = null }) catch return false;
-        const uri = optionalString(tmp, fields.uri, 4096) orelse return false;
+        const fields = json_rpc.objectFields(tmp, params, struct { uri: ?[]const u8 = null, diagnostics: ?[]const u8 = null }) catch return false;
+        const uri = json_rpc.optionalString(tmp, fields.uri, 4096) orelse return false;
         const opened = self.findDocByUri(tmp, token, uri) orelse return false;
         const diags_raw = fields.diagnostics orelse return false;
 
@@ -1174,25 +978,25 @@ pub const Manager = struct {
 
         var positions: PositionCache = .{ .table = &opened.doc.table };
         var count: usize = 0;
-        while (count < max_diagnostics) : (count += 1) {
+        while (count < types.max_diagnostics) : (count += 1) {
             if (json.take(.array_end) catch true) break;
             const raw = json.value(true) catch break;
             if (raw.len == 0 or raw[0] != '{') continue;
-            const df = objectFields(tmp, raw, struct {
+            const df = json_rpc.objectFields(tmp, raw, struct {
                 range: ?[]const u8 = null,
                 severity: ?[]const u8 = null,
                 source: ?[]const u8 = null,
                 message: ?[]const u8 = null,
             }) catch continue;
-            const range_wire = parseRange(tmp, df.range orelse continue) catch continue orelse continue;
+            const range_wire = json_rpc.parseRange(tmp, df.range orelse continue) catch continue orelse continue;
             const br = positions.range(range_wire) orelse continue;
-            const msg_raw = optionalString(tmp, df.message, 512) orelse continue;
-            const msg_clean = cleanDetail(msg_raw);
+            const msg_raw = json_rpc.optionalString(tmp, df.message, 512) orelse continue;
+            const msg_clean = completion.cleanDetail(msg_raw);
             if (msg_clean.len == 0) continue;
-            const src_raw = optionalString(tmp, df.source, 64) orelse "";
-            const src_clean = cleanDetail(src_raw);
+            const src_raw = json_rpc.optionalString(tmp, df.source, 64) orelse "";
+            const src_clean = completion.cleanDetail(src_raw);
             const src_effective = if (src_clean.len > 0) src_clean else fallback_source;
-            const sev: u8 = @intCast(@min(optionalUInt(df.severity) orelse 1, 4));
+            const sev: u8 = @intCast(@min(json_rpc.optionalUInt(df.severity) orelse 1, 4));
             const owned_msg = arena.dupe(u8, msg_clean) catch break;
             const owned_src = if (src_effective.len > 0) (arena.dupe(u8, src_effective) catch break) else "";
             opened.diagnostics.append(gpa, .{
@@ -1224,15 +1028,15 @@ pub const Manager = struct {
         const owned = storage.allocator();
 
         if (result.len == 0 or result[0] != '{') return false;
-        const fields = objectFields(tmp, result, struct {
+        const fields = json_rpc.objectFields(tmp, result, struct {
             detail: ?[]const u8 = null,
             documentation: ?[]const u8 = null,
             additionalTextEdits: ?[]const u8 = null,
         }) catch return false;
 
         var changed = false;
-        if (optionalString(tmp, fields.detail, 160)) |d| {
-            const clean = cleanDetail(d);
+        if (json_rpc.optionalString(tmp, fields.detail, 160)) |d| {
+            const clean = completion.cleanDetail(d);
             if (clean.len > 0 and !std.mem.eql(u8, clean, item.label) and !(item.kind == 14 and std.mem.eql(u8, clean, "keyword"))) {
                 if (!std.mem.eql(u8, clean, item.detail)) {
                     if (owned.dupe(u8, clean)) |dup| {
@@ -1243,7 +1047,7 @@ pub const Manager = struct {
             }
         }
         if (fields.documentation) |doc_raw| {
-            if (extractDocString(tmp, doc_raw)) |doc_text| {
+            if (completion.extractDocString(tmp, doc_raw)) |doc_text| {
                 const cleaned = snippet.cleanMarkdown(owned, doc_text, 1024) catch "";
                 if (cleaned.len > 0 and !std.mem.eql(u8, cleaned, item.documentation)) {
                     item.documentation = cleaned;
@@ -1273,7 +1077,7 @@ pub const Manager = struct {
                 };
                 cand.edits[0] = item.edits[0];
                 var positions: PositionCache = .{ .table = &ctx.doc.table };
-                if (addEdits(tmp, &positions, extra, &cand) catch false) {
+                if (completion.addEdits(tmp, &positions, extra, &cand) catch false) {
                     if (cand.edit_count > 1) {
                         if (owned.dupe(Edit, cand.edits[0..cand.edit_count])) |new_edits| {
                             var ok = true;
@@ -1301,7 +1105,7 @@ pub const Manager = struct {
     fn showSignatureHelp(self: *Manager, gpa: Allocator, tmp: Allocator, result: []const u8, doc: *const Document, line: usize) bool {
         self.dismissSignatureHelp();
         if (result.len == 0 or result[0] != '{') return false;
-        const fields = objectFields(tmp, result, struct {
+        const fields = json_rpc.objectFields(tmp, result, struct {
             signatures: ?[]const u8 = null,
             activeSignature: ?[]const u8 = null,
             activeParameter: ?[]const u8 = null,
@@ -1321,27 +1125,27 @@ pub const Manager = struct {
             if (json.take(.array_end) catch true) break;
             const raw = json.value(true) catch break;
             if (raw.len == 0 or raw[0] != '{') continue;
-            const sf = objectFields(tmp, raw, struct {
+            const sf = json_rpc.objectFields(tmp, raw, struct {
                 label: ?[]const u8 = null,
                 documentation: ?[]const u8 = null,
                 parameters: ?[]const u8 = null,
                 activeParameter: ?[]const u8 = null,
             }) catch continue;
-            const label_raw = optionalString(tmp, sf.label, 512) orelse continue;
-            const label = cleanDetail(label_raw);
+            const label_raw = json_rpc.optionalString(tmp, sf.label, 512) orelse continue;
+            const label = completion.cleanDetail(label_raw);
             if (label.len == 0) continue;
             const owned_label = owned.dupe(u8, label) catch continue;
             var doc_str: []const u8 = "";
             if (sf.documentation) |dr| {
-                if (extractDocString(tmp, dr)) |dt| {
+                if (completion.extractDocString(tmp, dr)) |dt| {
                     doc_str = snippet.cleanMarkdown(owned, dt, 384) catch "";
                 }
             }
             var params_list: std.ArrayList(ParamSpan) = .empty;
             if (sf.parameters) |pr| {
-                parseSigParams(tmp, owned, owned_label, pr, &params_list) catch {};
+                completion.parseSigParams(tmp, owned, owned_label, pr, &params_list) catch {};
             }
-            const item_active_p: ?u32 = if (optionalUInt(sf.activeParameter)) |ap| @intCast(ap) else null;
+            const item_active_p: ?u32 = if (json_rpc.optionalUInt(sf.activeParameter)) |ap| @intCast(ap) else null;
             sigs.append(owned, .{
                 .label = owned_label,
                 .documentation = doc_str,
@@ -1353,8 +1157,8 @@ pub const Manager = struct {
             self.dismissSignatureHelp();
             return false;
         }
-        const active_sig = @min(optionalUInt(fields.activeSignature) orelse 0, sigs.items.len - 1);
-        const top_param = optionalUInt(fields.activeParameter);
+        const active_sig = @min(json_rpc.optionalUInt(fields.activeSignature) orelse 0, sigs.items.len - 1);
+        const top_param = json_rpc.optionalUInt(fields.activeParameter);
         const active_param: usize = sigs.items[active_sig].active_param orelse (top_param orelse 0);
         self.sig_help = .{
             .signatures = sigs.items,
@@ -1369,12 +1173,12 @@ pub const Manager = struct {
     fn showHover(self: *Manager, gpa: Allocator, tmp: Allocator, result: []const u8, doc: *const Document, offset: usize) bool {
         if (result.len == 0 or result[0] == 'n') return false;
         if (result[0] != '{') return false;
-        const fields = objectFields(tmp, result, struct {
+        const fields = json_rpc.objectFields(tmp, result, struct {
             contents: ?[]const u8 = null,
             range: ?[]const u8 = null,
         }) catch return false;
         const contents = fields.contents orelse return false;
-        const raw_text = extractHoverContents(tmp, contents) orelse return false;
+        const raw_text = completion.extractHoverContents(tmp, contents) orelse return false;
         if (raw_text.len == 0) return false;
 
         self.dismissHover();
@@ -1390,7 +1194,7 @@ pub const Manager = struct {
         }
         var br: ?ByteRange = null;
         if (fields.range) |rw| {
-            if (parseRange(tmp, rw) catch null) |r| {
+            if (json_rpc.parseRange(tmp, rw) catch null) |r| {
                 var positions: PositionCache = .{ .table = &doc.table };
                 br = positions.range(r);
             }
@@ -1398,7 +1202,7 @@ pub const Manager = struct {
         if (br == null) {
             const lc = doc.table.offsetToLineCol(offset);
             const line_r = doc.table.lineRange(lc.line);
-            br = fallbackRange(&doc.table, line_r.start, line_r.end, offset);
+            br = completion.fallbackRange(&doc.table, line_r.start, line_r.end, offset);
         }
         self.hover_doc = doc;
         self.hover_info = .{ .text = cleaned, .range = br.?, .offset = offset };
@@ -1406,12 +1210,12 @@ pub const Manager = struct {
     }
 
     fn recordInitializeError(self: *Manager, tmp: Allocator, kind: ServerKind, raw: []const u8) void {
-        const details = objectFields(tmp, raw, struct { message: ?[]const u8 = null }) catch return;
-        const message = optionalString(tmp, details.message, 4096) orelse return;
+        const details = json_rpc.objectFields(tmp, raw, struct { message: ?[]const u8 = null }) catch return;
+        const message = json_rpc.optionalString(tmp, details.message, 4096) orelse return;
         if (message.len == 0) return;
         var len: usize = @min(message.len, self.failure_text.len);
         len = std.mem.indexOfAny(u8, message[0..len], "\x00\r\n") orelse len;
-        while (len != 0 and len < message.len and isContinuation(message[len])) len -= 1;
+        while (len != 0 and len < message.len and uri_mod.isContinuation(message[len])) len -= 1;
         @memcpy(self.failure_text[0..len], message[0..len]);
         self.failure_text_len = len;
         self.failure = kind;
@@ -1435,7 +1239,7 @@ pub const Manager = struct {
         for (self.docs.items) |opened| {
             if (opened.token == token and std.ascii.eqlIgnoreCase(opened.uri, uri)) return opened;
         }
-        const path = uriToWindowsPath(tmp, uri) catch return null;
+        const path = uri_mod.uriToWindowsPath(tmp, uri) catch return null;
         for (self.docs.items) |opened| {
             if (opened.token == token and std.ascii.eqlIgnoreCase(opened.path_lower, path)) return opened;
         }
@@ -1463,11 +1267,11 @@ pub const Manager = struct {
         var scratch: trust_mod.Paths = .{};
         const granted = try trust.authorize(workspace, path, false, &scratch);
         if (self.findDoc(doc)) |opened| {
-            if (sameWorkspace(opened.workspace, granted.folder) and std.mem.eql(u8, opened.path_lower, granted.path)) return opened;
+            if (uri_mod.sameWorkspace(opened.workspace, granted.folder) and std.mem.eql(u8, opened.path_lower, granted.path)) return opened;
             self.forget(gpa, doc);
         }
         const absolute = granted.path;
-        const uri = try fileUri(gpa, absolute);
+        const uri = try uri_mod.fileUri(gpa, absolute);
         errdefer gpa.free(uri);
         const path_lower = try gpa.dupe(u8, absolute);
         errdefer gpa.free(path_lower);
@@ -1492,17 +1296,17 @@ pub const Manager = struct {
 
     fn ensureSession(self: *Manager, gpa: Allocator, kind: ServerKind, granted: trust_mod.Authorization, explicit: bool) !u32 {
         const base_dir = std.fs.path.dirnameWindows(granted.path) orelse return error.InvalidPath;
-        const root = findProjectRoot(base_dir, granted.folder, kind);
+        const root = uri_mod.findProjectRoot(base_dir, granted.folder, kind);
         for (self.sessions.items) |session| {
-            if (session.kind == kind and (session.phase == .starting or session.phase == .ready) and sameRoot(session.root, root))
+            if (session.kind == kind and (session.phase == .starting or session.phase == .ready) and uri_mod.sameRoot(session.root, root))
                 return session.token;
         }
         if (!explicit) {
             if (self.blocked_roots[@backingInt(kind)]) |blocked| {
-                if (sameRoot(blocked, root)) return error.LanguageServerUnavailable;
+                if (uri_mod.sameRoot(blocked, root)) return error.LanguageServerUnavailable;
             }
         }
-        if (self.sessions.items.len >= max_sessions) {
+        if (self.sessions.items.len >= types.max_sessions) {
             for (self.sessions.items, 0..) |session, index| {
                 if (session.phase == .shutdown or session.phase == .exiting) {
                     var retired = self.sessions.swapRemove(index);
@@ -1510,12 +1314,12 @@ pub const Manager = struct {
                     break;
                 }
             }
-            if (self.sessions.items.len >= max_sessions) return error.TooManyLanguageServers;
+            if (self.sessions.items.len >= types.max_sessions) return error.TooManyLanguageServers;
         }
         try self.sessions.ensureUnusedCapacity(gpa, 1);
         const owned_root = try gpa.dupe(u8, root);
         errdefer gpa.free(owned_root);
-        const root_uri = try fileUri(gpa, root);
+        const root_uri = try uri_mod.fileUri(gpa, root);
         errdefer gpa.free(root_uri);
         self.token +%= 1;
         if (self.token == 0) self.token = 1;
@@ -1536,14 +1340,14 @@ pub const Manager = struct {
             null;
         try self.send(gpa, handle, .{
             .jsonrpc = "2.0",
-            .id = initialize_id,
+            .id = types.initialize_id,
             .method = "initialize",
             .params = .{
                 .processId = ExplicitNull{},
                 .clientInfo = .{ .name = "Sweep" },
                 .rootUri = root_uri,
                 .initializationOptions = options,
-                .workspaceFolders = &.{.{ .uri = root_uri, .name = folderName(root) }},
+                .workspaceFolders = &.{.{ .uri = root_uri, .name = uri_mod.folderName(root) }},
                 .capabilities = .{
                     .general = .{ .positionEncodings = &.{"utf-16"} },
                     .workspace = .{ .workspaceFolders = true, .configuration = true },
@@ -1583,7 +1387,7 @@ pub const Manager = struct {
             self.removeSession(gpa, token);
             return;
         }
-        self.send(gpa, session.handle, .{ .jsonrpc = "2.0", .id = shutdown_id, .method = "shutdown" }) catch {
+        self.send(gpa, session.handle, .{ .jsonrpc = "2.0", .id = types.shutdown_id, .method = "shutdown" }) catch {
             self.removeSession(gpa, token);
             return;
         };
@@ -1664,7 +1468,7 @@ pub const Manager = struct {
                 }
             }
         }
-        const position = positionAt(&opened.doc.table, pending.context.caret) orelse return error.InvalidPosition;
+        const position = uri_mod.positionAt(&opened.doc.table, pending.context.caret) orelse return error.InvalidPosition;
         try self.open(gpa, session, opened);
         try self.flush(gpa, session, opened);
         const trigger_text: []const u8 = if (pending.trigger) |byte| &.{byte} else "";
@@ -1688,9 +1492,9 @@ pub const Manager = struct {
         const doc = opened.doc;
         if (doc.usesLargeFileMode()) return error.DocumentTooLarge;
         const end = if (session.caps.sync == .incremental)
-            positionAt(&doc.table, doc.table.totalBytes()) orelse return error.InvalidPosition
+            uri_mod.positionAt(&doc.table, doc.table.totalBytes()) orelse return error.InvalidPosition
         else
-            zero_position;
+            types.zero_position;
         if (session.caps.open_close) {
             try self.notify(gpa, session.handle, "textDocument/didOpen", .{
                 .textDocument = .{ .uri = opened.uri, .languageId = opened.language_id, .version = opened.version, .text = DocText{ .table = &doc.table } },
@@ -1721,11 +1525,11 @@ pub const Manager = struct {
                 .contentChanges = &.{.{ .text = DocText{ .table = table } }},
             });
         } else {
-            const end = positionAt(table, table.totalBytes()) orelse return error.InvalidPosition;
+            const end = uri_mod.positionAt(table, table.totalBytes()) orelse return error.InvalidPosition;
             if (opened.collapsed or opened.changes.items.len == 0) {
                 try self.notify(gpa, session.handle, "textDocument/didChange", .{
                     .textDocument = id,
-                    .contentChanges = &.{.{ .range = Range{ .start = zero_position, .end = opened.synced_end }, .text = DocText{ .table = table } }},
+                    .contentChanges = &.{.{ .range = Range{ .start = types.zero_position, .end = opened.synced_end }, .text = DocText{ .table = table } }},
                 });
             } else {
                 try self.notify(gpa, session.handle, "textDocument/didChange", .{
@@ -1743,10 +1547,10 @@ pub const Manager = struct {
     fn answer(self: *Manager, gpa: Allocator, tmp: Allocator, session: *Session, method: []const u8, id: []const u8, params: ?[]const u8) !void {
         const reply_id: Raw = .{ .bytes = id };
         if (std.mem.eql(u8, method, "workspace/workspaceFolders")) {
-            try self.send(gpa, session.handle, .{ .jsonrpc = "2.0", .id = reply_id, .result = &.{.{ .uri = session.root_uri, .name = folderName(session.root) }} });
+            try self.send(gpa, session.handle, .{ .jsonrpc = "2.0", .id = reply_id, .result = &.{.{ .uri = session.root_uri, .name = uri_mod.folderName(session.root) }} });
         } else if (std.mem.eql(u8, method, "workspace/configuration")) {
-            const fields = try objectFields(tmp, params orelse return, struct { items: ?[]const u8 = null });
-            const count = try arraySize(tmp, fields.items orelse return, 256);
+            const fields = try json_rpc.objectFields(tmp, params orelse return, struct { items: ?[]const u8 = null });
+            const count = try json_rpc.arraySize(tmp, fields.items orelse return, 256);
             try self.send(gpa, session.handle, .{ .jsonrpc = "2.0", .id = reply_id, .result = NullArray{ .len = count } });
         } else if (std.mem.eql(u8, method, "window/workDoneProgress/create") or
             std.mem.eql(u8, method, "window/showMessageRequest") or
@@ -1768,21 +1572,21 @@ pub const Manager = struct {
         var out = std.Io.Writer.Allocating.fromArrayList(gpa, &self.outbound);
         defer {
             self.outbound = out.toArrayList();
-            if (self.outbound.capacity > max_change_text) {
+            if (self.outbound.capacity > types.max_change_text) {
                 self.outbound.deinit(gpa);
                 self.outbound = .empty;
             }
         }
         try std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, &out.writer);
         const bytes = out.written();
-        if (bytes.len > max_frame) return error.LanguageServerMessageTooLarge;
+        if (bytes.len > types.max_frame) return error.LanguageServerMessageTooLarge;
         if (!lspSend(handle, bytes)) return error.LanguageServerSendFailed;
     }
 
     fn show(self: *Manager, gpa: Allocator, tmp: Allocator, result: []const u8, doc: *const Document, context: Context) !void {
         var parsed: Ranked = .{};
         var is_incomplete = false;
-        try bestCompletions(tmp, result, &doc.table, context.caret, &parsed, &is_incomplete);
+        try completion.bestCompletions(tmp, result, &doc.table, context.caret, &parsed, &is_incomplete);
         self.hide();
         if (parsed.len == 0) return;
         self.is_incomplete = is_incomplete;
@@ -1794,10 +1598,10 @@ pub const Manager = struct {
             const candidate = &parsed.items[slot];
             var needed = candidate.label.len + candidate.label_detail.len + candidate.detail.len + candidate.documentation.len + candidate.filter_text.len;
             for (candidate.edits[0..candidate.edit_count]) |edit| needed += edit.text.len;
-            if (needed > max_retained_text - text_bytes) continue;
+            if (needed > types.max_retained_text - text_bytes) continue;
             const edits = try owned.dupe(Edit, candidate.edits[0..candidate.edit_count]);
             for (edits) |*edit| edit.text = try owned.dupe(u8, edit.text);
-            const raw_copy = if (candidate.raw_item.len > 0 and candidate.raw_item.len <= 8192 and text_bytes + needed + candidate.raw_item.len <= max_retained_text)
+            const raw_copy = if (candidate.raw_item.len > 0 and candidate.raw_item.len <= 8192 and text_bytes + needed + candidate.raw_item.len <= types.max_retained_text)
                 try owned.dupe(u8, candidate.raw_item)
             else
                 "";
@@ -1822,1101 +1626,23 @@ pub const Manager = struct {
     }
 };
 
-const ExplicitNull = struct {
-    pub fn jsonStringify(_: ExplicitNull, out: *std.json.Stringify) !void {
-        try out.write(null);
-    }
-};
-
-const NullArray = struct {
-    len: usize,
-
-    pub fn jsonStringify(self: NullArray, out: *std.json.Stringify) !void {
-        try out.beginArray();
-        for (0..self.len) |_| try out.write(null);
-        try out.endArray();
-    }
-};
-
-const Raw = struct {
-    bytes: []const u8,
-
-    pub fn jsonStringify(self: Raw, out: *std.json.Stringify) !void {
-        try out.beginWriteRaw();
-        try out.writer.writeAll(self.bytes);
-        out.endWriteRaw();
-    }
-};
-
-const ContentChanges = struct {
-    opened: *const OpenDoc,
-
-    pub fn jsonStringify(self: ContentChanges, out: *std.json.Stringify) !void {
-        try out.beginArray();
-        for (self.opened.changes.items) |change| {
-            try out.write(.{ .range = change.range, .text = self.opened.text.items[change.offset..][0..change.len] });
-        }
-        try out.endArray();
-    }
-};
-
-const DocText = struct {
-    table: *const PieceTable,
-
-    pub fn jsonStringify(self: DocText, out: *std.json.Stringify) !void {
-        if (self.table.totalBytes() > max_frame) return error.WriteFailed;
-        try out.beginWriteRaw();
-        try out.writer.writeByte('"');
-        var border: [4]u8 = undefined;
-        var border_len: usize = 0;
-        var border_need: usize = 0;
-        for (self.table.pieces.items) |piece| {
-            var bytes = pieceBytes(self.table, piece);
-            if (border_len != 0) {
-                const count = @min(border_need - border_len, bytes.len);
-                @memcpy(border[border_len..][0..count], bytes[0..count]);
-                border_len += count;
-                bytes = bytes[count..];
-                if (border_len < border_need) continue;
-                if (!std.unicode.utf8ValidateSlice(border[0..border_len])) return error.WriteFailed;
-                try out.writer.writeAll(border[0..border_len]);
-                border_len = 0;
-            }
-            if (bytes.len != 0 and bytes[bytes.len - 1] >= 0x80) {
-                var start = bytes.len - 1;
-                while (start > 0 and bytes.len - start < 4 and isContinuation(bytes[start])) start -= 1;
-                const need = std.unicode.utf8ByteSequenceLength(bytes[start]) catch return error.WriteFailed;
-                if (need > bytes.len - start) {
-                    border_len = bytes.len - start;
-                    border_need = need;
-                    @memcpy(border[0..border_len], bytes[start..]);
-                    bytes = bytes[0..start];
-                }
-            }
-            if (!std.unicode.utf8ValidateSlice(bytes)) return error.WriteFailed;
-            while (bytes.len != 0) {
-                const count = @min(bytes.len, 32 * 1024);
-                try std.json.Stringify.encodeJsonStringChars(bytes[0..count], .{}, out.writer);
-                if (out.writer.end > max_frame) return error.WriteFailed;
-                bytes = bytes[count..];
-            }
-        }
-        if (border_len != 0) return error.WriteFailed;
-        try out.writer.writeByte('"');
-        out.endWriteRaw();
-    }
-};
-
-const Piece = @import("../editor/piece_table.zig").Piece;
-
-fn pieceBytes(table: *const PieceTable, piece: Piece) []const u8 {
-    const source: []const u8 = switch (piece.source) {
-        .original => table.original,
-        .add => table.add.items,
-    };
-    return source[piece.start..][0..piece.len];
-}
-
-const RangeIterator = struct {
-    table: *const PieceTable,
-    piece: usize = 0,
-    skip: usize,
-    remaining: usize,
-
-    fn init(table: *const PieceTable, start: usize, end: usize) RangeIterator {
-        return .{ .table = table, .skip = start, .remaining = end - start };
-    }
-
-    fn next(self: *RangeIterator) ?[]const u8 {
-        if (self.remaining == 0) return null;
-        const pieces = self.table.pieces.items;
-        while (self.piece < pieces.len) {
-            const piece = pieces[self.piece];
-            self.piece += 1;
-            if (self.skip >= piece.len) {
-                self.skip -= piece.len;
-                continue;
-            }
-            const size = @min(self.remaining, piece.len - self.skip);
-            const span = pieceBytes(self.table, piece)[self.skip..][0..size];
-            self.remaining -= size;
-            self.skip = 0;
-            return span;
-        }
-        unreachable;
-    }
-};
-
-fn isContinuation(byte: u8) bool {
-    return byte & 0xc0 == 0x80;
-}
-
-fn positionAt(table: *const PieceTable, offset: usize) ?Position {
-    if (offset > table.totalBytes()) return null;
-    if (table.byteAt(offset)) |byte| {
-        if (isContinuation(byte)) return null;
-        if (byte == '\n' and offset != 0 and table.byteAt(offset - 1) == '\r') return null;
-    }
-    const loc = table.offsetToLineCol(offset);
-    var iter = RangeIterator.init(table, offset - loc.col, offset);
-    var units: usize = 0;
-    while (iter.next()) |part| {
-        for (part) |byte| {
-            if (!isContinuation(byte)) units += if (byte >= 0xf0) @as(usize, 2) else 1;
-        }
-    }
-    return .{ .line = loc.line, .character = units };
-}
-
-pub fn utf16ToOffset(table: *const PieceTable, line: usize, character: usize) ?usize {
-    var cache: PositionCache = .{ .table = table };
-    return cache.offset(.{ .line = line, .character = character });
-}
-
-const PositionCache = struct {
-    table: *const PieceTable,
-    entries: [16]struct { pos: Position, offset: usize } = undefined,
-    count: usize = 0,
-    next_slot: usize = 0,
-
-    fn offset(self: *PositionCache, pos: Position) ?usize {
-        if (pos.line >= self.table.lineCount()) return null;
-        for (self.entries[0..self.count]) |entry| {
-            if (entry.pos.line == pos.line and entry.pos.character == pos.character) return entry.offset;
-        }
-        const found = self.findOffset(pos) orelse return null;
-        self.entries[self.next_slot] = .{ .pos = pos, .offset = found };
-        self.next_slot = (self.next_slot + 1) % self.entries.len;
-        self.count = @min(self.count + 1, self.entries.len);
-        return found;
-    }
-
-    fn findOffset(self: *const PositionCache, pos: Position) ?usize {
-        const line = self.table.lineRange(pos.line);
-        var remain = pos.character;
-        var at = line.start;
-        var iter = RangeIterator.init(self.table, line.start, line.end);
-        while (iter.next()) |part| {
-            for (part) |byte| {
-                defer at += 1;
-                if (isContinuation(byte)) continue;
-                if (remain == 0) return at;
-                const units: usize = if (byte >= 0xf0) 2 else 1;
-                if (remain < units) return null; // Inside a UTF-16 surrogate pair.
-                remain -= units;
-            }
-        }
-        return line.end; // LSP clamps columns past the end of the line.
-    }
-
-    fn range(self: *PositionCache, from: Range) ?ByteRange {
-        const start = self.offset(from.start) orelse return null;
-        const end = self.offset(from.end) orelse return null;
-        if (start > end) return null;
-        return .{ .start = start, .end = end };
-    }
-};
-
-fn sameWorkspace(a: ?[]const u8, b: []const u8) bool {
-    return trust_mod.sameFolder(a orelse return false, b);
-}
-
-fn sameRoot(a: []const u8, b: []const u8) bool {
-    return trust_mod.sameFolder(a, b);
-}
-fn hasMarker(dir: []const u8, marker: []const u8) bool {
-    var buf: [4096]u8 = undefined;
-    const trimmed = std.mem.trimEnd(u8, dir, "\\");
-    if (trimmed.len + 1 + marker.len > buf.len) return false;
-    @memcpy(buf[0..trimmed.len], trimmed);
-    buf[trimmed.len] = '\\';
-    @memcpy(buf[trimmed.len + 1 ..][0..marker.len], marker);
-    const total = trimmed.len + 1 + marker.len;
-    return lspPathExists(buf[0..total]);
-}
-
-fn hasLanguageMarker(dir: []const u8, kind: ServerKind) bool {
-    const markers: []const []const u8 = switch (kind) {
-        .typescript => &.{ "tsconfig.json", "jsconfig.json", "package.json" },
-        .python => &.{ "pyrightconfig.json", "pyproject.toml", "setup.py" },
-        .zig => &.{ "build.zig", "build.zig.zon" },
-        .cpp => &.{ "compile_commands.json", ".clangd", "compile_flags.txt", "CMakeLists.txt" },
-        .java => &.{ "pom.xml", "build.gradle", "build.gradle.kts" },
-        .rust => &.{ "Cargo.toml", "rust-project.json" },
-        .go => &.{ "go.work", "go.mod" },
-        .lua => &.{ ".luarc.json", ".luarc.jsonc", "stylua.toml" },
-        .json => &.{ "package.json", "tsconfig.json" },
-        .html, .css => &.{"package.json"},
-        .svelte => &.{ "svelte.config.js", "svelte.config.mjs", "svelte.config.cjs", "svelte.config.ts", "package.json" },
-    };
-    for (markers) |marker| {
-        if (hasMarker(dir, marker)) return true;
-    }
-    return false;
-}
-
-fn findProjectRoot(base_dir: []const u8, ceiling: []const u8, kind: ServerKind) []const u8 {
-    var cur = base_dir;
-    for (0..16) |_| {
-        if (sameRoot(cur, ceiling)) return ceiling;
-        if (!trust_mod.containsPath(ceiling, cur)) break;
-        if (hasLanguageMarker(cur, kind)) return cur;
-        cur = std.fs.path.dirnameWindows(cur) orelse break;
-    }
-    return ceiling;
-}
-
-fn fileUri(gpa: Allocator, path: []const u8) ![]u8 {
-    const unc = std.mem.startsWith(u8, path, "\\\\");
-    if (std.mem.startsWith(u8, path, "\\\\.\\") or std.mem.startsWith(u8, path, "\\\\?\\")) return error.InvalidPath;
-    if (!unc and (path.len < 3 or !std.ascii.isAlphabetic(path[0]) or path[1] != ':' or path[2] != '\\')) return error.InvalidPath;
-    const prefix = if (unc) "file://" else "file:///";
-    const bytes = if (unc) path[2..] else path;
-    var len: usize = prefix.len;
-    for (bytes, 0..) |c, i| len += if (uriByte(c, !unc and i == 1)) @as(usize, 1) else 3;
-    const out = try gpa.alloc(u8, len);
-    var index: usize = prefix.len;
-    @memcpy(out[0..index], prefix);
-    const hex = "0123456789ABCDEF";
-    for (bytes, 0..) |c, i| {
-        if (uriByte(c, !unc and i == 1)) {
-            out[index] = if (c == '\\') '/' else c;
-            index += 1;
-        } else {
-            out[index..][0..3].* = .{ '%', hex[c >> 4], hex[c & 0xf] };
-            index += 3;
-        }
-    }
-    return out;
-}
-
-pub fn uriToWindowsPath(gpa: Allocator, uri: []const u8) ![]u8 {
-    if (!std.ascii.startsWithIgnoreCase(uri, "file://")) return error.InvalidUri;
-    var rest = uri[7..];
-    var buf: std.ArrayList(u8) = .empty;
-    errdefer buf.deinit(gpa);
-
-    if (rest.len > 0 and rest[0] == '/') {
-        rest = rest[1..];
-    } else if (rest.len > 0) {
-        try buf.appendSlice(gpa, "\\\\");
-    }
-
-    var i: usize = 0;
-    while (i < rest.len) {
-        if (rest[i] == '%') {
-            if (i + 2 >= rest.len) return error.InvalidUri;
-            const hi = hexVal(rest[i + 1]) orelse return error.InvalidUri;
-            const lo = hexVal(rest[i + 2]) orelse return error.InvalidUri;
-            const byte = (hi << 4) | lo;
-            if (byte == 0) return error.InvalidUri;
-            try buf.append(gpa, if (byte == '/') '\\' else byte);
-            i += 3;
-        } else {
-            const byte = rest[i];
-            if (byte == 0) return error.InvalidUri;
-            try buf.append(gpa, if (byte == '/') '\\' else byte);
-            i += 1;
-        }
-    }
-    if (!std.unicode.utf8ValidateSlice(buf.items)) return error.InvalidUri;
-    if (std.mem.startsWith(u8, buf.items, "\\\\.\\") or std.mem.startsWith(u8, buf.items, "\\\\?\\")) {
-        return error.InvalidUri;
-    }
-    const items = buf.items;
-    const is_drive = items.len >= 3 and std.ascii.isAlphabetic(items[0]) and items[1] == ':' and items[2] == '\\';
-    const is_unc = items.len >= 5 and std.mem.startsWith(u8, items, "\\\\");
-    if (!is_drive and !is_unc) return error.InvalidUri;
-    return buf.toOwnedSlice(gpa);
-}
-
-fn hexVal(c: u8) ?u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'A'...'F' => c - 'A' + 10,
-        'a'...'f' => c - 'a' + 10,
-        else => null,
-    };
-}
-
-fn uriByte(c: u8, drive_colon: bool) bool {
-    return std.ascii.isAlphanumeric(c) or switch (c) {
-        '-', '.', '_', '~', '\\' => true,
-        ':' => drive_colon,
-        else => false,
-    };
-}
-
-fn folderName(path: []const u8) []const u8 {
-    const name = std.fs.path.basenameWindows(path);
-    return if (name.len == 0) path else name;
-}
-
-const Json = struct {
-    scanner: std.json.Scanner,
-    diagnostics: std.json.Diagnostics = .{},
-    bytes: []const u8,
-    tmp: Allocator,
-
-    fn init(tmp: Allocator, bytes: []const u8) Json {
-        return .{ .scanner = .initCompleteInput(tmp, bytes), .bytes = bytes, .tmp = tmp };
-    }
-
-    fn bind(self: *Json) void {
-        self.scanner.enableDiagnostics(&self.diagnostics);
-    }
-
-    fn peek(self: *Json) !std.json.TokenType {
-        return self.scanner.peekNextTokenType() catch |err| switch (err) {
-            error.BufferUnderrun => unreachable,
-            else => |e| return e,
-        };
-    }
-
-    fn take(self: *Json, wanted: std.json.TokenType) !bool {
-        if (try self.peek() != wanted) return false;
-        _ = try self.scanner.next();
-        return true;
-    }
-
-    fn key(self: *Json) !?[]const u8 {
-        switch (try self.peek()) {
-            .object_end => {
-                _ = try self.scanner.next();
-                return null;
-            },
-            .string => {},
-            else => return error.InvalidJson,
-        }
-        const token = try self.scanner.nextAllocMax(self.tmp, .alloc_if_needed, 256);
-        return switch (token) {
-            .string, .allocated_string => |name| name,
-            else => unreachable,
-        };
-    }
-
-    fn value(self: *Json, keep: bool) ![]const u8 {
-        switch (try self.peek()) {
-            .object_end, .array_end, .end_of_document => return error.InvalidJson,
-            else => {},
-        }
-        const start = self.diagnostics.getByteOffset();
-        try self.scanner.skipValue();
-        return if (keep) self.bytes[@intCast(start)..@intCast(self.diagnostics.getByteOffset())] else "";
-    }
-};
-
-fn objectFields(tmp: Allocator, bytes: []const u8, comptime Fields: type) !Fields {
-    var json = Json.init(tmp, bytes);
-    json.bind();
-    defer json.scanner.deinit();
-    var result: Fields = .{};
-    if (!try json.take(.object_begin)) return error.InvalidJson;
-    while (try json.key()) |key| {
-        var found = false;
-        inline for (@typeInfo(Fields).@"struct".field_names) |name| {
-            if (std.mem.eql(u8, key, name)) {
-                @field(result, name) = try json.value(true);
-                found = true;
-            }
-        }
-        if (!found) _ = try json.value(false);
-    }
-    return result;
-}
-
-fn arraySize(tmp: Allocator, raw: []const u8, limit: usize) !usize {
-    var json = Json.init(tmp, raw);
-    json.bind();
-    defer json.scanner.deinit();
-    if (!try json.take(.array_begin)) return error.InvalidJson;
-    var len: usize = 0;
-    while (!try json.take(.array_end)) {
-        if (len == limit) return error.ValueTooLong;
-        _ = try json.value(false);
-        len += 1;
-    }
-    return len;
-}
-
-const Envelope = struct {
-    id: ?[]const u8 = null,
-    method: ?[]const u8 = null,
-    result: ?[]const u8 = null,
-    failure: ?[]const u8 = null,
-    params: ?[]const u8 = null,
-};
-
-fn readEnvelope(tmp: Allocator, bytes: []const u8) !Envelope {
-    var json = Json.init(tmp, bytes);
-    json.bind();
-    defer json.scanner.deinit();
-    if (!try json.take(.object_begin)) return error.InvalidJson;
-    var result: Envelope = .{};
-    var skip_params = false;
-    while (try json.key()) |key| {
-        if (std.mem.eql(u8, key, "id")) {
-            switch (try json.peek()) {
-                .string, .number => result.id = try json.value(true),
-                else => _ = try json.value(false),
-            }
-        } else if (std.mem.eql(u8, key, "method")) {
-            result.method = jsonString(tmp, try json.value(true), 256);
-            if (result.method) |method| {
-                if (std.mem.eql(u8, method, "window/logMessage") or
-                    std.mem.eql(u8, method, "$/progress") or
-                    std.mem.eql(u8, method, "telemetry/event")) return .{};
-                if (std.mem.eql(u8, method, "textDocument/publishDiagnostics") and bytes.len > 512 * 1024) {
-                    skip_params = true;
-                }
-            }
-        } else if (std.mem.eql(u8, key, "result")) {
-            result.result = try json.value(true);
-        } else if (std.mem.eql(u8, key, "error")) {
-            result.failure = try json.value(true);
-        } else if (std.mem.eql(u8, key, "params")) {
-            result.params = try json.value(!skip_params);
-        } else {
-            _ = try json.value(false);
-        }
-    }
-    if (skip_params) return .{};
-    return result;
-}
-
-fn jsonString(tmp: Allocator, raw: []const u8, limit: usize) ?[]const u8 {
-    if (raw.len < 2 or raw.len > limit * 6 + 2 or raw[0] != '"' or raw[raw.len - 1] != '"') return null;
-    const body = raw[1 .. raw.len - 1];
-    if (std.mem.indexOfScalar(u8, body, '\\') == null) return if (body.len <= limit) body else null;
-    var scanner = std.json.Scanner.initCompleteInput(tmp, raw);
-    defer scanner.deinit();
-    return switch (scanner.nextAllocMax(tmp, .alloc_if_needed, limit) catch return null) {
-        .string, .allocated_string => |text| if (text.len <= limit) text else null,
-        else => null,
-    };
-}
-
-fn jsonUInt(raw: []const u8) ?usize {
-    if (raw.len == 0 or raw.len > 20) return null;
-    for (raw) |byte| {
-        if (!std.ascii.isDigit(byte)) return null;
-    }
-    return std.fmt.parseInt(usize, raw, 10) catch null;
-}
-
-fn optionalString(tmp: Allocator, raw: ?[]const u8, limit: usize) ?[]const u8 {
-    return if (raw) |value| jsonString(tmp, value, limit) else null;
-}
-
-fn optionalUInt(raw: ?[]const u8) ?usize {
-    return if (raw) |value| jsonUInt(value) else null;
-}
-
-fn isTrue(raw: ?[]const u8) bool {
-    return if (raw) |value| std.mem.eql(u8, value, "true") else false;
-}
-
-fn syncKind(raw: ?[]const u8) SyncKind {
-    return switch (optionalUInt(raw) orelse 0) {
-        1 => .full,
-        2 => .incremental,
-        else => .none,
-    };
-}
-
-fn parseTriggerList(gpa: Allocator, tmp: Allocator, raw: []const u8, list: *std.ArrayList([]u8)) !void {
-    var json = Json.init(tmp, raw);
-    json.bind();
-    defer json.scanner.deinit();
-    if (!try json.take(.array_begin)) return;
-    while (!try json.take(.array_end)) {
-        const trigger = jsonString(tmp, try json.value(true), 8) orelse continue;
-        if (trigger.len == 0 or list.items.len >= 32) continue;
-        const owned = try gpa.dupe(u8, trigger);
-        errdefer gpa.free(owned);
-        try list.append(gpa, owned);
-    }
-}
-
-fn providerEnabled(raw: ?[]const u8) bool {
-    const v = raw orelse return false;
-    return v.len > 0 and (std.mem.eql(u8, v, "true") or v[0] == '{');
-}
-
-fn parseCapabilities(gpa: Allocator, tmp: Allocator, result: []const u8) !Capabilities {
-    const outer = try objectFields(tmp, result, struct { capabilities: ?[]const u8 = null });
-    const fields = try objectFields(tmp, outer.capabilities orelse return error.InvalidCapabilities, struct {
-        positionEncoding: ?[]const u8 = null,
-        textDocumentSync: ?[]const u8 = null,
-        completionProvider: ?[]const u8 = null,
-        signatureHelpProvider: ?[]const u8 = null,
-        hoverProvider: ?[]const u8 = null,
-        definitionProvider: ?[]const u8 = null,
-    });
-    if (fields.positionEncoding != null) {
-        const encoding = optionalString(tmp, fields.positionEncoding, 16) orelse return error.InvalidCapabilities;
-        if (!std.mem.eql(u8, encoding, "utf-16")) return error.UnsupportedPositionEncoding;
-    }
-    var caps: Capabilities = .{};
-    errdefer caps.deinit(gpa);
-    if (fields.textDocumentSync) |raw| {
-        if (raw[0] == '{') {
-            const sync = try objectFields(tmp, raw, struct {
-                openClose: ?[]const u8 = null,
-                change: ?[]const u8 = null,
-                save: ?[]const u8 = null,
-            });
-            caps.open_close = isTrue(sync.openClose);
-            caps.sync = syncKind(sync.change);
-            if (sync.save) |save| {
-                if (save[0] == '{') {
-                    const options = try objectFields(tmp, save, struct { includeText: ?[]const u8 = null });
-                    caps.save = true;
-                    caps.include_text = isTrue(options.includeText);
-                } else {
-                    caps.save = isTrue(save);
-                }
-            }
-        } else {
-            caps.sync = syncKind(raw);
-            caps.open_close = caps.sync != .none;
-        }
-    }
-    if (fields.completionProvider) |raw| {
-        if (raw[0] == '{') {
-            caps.completion = true;
-            const completion = try objectFields(tmp, raw, struct {
-                triggerCharacters: ?[]const u8 = null,
-                resolveProvider: ?[]const u8 = null,
-            });
-            caps.completion_resolve = isTrue(completion.resolveProvider);
-            if (completion.triggerCharacters) |triggers| {
-                try parseTriggerList(gpa, tmp, triggers, &caps.triggers);
-            }
-        }
-    }
-    if (fields.signatureHelpProvider) |raw| {
-        if (raw[0] == '{') {
-            caps.signature_help = true;
-            const sh = try objectFields(tmp, raw, struct {
-                triggerCharacters: ?[]const u8 = null,
-                retriggerCharacters: ?[]const u8 = null,
-            });
-            if (sh.triggerCharacters) |triggers| {
-                try parseTriggerList(gpa, tmp, triggers, &caps.sig_triggers);
-            }
-            if (sh.retriggerCharacters) |retriggers| {
-                try parseTriggerList(gpa, tmp, retriggers, &caps.sig_retriggers);
-            }
-        }
-    }
-    caps.hover = providerEnabled(fields.hoverProvider);
-    caps.definition = providerEnabled(fields.definitionProvider);
-    return caps;
-}
-
-const WireEdit = struct {
-    range: ?[]const u8 = null,
-    insert: ?[]const u8 = null,
-    replace: ?[]const u8 = null,
-    newText: ?[]const u8 = null,
-};
-
-const Candidate = struct {
-    kind: u8,
-    insert_format: u8,
-    deprecated: bool,
-    tier: u8,
-    preselect: bool,
-    score: i32,
-    label: []const u8,
-    label_detail: []const u8,
-    detail: []const u8,
-    documentation: []const u8,
-    filter_text: []const u8,
-    sort_text: []const u8,
-    raw_item: []const u8,
-    edit_count: usize,
-    primary: usize,
-    edits: [max_extra_edits + 1]Edit,
-};
-
-const Ranked = struct {
-    // Move only byte-sized indices when inserting into the sorted result.
-    items: [max_items]Candidate = undefined,
-    order: [max_items]u8 = undefined,
-    len: usize = 0,
-
-    fn lessThan(a: *const Candidate, b: *const Candidate) bool {
-        if (a.tier != b.tier) return a.tier < b.tier;
-        if (a.preselect != b.preselect) return a.preselect;
-        if (a.tier <= 1) {
-            const ord = std.mem.order(u8, a.sort_text, b.sort_text);
-            if (ord != .eq) return ord == .lt;
-            if (a.score != b.score) return a.score > b.score;
-            return a.label.len < b.label.len;
-        }
-        if (a.score != b.score) return a.score > b.score;
-        return std.mem.order(u8, a.sort_text, b.sort_text) == .lt;
-    }
-
-    fn insertion(self: *const Ranked, cand: *const Candidate) usize {
-        var low: usize = 0;
-        var high: usize = self.len;
-        while (low < high) {
-            const mid = low + (high - low) / 2;
-            if (lessThan(cand, &self.items[self.order[mid]])) {
-                high = mid;
-            } else {
-                low = mid + 1;
-            }
-        }
-        return low;
-    }
-
-    fn put(self: *Ranked, at: usize, candidate: *const Candidate) void {
-        const slot = if (self.len < max_items) blk: {
-            defer self.len += 1;
-            break :blk @as(u8, @intCast(self.len));
-        } else self.order[max_items - 1];
-        @memmove(self.order[at + 1 .. self.len], self.order[at .. self.len - 1]);
-        self.order[at] = slot;
-        const entry = &self.items[slot];
-        entry.* = candidate.*;
-        @memcpy(entry.edits[0..candidate.edit_count], candidate.edits[0..candidate.edit_count]);
-    }
-};
-
-fn cleanLabel(raw: []const u8) []const u8 {
-    var s = raw;
-    if (std.mem.startsWith(u8, s, "\xe2\x80\xa2")) s = s[3..];
-    return std.mem.trimStart(u8, s, " ");
-}
-
-fn cleanDetail(raw: []const u8) []const u8 {
-    var s = std.mem.trim(u8, raw, " \t\r\n");
-    if (std.mem.indexOfAny(u8, s, "\r\n")) |nl| s = s[0..nl];
-    return s;
-}
-
-fn extractDocString(tmp: Allocator, raw: []const u8) ?[]const u8 {
-    if (raw.len == 0) return null;
-    if (raw[0] == '"') return jsonString(tmp, raw, 4096);
-    if (raw[0] == '{') {
-        const fields = objectFields(tmp, raw, struct { value: ?[]const u8 = null }) catch return null;
-        return optionalString(tmp, fields.value, 4096);
-    }
-    return null;
-}
-
-fn extractHoverContents(tmp: Allocator, raw: []const u8) ?[]const u8 {
-    if (raw.len == 0) return null;
-    if (raw[0] == '"') return jsonString(tmp, raw, 8192);
-    if (raw[0] == '{') {
-        const fields = objectFields(tmp, raw, struct { value: ?[]const u8 = null }) catch return null;
-        return optionalString(tmp, fields.value, 8192);
-    }
-    if (raw[0] == '[') {
-        var json = Json.init(tmp, raw);
-        json.bind();
-        defer json.scanner.deinit();
-        if (!(json.take(.array_begin) catch return null)) return null;
-        var combined: std.ArrayList(u8) = .empty;
-        while (!(json.take(.array_end) catch true)) {
-            const elem = json.value(true) catch break;
-            const part = extractHoverContents(tmp, elem) orelse continue;
-            if (part.len == 0) continue;
-            if (combined.items.len > 0) combined.appendSlice(tmp, "\n\n") catch break;
-            combined.appendSlice(tmp, part) catch break;
-            if (combined.items.len >= 4096) break;
-        }
-        return if (combined.items.len > 0) combined.items else null;
-    }
-    return null;
-}
-
-fn parseSigParams(
-    tmp: Allocator,
-    owned: Allocator,
-    sig_label: []const u8,
-    raw: []const u8,
-    out: *std.ArrayList(ParamSpan),
-) !void {
-    var json = Json.init(tmp, raw);
-    json.bind();
-    defer json.scanner.deinit();
-    if (!try json.take(.array_begin)) return;
-    while (!try json.take(.array_end)) {
-        if (out.items.len >= 24) break;
-        const p_raw = try json.value(true);
-        if (p_raw.len == 0 or p_raw[0] != '{') continue;
-        const pf = objectFields(tmp, p_raw, struct { label: ?[]const u8 = null }) catch continue;
-        const lbl = pf.label orelse continue;
-        if (lbl.len > 0 and lbl[0] == '[') {
-            var arr = Json.init(tmp, lbl);
-            arr.bind();
-            defer arr.scanner.deinit();
-            if (!(arr.take(.array_begin) catch continue)) continue;
-            const p0 = optionalUInt(arr.value(true) catch null) orelse continue;
-            const p1 = optionalUInt(arr.value(true) catch null) orelse continue;
-            const b0 = utf16UnitToByte(sig_label, p0);
-            const b1 = utf16UnitToByte(sig_label, p1);
-            if (b1 > b0) try out.append(owned, .{ .start = @intCast(b0), .end = @intCast(b1) });
-        } else if (lbl.len > 0 and lbl[0] == '"') {
-            const sub = jsonString(tmp, lbl, 256) orelse continue;
-            if (sub.len == 0) continue;
-            if (std.mem.indexOf(u8, sig_label, sub)) |idx| {
-                try out.append(owned, .{ .start = @intCast(idx), .end = @intCast(idx + sub.len) });
-            }
-        }
-    }
-}
-
-fn utf16UnitToByte(utf8: []const u8, target_units: usize) usize {
-    var units: usize = 0;
-    var i: usize = 0;
-    while (i < utf8.len) {
-        if (units >= target_units) return i;
-        const b = utf8[i];
-        if (!isContinuation(b)) {
-            units += if (b >= 0xF0) @as(usize, 2) else 1;
-        }
-        i += 1;
-    }
-    return utf8.len;
-}
-
-fn parseDefinition(gpa: Allocator, tmp: Allocator, raw: []const u8) !?DefinitionTarget {
-    if (raw.len == 0 or raw[0] == 'n') return null;
-    const obj = if (raw[0] == '[') blk: {
-        var json = Json.init(tmp, raw);
-        json.bind();
-        defer json.scanner.deinit();
-        if (!try json.take(.array_begin)) return null;
-        if (try json.take(.array_end)) return null;
-        break :blk try json.value(true);
-    } else raw;
-    if (obj.len == 0 or obj[0] != '{') return null;
-    const fields = try objectFields(tmp, obj, struct {
-        uri: ?[]const u8 = null,
-        range: ?[]const u8 = null,
-        targetUri: ?[]const u8 = null,
-        targetSelectionRange: ?[]const u8 = null,
-        targetRange: ?[]const u8 = null,
-    });
-    const uri_raw = fields.targetUri orelse fields.uri orelse return null;
-    const uri = jsonString(tmp, uri_raw, 4096) orelse return null;
-    const range_raw = fields.targetSelectionRange orelse fields.targetRange orelse fields.range orelse return null;
-    const range = try parseRange(tmp, range_raw) orelse return null;
-    const path = try uriToWindowsPath(gpa, uri);
-    return .{
-        .path = path,
-        .line = range.start.line,
-        .character = range.start.character,
-        .empty_explicit = false,
-    };
-}
-
-const DefaultEdit = struct {
-    range: ?ByteRange = null,
-    format: usize = 1,
-};
-
-fn bestCompletions(
-    tmp: Allocator,
-    response: []const u8,
-    table: *const PieceTable,
-    caret: usize,
-    ranked: *Ranked,
-    out_incomplete: *bool,
-) !void {
-    out_incomplete.* = false;
-    var positions: PositionCache = .{ .table = table };
-    const caret_position = positionAt(table, caret) orelse return error.InvalidPosition;
-    const line = table.lineRange(caret_position.line);
-    var defaults: DefaultEdit = .{};
-    const array = switch (response[0]) {
-        'n' => return,
-        '[' => response,
-        '{' => blk: {
-            const list = try objectFields(tmp, response, struct {
-                isIncomplete: ?[]const u8 = null,
-                items: ?[]const u8 = null,
-                itemDefaults: ?[]const u8 = null,
-            });
-            out_incomplete.* = isTrue(list.isIncomplete);
-            if (list.itemDefaults) |raw| {
-                const fields = try objectFields(tmp, raw, struct { editRange: ?[]const u8 = null, insertTextFormat: ?[]const u8 = null });
-                defaults.format = optionalUInt(fields.insertTextFormat) orelse 1;
-                if (fields.editRange) |range| {
-                    const shape = try objectFields(tmp, range, struct { start: ?[]const u8 = null, insert: ?[]const u8 = null, replace: ?[]const u8 = null });
-                    const edit: WireEdit = if (shape.start != null)
-                        .{ .range = range }
-                    else
-                        .{ .insert = shape.insert, .replace = shape.replace };
-                    defaults.range = try primaryRange(tmp, &positions, edit, caret_position.line, caret) orelse return error.InvalidCompletion;
-                }
-            }
-            break :blk list.items orelse return error.InvalidCompletion;
-        },
-        else => return error.InvalidCompletion,
-    };
-    const fallback = fallbackRange(table, line.start, line.end, caret);
-    const prefix_start = caret -| @as(usize, max_prefix);
-    var prefix_buf: [max_prefix]u8 = undefined;
-    const prefix_size = table.copyRange(@max(prefix_start, line.start), caret, &prefix_buf);
-    const prefix = prefix_buf[0..prefix_size];
-    var json = Json.init(tmp, array);
-    json.bind();
-    defer json.scanner.deinit();
-    if (!try json.take(.array_begin)) return error.InvalidCompletion;
-    var examined: usize = 0;
-    while (examined < max_examined_items and !try json.take(.array_end)) : (examined += 1) {
-        const raw = try json.value(true);
-        if (raw[0] != '{') continue;
-        const fields = try objectFields(tmp, raw, struct {
-            label: ?[]const u8 = null,
-            labelDetails: ?[]const u8 = null,
-            kind: ?[]const u8 = null,
-            detail: ?[]const u8 = null,
-            documentation: ?[]const u8 = null,
-            deprecated: ?[]const u8 = null,
-            tags: ?[]const u8 = null,
-            preselect: ?[]const u8 = null,
-            sortText: ?[]const u8 = null,
-            filterText: ?[]const u8 = null,
-            insertText: ?[]const u8 = null,
-            insertTextFormat: ?[]const u8 = null,
-            textEdit: ?[]const u8 = null,
-            textEditText: ?[]const u8 = null,
-            additionalTextEdits: ?[]const u8 = null,
-        });
-        const raw_label = optionalString(tmp, fields.label, 512) orelse continue;
-        var label = cleanLabel(raw_label);
-        if (label.len == 0 or std.mem.indexOfAny(u8, label, "\x00\r\n") != null) continue;
-        const format = optionalUInt(fields.insertTextFormat) orelse defaults.format;
-        if (format != 1 and format != 2) continue;
-        const kind: u8 = @intCast(@min(optionalUInt(fields.kind) orelse 0, 255));
-        const sort_text = optionalString(tmp, fields.sortText, 512) orelse label;
-        const is_preselect = isTrue(fields.preselect);
-        var range = defaults.range orelse fallback;
-        const filter = cleanLabel(optionalString(tmp, fields.filterText, 512) orelse label);
-        var text: []const u8 = undefined;
-        var tier: u8 = 0;
-        var score: i32 = 0;
-        if (fields.textEdit) |wire| {
-            if (wire[0] != '{') continue;
-            const edit = try objectFields(tmp, wire, WireEdit);
-            range = try primaryRange(tmp, &positions, edit, caret_position.line, caret) orelse continue;
-            if (!rankFilter(prefix, filter, caret - range.start, &tier, &score)) continue;
-            text = optionalString(tmp, edit.newText, max_edit_text) orelse continue;
-        } else {
-            if (!rankFilter(prefix, filter, caret - range.start, &tier, &score)) continue;
-            const insertion = if (defaults.range != null) fields.textEditText orelse fields.insertText else fields.insertText;
-            text = if (insertion) |value| jsonString(tmp, value, max_edit_text) orelse continue else label;
-        }
-
-        var label_detail: []const u8 = "";
-        var detail: []const u8 = "";
-        if (fields.labelDetails) |ld| {
-            if (ld.len != 0 and ld[0] == '{') {
-                const LabelDetails = struct { detail: ?[]const u8 = null, description: ?[]const u8 = null };
-                const ld_fields = objectFields(tmp, ld, LabelDetails) catch LabelDetails{};
-                if (optionalString(tmp, ld_fields.detail, 96)) |d| {
-                    label_detail = cleanDetail(d);
-                }
-                if (optionalString(tmp, ld_fields.description, 120)) |d| {
-                    detail = cleanDetail(d);
-                }
-            }
-        }
-        if (optionalString(tmp, fields.detail, 160)) |d| {
-            const cleaned = cleanDetail(d);
-            if (cleaned.len != 0) detail = cleaned;
-        }
-        // Smart clangd signature split when label is "func(args)" and filter is "func".
-        if (label_detail.len == 0 and filter.len > 0 and filter.len < label.len and label[filter.len] == '(' and
-            std.mem.startsWith(u8, label, filter))
-        {
-            label_detail = label[filter.len..];
-            label = label[0..filter.len];
-        }
-        if (std.mem.eql(u8, detail, label) or (kind == 14 and std.mem.eql(u8, detail, "keyword"))) {
-            detail = "";
-        }
-
-        var documentation: []const u8 = "";
-        if (fields.documentation) |doc_raw| {
-            if (extractDocString(tmp, doc_raw)) |doc_text| {
-                documentation = snippet.cleanMarkdown(tmp, doc_text, 1024) catch "";
-            }
-        }
-
-        const is_deprecated = isTrue(fields.deprecated) or hasDeprecatedTag(tmp, fields.tags);
-
-        var candidate: Candidate = .{
-            .kind = kind,
-            .insert_format = @intCast(format),
-            .deprecated = is_deprecated,
-            .tier = tier,
-            .preselect = is_preselect,
-            .score = score,
-            .label = label,
-            .label_detail = label_detail,
-            .detail = detail,
-            .documentation = documentation,
-            .filter_text = filter,
-            .sort_text = sort_text,
-            .raw_item = raw,
-            .edit_count = 1,
-            .primary = 0,
-            .edits = undefined,
-        };
-        const rank = ranked.insertion(&candidate);
-        if (rank == max_items) continue;
-        candidate.edits[0] = .{ .start = range.start, .end = range.end, .text = text };
-        if (fields.additionalTextEdits) |extra| {
-            if (!try addEdits(tmp, &positions, extra, &candidate)) continue;
-        }
-        ranked.put(rank, &candidate);
-    }
-}
-
-fn hasDeprecatedTag(tmp: Allocator, raw_opt: ?[]const u8) bool {
-    const raw = raw_opt orelse return false;
-    if (raw.len == 0 or raw[0] != '[') return false;
-    var json = Json.init(tmp, raw);
-    json.bind();
-    defer json.scanner.deinit();
-    if (!(json.take(.array_begin) catch return false)) return false;
-    while (!(json.take(.array_end) catch true)) {
-        const val = json.value(true) catch break;
-        if (optionalUInt(val) == 1) return true;
-    }
-    return false;
-}
-
-fn rankFilter(before_caret: []const u8, filter: []const u8, units: usize, out_tier: *u8, out_score: *i32) bool {
-    if (units == 0 or units > before_caret.len) {
-        out_tier.* = 0;
-        out_score.* = 0;
-        return true;
-    }
-    const typed = before_caret[before_caret.len - units ..];
-    const score = fuzzy.matchScore(typed, filter) orelse return false;
-    if (typed.len >= 2 and score < 0) return false;
-    out_tier.* = if (std.mem.startsWith(u8, filter, typed))
-        0
-    else if (filter.len >= typed.len and std.ascii.eqlIgnoreCase(filter[0..typed.len], typed))
-        1
-    else
-        2;
-    out_score.* = score;
-    return true;
-}
-
-fn parsePosition(tmp: Allocator, bytes: []const u8) !?Position {
-    if (bytes[0] != '{') return null;
-    const fields = try objectFields(tmp, bytes, struct { line: ?[]const u8 = null, character: ?[]const u8 = null });
-    return .{
-        .line = optionalUInt(fields.line) orelse return null,
-        .character = optionalUInt(fields.character) orelse return null,
-    };
-}
-
-fn parseRange(tmp: Allocator, raw: []const u8) !?Range {
-    if (raw[0] != '{') return null;
-    const fields = try objectFields(tmp, raw, struct { start: ?[]const u8 = null, end: ?[]const u8 = null });
-    const start = try parsePosition(tmp, fields.start orelse return null) orelse return null;
-    const end = try parsePosition(tmp, fields.end orelse return null) orelse return null;
-    if (start.line > end.line or (start.line == end.line and start.character > end.character)) return null;
-    return .{ .start = start, .end = end };
-}
-
-fn primaryRange(tmp: Allocator, positions: *PositionCache, edit: WireEdit, caret_line: usize, caret: usize) !?ByteRange {
-    const raw = edit.range orelse edit.replace orelse return null;
-    const replace = try parseRange(tmp, raw) orelse return null;
-    if (replace.start.line != caret_line or replace.end.line != caret_line) return null;
-    const range = positions.range(replace) orelse return null;
-    if (range.start > caret or range.end < caret) return null;
-    if (edit.range == null) {
-        const insert = try parseRange(tmp, edit.insert orelse return null) orelse return null;
-        if (insert.start.line != caret_line or insert.end.line != caret_line or
-            insert.start.character != replace.start.character or insert.end.character > replace.end.character) return null;
-        const insertion = positions.range(insert) orelse return null;
-        if (insertion.end < caret) return null;
-    }
-    return range;
-}
-
-fn addEdits(tmp: Allocator, positions: *PositionCache, bytes: []const u8, candidate: *Candidate) !bool {
-    var json = Json.init(tmp, bytes);
-    json.bind();
-    defer json.scanner.deinit();
-    if (!try json.take(.array_begin)) return false;
-    var text_bytes = candidate.edits[0].text.len;
-    while (!try json.take(.array_end)) {
-        if (candidate.edit_count == candidate.edits.len) return false;
-        const raw = try json.value(true);
-        if (raw[0] != '{') return false;
-        const fields = try objectFields(tmp, raw, WireEdit);
-        const range = try parseRange(tmp, fields.range orelse return false) orelse return false;
-        const normalized = positions.range(range) orelse return false;
-        const text = optionalString(tmp, fields.newText, max_edit_text) orelse return false;
-        if (text.len > max_retained_text - text_bytes) return false;
-        text_bytes += text.len;
-        const edit = Edit{ .start = normalized.start, .end = normalized.end, .text = text };
-        var i = candidate.edit_count;
-        while (i > 0 and candidate.edits[i - 1].start > edit.start) : (i -= 1) {
-            candidate.edits[i] = candidate.edits[i - 1];
-        }
-        if (i == 0 or i <= candidate.primary) candidate.primary += 1;
-        candidate.edits[i] = edit;
-        candidate.edit_count += 1;
-    }
-    const edits = candidate.edits[0..candidate.edit_count];
-    for (edits[1..], edits[0 .. edits.len - 1]) |current, previous| {
-        if (previous.end > current.start or previous.start == current.start) return false;
-    }
-    return true;
-}
-
-fn fallbackRange(table: *const PieceTable, line_start: usize, line_end: usize, caret: usize) ByteRange {
-    var buf: [2 * max_prefix]u8 = undefined;
-    const start = @max(line_start, caret -| @as(usize, max_prefix));
-    const end = @min(line_end, caret +| max_prefix);
-    const len = table.copyRange(start, end, &buf);
-    var first = caret - start;
-    var last = first;
-    while (first > 0 and wordByte(buf[first - 1])) first -= 1;
-    while (last < len and wordByte(buf[last])) last += 1;
-    if ((first == 0 and start != line_start and wordByte(table.byteAt(start - 1).?)) or
-        (last == len and end != line_end and wordByte(table.byteAt(end).?)))
-        return .{ .start = caret, .end = caret };
-    return .{ .start = start + first, .end = start + last };
-}
-
-fn wordByte(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '_' or c == '$' or c >= 0x80;
-}
-
 test "LSP language detection supports all 11 families" {
-    try std.testing.expectEqual(ServerKind.cpp, language("src/main.cpp").?.kind);
-    try std.testing.expectEqualStrings("cpp", language("src/main.cpp").?.id);
-    try std.testing.expectEqualStrings("c", language("include/header.c").?.id);
-    try std.testing.expectEqual(ServerKind.cpp, language("include/header.h").?.kind);
-    try std.testing.expectEqual(ServerKind.typescript, language("index.tsx").?.kind);
-    const svelte = language("src\\routes\\+page.SVELTE").?;
+    try std.testing.expectEqual(ServerKind.cpp, types.language("src/main.cpp").?.kind);
+    try std.testing.expectEqualStrings("cpp", types.language("src/main.cpp").?.id);
+    try std.testing.expectEqualStrings("c", types.language("include/header.c").?.id);
+    try std.testing.expectEqual(ServerKind.cpp, types.language("include/header.h").?.kind);
+    try std.testing.expectEqual(ServerKind.typescript, types.language("index.tsx").?.kind);
+    const svelte = types.language("src\\routes\\+page.SVELTE").?;
     try std.testing.expectEqual(ServerKind.svelte, svelte.kind);
     try std.testing.expectEqualStrings("svelte", svelte.id);
-    try std.testing.expectEqual(ServerKind.python, language("app.py").?.kind);
-    try std.testing.expectEqual(ServerKind.zig, language("build.zig").?.kind);
-    try std.testing.expectEqual(ServerKind.rust, language("lib.rs").?.kind);
-    try std.testing.expectEqual(ServerKind.go, language("main.go").?.kind);
-    try std.testing.expectEqual(ServerKind.lua, language("init.lua").?.kind);
-    try std.testing.expectEqual(ServerKind.json, language("package.json").?.kind);
-    try std.testing.expectEqual(ServerKind.html, language("index.html").?.kind);
-    try std.testing.expectEqual(ServerKind.css, language("styles.scss").?.kind);
+    try std.testing.expectEqual(ServerKind.python, types.language("app.py").?.kind);
+    try std.testing.expectEqual(ServerKind.zig, types.language("build.zig").?.kind);
+    try std.testing.expectEqual(ServerKind.rust, types.language("lib.rs").?.kind);
+    try std.testing.expectEqual(ServerKind.go, types.language("main.go").?.kind);
+    try std.testing.expectEqual(ServerKind.lua, types.language("init.lua").?.kind);
+    try std.testing.expectEqual(ServerKind.json, types.language("package.json").?.kind);
+    try std.testing.expectEqual(ServerKind.html, types.language("index.html").?.kind);
+    try std.testing.expectEqual(ServerKind.css, types.language("styles.scss").?.kind);
 }
 
 test "LSP ranking prefers prefix matches, splits clangd signatures, and accepts snippets" {
@@ -2935,11 +1661,11 @@ test "LSP ranking prefers prefix matches, splits clangd signatures, and accepts 
         \\  {"label":"connect(int fd)","kind":3,"filterText":"connect","insertText":"connect(${1:fd})","insertTextFormat":2,"detail":"int","sortText":"03"}
         \\]}
     ;
-    try bestCompletions(scratch.allocator(), response, &table, 3, &ranked, &incomplete);
+    try completion.bestCompletions(scratch.allocator(), response, &table, 3, &ranked, &incomplete);
     try std.testing.expect(incomplete);
     try std.testing.expectEqual(@as(usize, 4), ranked.len);
     try std.testing.expectEqualStrings("const_cast", ranked.items[ranked.order[0]].label);
-    try std.testing.expectEqualStrings("", ranked.items[ranked.order[0]].detail); // suppressed redundant "keyword"
+    try std.testing.expectEqualStrings("", ranked.items[ranked.order[0]].detail);
     try std.testing.expectEqualStrings("connect", ranked.items[ranked.order[1]].label);
     try std.testing.expectEqualStrings("(int fd)", ranked.items[ranked.order[1]].label_detail);
     try std.testing.expectEqual(@as(u8, 2), ranked.items[ranked.order[1]].insert_format);
@@ -3003,7 +1729,7 @@ test "ZLS completion triggers follow server capabilities after startup" {
 
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
-    const caps = try parseCapabilities(allocator, scratch.allocator(),
+    const caps = try json_rpc.parseCapabilities(allocator, scratch.allocator(),
         \\{"capabilities":{"completionProvider":{"triggerCharacters":[".","@","]","\"","/"]}}}
     );
     var sessions = [_]Session{.{ .kind = .zig, .token = 1, .handle = undefined, .root = undefined, .root_uri = undefined, .phase = .ready, .caps = caps }};
@@ -3044,10 +1770,10 @@ test "LSP positions count surrogate pairs and exclude CRLF" {
     const allocator = std.testing.allocator;
     var table = try PieceTable.initFromBytes(allocator, "x😀y\r\năβ");
     defer table.deinit(allocator);
-    try std.testing.expectEqual(Position{ .line = 0, .character = 3 }, positionAt(&table, 5).?);
-    try std.testing.expectEqual(Position{ .line = 0, .character = 4 }, positionAt(&table, 6).?);
-    try std.testing.expect(positionAt(&table, 7) == null);
-    try std.testing.expectEqual(Position{ .line = 1, .character = 1 }, positionAt(&table, 10).?);
+    try std.testing.expectEqual(Position{ .line = 0, .character = 3 }, uri_mod.positionAt(&table, 5).?);
+    try std.testing.expectEqual(Position{ .line = 0, .character = 4 }, uri_mod.positionAt(&table, 6).?);
+    try std.testing.expect(uri_mod.positionAt(&table, 7) == null);
+    try std.testing.expectEqual(Position{ .line = 1, .character = 1 }, uri_mod.positionAt(&table, 10).?);
     var positions: PositionCache = .{ .table = &table };
     try std.testing.expect(positions.offset(.{ .line = 0, .character = 2 }) == null);
     try std.testing.expectEqual(@as(usize, 5), positions.offset(.{ .line = 0, .character = 3 }).?);
@@ -3083,7 +1809,7 @@ test "LSP URI decoding, diagnostics shifting, signature help, and definition par
     const def_json =
         \\[{"targetUri":"file:///C:/proj/other.zig","targetSelectionRange":{"start":{"line":9,"character":4},"end":{"line":9,"character":7}}}]
     ;
-    var def = (try parseDefinition(allocator, scratch.allocator(), def_json)).?;
+    var def = (try completion.parseDefinition(allocator, scratch.allocator(), def_json)).?;
     defer def.deinit(allocator);
     try std.testing.expectEqualStrings("C:\\proj\\other.zig", def.path);
     try std.testing.expectEqual(@as(usize, 9), def.line);
