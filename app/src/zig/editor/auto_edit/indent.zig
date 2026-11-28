@@ -1,6 +1,7 @@
 const std = @import("std");
 const pt = @import("../piece_table.zig");
 const syntax = @import("../syntax.zig");
+const keywords = @import("../syntax/keywords.zig");
 const visual_col = @import("../visual_col.zig");
 const context = @import("context.zig");
 
@@ -185,7 +186,7 @@ fn stripTrailingCommentAndWs(lang: Language, before: []const u8) []const u8 {
             i += 1;
             continue;
         }
-        if (context.hasSlashLineComment(lang) and c == '/' and i + 1 < before.len and before[i + 1] == '/') {
+        if (lang.hasSlashLineComment() and c == '/' and i + 1 < before.len and before[i + 1] == '/') {
             end = i;
             break;
         }
@@ -197,7 +198,7 @@ fn stripTrailingCommentAndWs(lang: Language, before: []const u8) []const u8 {
             end = i;
             break;
         }
-        if (context.hasSlashBlockComment(lang) and c == '/' and i + 1 < before.len and before[i + 1] == '*') {
+        if (lang.hasSlashBlockComment() and c == '/' and i + 1 < before.len and before[i + 1] == '*') {
             last_block_start = i;
             if (std.mem.indexOfPos(u8, before, i + 2, "*/")) |close| {
                 i = close + 2;
@@ -273,28 +274,24 @@ fn isPythonDedentStatement(code_before: []const u8) bool {
 
 fn startsWithKeyword(s: []const u8, kw: []const u8) bool {
     if (!std.mem.startsWith(u8, s, kw)) return false;
-    return s.len == kw.len or !isIdentByte(s[kw.len]);
+    return s.len == kw.len or !keywords.isIdentChar(s[kw.len]);
 }
 
 fn endsWithKeyword(s: []const u8, kw: []const u8) bool {
     if (!std.mem.endsWith(u8, s, kw)) return false;
     if (s.len == kw.len) return true;
-    return !isIdentByte(s[s.len - kw.len - 1]);
+    return !keywords.isIdentChar(s[s.len - kw.len - 1]);
 }
 
 fn containsKeyword(s: []const u8, kw: []const u8) bool {
     var pos: usize = 0;
     while (std.mem.indexOfPos(u8, s, pos, kw)) |idx| {
-        const left_ok = idx == 0 or !isIdentByte(s[idx - 1]);
-        const right_ok = idx + kw.len == s.len or !isIdentByte(s[idx + kw.len]);
+        const left_ok = idx == 0 or !keywords.isIdentChar(s[idx - 1]);
+        const right_ok = idx + kw.len == s.len or !keywords.isIdentChar(s[idx + kw.len]);
         if (left_ok and right_ok) return true;
         pos = idx + kw.len;
     }
     return false;
-}
-
-fn isIdentByte(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '_';
 }
 
 fn endsWithOpeningHtmlTag(s: []const u8) bool {

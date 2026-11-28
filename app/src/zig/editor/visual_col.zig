@@ -47,6 +47,15 @@ fn scanAsciiNonTab(bytes: []const u8) usize {
     return i;
 }
 
+const Glyph = struct { len: usize, width: usize };
+
+inline fn decodeGlyph(slice: []const u8) Glyph {
+    const seq_len = std.unicode.utf8ByteSequenceLength(slice[0]) catch return .{ .len = 1, .width = 1 };
+    if (seq_len > slice.len) return .{ .len = 1, .width = 1 };
+    const cp = std.unicode.utf8Decode(slice[0..seq_len]) catch return .{ .len = 1, .width = 1 };
+    return .{ .len = seq_len, .width = codepointWidth(cp) };
+}
+
 pub fn visualColAtByte(line: []const u8, byte_offset: usize, tab_size: u8) usize {
     const limit = @min(byte_offset, line.len);
     return visualSpanWidth(line[0..limit], 0, tab_size);
@@ -63,28 +72,13 @@ pub fn visualSpanWidth(slice: []const u8, start_vis_col: usize, tab_size: u8) us
             i += ascii_run;
             if (i >= slice.len) break;
         }
-        const b = slice[i];
-        if (b == '\t') {
+        if (slice[i] == '\t') {
             col += ts - (col % ts);
             i += 1;
         } else {
-            const seq_len = std.unicode.utf8ByteSequenceLength(b) catch {
-                col += 1;
-                i += 1;
-                continue;
-            };
-            if (i + seq_len > slice.len) {
-                col += 1;
-                i += 1;
-                continue;
-            }
-            const cp = std.unicode.utf8Decode(slice[i .. i + seq_len]) catch {
-                col += 1;
-                i += 1;
-                continue;
-            };
-            col += codepointWidth(cp);
-            i += seq_len;
+            const g = decodeGlyph(slice[i..]);
+            col += g.width;
+            i += g.len;
         }
     }
     return col - start_vis_col;
@@ -96,25 +90,17 @@ pub fn byteOffsetAtVisualCol(line: []const u8, target_vis_col: usize, tab_size: 
     var i: usize = 0;
     while (i < line.len) {
         const b = line[i];
-        var next_i: usize = i + 1;
-        var w: usize = 1;
-        if (b == '\t') {
-            w = ts - (col % ts);
-        } else if (b >= 0x80) {
-            if (std.unicode.utf8ByteSequenceLength(b)) |seq_len| {
-                if (i + seq_len <= line.len) {
-                    if (std.unicode.utf8Decode(line[i .. i + seq_len])) |cp| {
-                        w = codepointWidth(cp);
-                        next_i = i + seq_len;
-                    } else |_| {}
-                }
-            } else |_| {}
+        const step: Glyph = if (b == '\t')
+            .{ .len = 1, .width = ts - (col % ts) }
+        else if (b < 0x80)
+            .{ .len = 1, .width = 1 }
+        else
+            decodeGlyph(line[i..]);
+        if (step.width > 0 and target_vis_col < col + step.width) {
+            return if (target_vis_col * 2 < col * 2 + step.width) i else i + step.len;
         }
-        if (w > 0 and target_vis_col < col + w) {
-            return if (target_vis_col * 2 < col * 2 + w) i else next_i;
-        }
-        col += w;
-        i = next_i;
+        col += step.width;
+        i += step.len;
     }
     return line.len;
 }
@@ -140,34 +126,16 @@ pub fn expandTabs(
             i += ascii_run;
             if (i >= slice.len) break;
         }
-        const b = slice[i];
-        if (b == '\t') {
+        if (slice[i] == '\t') {
             const spaces = ts - (col % ts);
             try scratch.appendNTimes(gpa, ' ', spaces);
             col += spaces;
             i += 1;
         } else {
-            const seq_len = std.unicode.utf8ByteSequenceLength(b) catch {
-                try scratch.append(gpa, b);
-                col += 1;
-                i += 1;
-                continue;
-            };
-            if (i + seq_len > slice.len) {
-                try scratch.append(gpa, b);
-                col += 1;
-                i += 1;
-                continue;
-            }
-            const cp = std.unicode.utf8Decode(slice[i .. i + seq_len]) catch {
-                try scratch.append(gpa, b);
-                col += 1;
-                i += 1;
-                continue;
-            };
-            try scratch.appendSlice(gpa, slice[i .. i + seq_len]);
-            col += codepointWidth(cp);
-            i += seq_len;
+            const g = decodeGlyph(slice[i..]);
+            try scratch.appendSlice(gpa, slice[i .. i + g.len]);
+            col += g.width;
+            i += g.len;
         }
     }
     return scratch.items;

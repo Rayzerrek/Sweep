@@ -1,6 +1,7 @@
 const std = @import("std");
 const cursor = @import("../cursor.zig");
 const syntax = @import("../syntax.zig");
+const strings = @import("../syntax/strings.zig");
 
 const Language = syntax.Language;
 const LexState = syntax.LexState;
@@ -30,7 +31,13 @@ pub fn scanContextBefore(lang: Language, start_state: LexState, before: []const 
     var py_f_brace_depth: u8 = 0;
     var rust_hashes: usize = 0;
 
-    switch (start_state) {
+    if (strings.isPyTripleState(start_state)) {
+        const cfg = strings.pyStateConfig(start_state);
+        str_quote = cfg.quote;
+        str_triple = true;
+        str_raw = cfg.raw;
+        str_interp = cfg.interpolated;
+    } else switch (start_state) {
         .ts_template => {
             str_quote = '`';
             str_interp = true;
@@ -48,46 +55,6 @@ pub fn scanContextBefore(lang: Language, start_state: LexState, before: []const 
         .go_raw_string => {
             str_quote = '`';
             str_raw = true;
-        },
-        .py_triple_double => {
-            str_quote = '"';
-            str_triple = true;
-        },
-        .py_triple_single => {
-            str_quote = '\'';
-            str_triple = true;
-        },
-        .py_f_triple_double => {
-            str_quote = '"';
-            str_triple = true;
-            str_interp = true;
-        },
-        .py_f_triple_single => {
-            str_quote = '\'';
-            str_triple = true;
-            str_interp = true;
-        },
-        .py_raw_triple_double => {
-            str_quote = '"';
-            str_triple = true;
-            str_raw = true;
-        },
-        .py_raw_triple_single => {
-            str_quote = '\'';
-            str_triple = true;
-            str_raw = true;
-        },
-        .py_f_raw_triple_double => {
-            str_quote = '"';
-            str_triple = true;
-            str_raw = true;
-            str_interp = true;
-        },
-        .py_f_raw_triple_single => {
-            str_quote = '\'';
-            str_triple = true;
-            str_raw = true;
-            str_interp = true;
         },
         .rust_raw_0 => {
             str_quote = '"';
@@ -230,7 +197,7 @@ pub fn scanContextBefore(lang: Language, start_state: LexState, before: []const 
         }
 
         // Line comments
-        if (hasSlashLineComment(lang) and ch == '/' and i + 1 < before.len and before[i + 1] == '/') {
+        if (lang.hasSlashLineComment() and ch == '/' and i + 1 < before.len and before[i + 1] == '/') {
             return .{ .in_comment = true };
         }
         if ((lang == .python or lang == .shell) and ch == '#') {
@@ -249,7 +216,7 @@ pub fn scanContextBefore(lang: Language, start_state: LexState, before: []const 
         }
 
         // Block comments
-        if (hasSlashBlockComment(lang) and ch == '/' and i + 1 < before.len and before[i + 1] == '*') {
+        if (lang.hasSlashBlockComment() and ch == '/' and i + 1 < before.len and before[i + 1] == '*') {
             in_block_comment = true;
             i += 2;
             continue;
@@ -271,22 +238,19 @@ pub fn scanContextBefore(lang: Language, start_state: LexState, before: []const 
         }
 
         // Python string prefixes
-        if (lang == .python) {
-            if (matchPyPrefixAt(before, i)) |pfx| {
+        if (lang == .python and (i == 0 or !cursor.isWordByte(before[i - 1]))) {
+            if (strings.matchPyStringPrefix(before, i)) |pfx| {
                 const q = before[i + pfx.len];
-                if (i + pfx.len + 2 < before.len and before[i + pfx.len + 1] == q and before[i + pfx.len + 2] == q) {
-                    str_quote = q;
-                    str_triple = true;
-                    str_raw = pfx.raw;
-                    str_interp = pfx.f;
-                    i += pfx.len + 3;
-                    continue;
-                }
                 str_quote = q;
-                str_triple = false;
-                str_raw = pfx.raw;
-                str_interp = pfx.f;
-                i += pfx.len + 1;
+                str_raw = pfx.is_raw;
+                str_interp = pfx.is_f;
+                if (i + pfx.len + 2 < before.len and before[i + pfx.len + 1] == q and before[i + pfx.len + 2] == q) {
+                    str_triple = true;
+                    i += pfx.len + 3;
+                } else {
+                    str_triple = false;
+                    i += pfx.len + 1;
+                }
                 continue;
             }
         }
@@ -397,24 +361,6 @@ fn isRustLifetimeStart(before: []const u8, quote_pos: usize) bool {
     return false;
 }
 
-fn matchPyPrefixAt(line: []const u8, i: usize) ?struct { len: usize, f: bool, raw: bool } {
-    if (i > 0 and cursor.isWordByte(line[i - 1])) return null;
-    if (i + 2 < line.len and (line[i + 2] == '"' or line[i + 2] == '\'')) {
-        const a = std.ascii.toLower(line[i]);
-        const b = std.ascii.toLower(line[i + 1]);
-        if ((a == 'f' and b == 'r') or (a == 'r' and b == 'f') or (a == 'b' and b == 'r') or (a == 'r' and b == 'b')) {
-            return .{ .len = 2, .f = (a == 'f' or b == 'f'), .raw = (a == 'r' or b == 'r') };
-        }
-    }
-    if (i + 1 < line.len and (line[i + 1] == '"' or line[i + 1] == '\'')) {
-        const a = std.ascii.toLower(line[i]);
-        if (a == 'f' or a == 'r' or a == 'b' or a == 'u') {
-            return .{ .len = 1, .f = (a == 'f'), .raw = (a == 'r') };
-        }
-    }
-    return null;
-}
-
 pub fn isEscapedBackwards(s: []const u8, idx: usize) bool {
     var bs: usize = 0;
     var p = idx;
@@ -423,18 +369,4 @@ pub fn isEscapedBackwards(s: []const u8, idx: usize) bool {
         p -= 1;
     }
     return (bs % 2) == 1;
-}
-
-pub fn hasSlashLineComment(lang: Language) bool {
-    return switch (lang) {
-        .zig, .c_cpp, .rust, .go, .ts_js, .java, .hlsl, .json, .jsonc => true,
-        else => false,
-    };
-}
-
-pub fn hasSlashBlockComment(lang: Language) bool {
-    return switch (lang) {
-        .c_cpp, .rust, .go, .ts_js, .java, .hlsl, .html_css => true,
-        else => false,
-    };
 }

@@ -141,9 +141,9 @@ fn countLineBrackets(
         if (ts_depth > 0) {
             if (c == '{') ts_depth += 1 else if (c == '}') ts_depth -= 1;
         }
-        if (context.hasSlashLineComment(lang) and c == '/' and i + 1 < line.len and line[i + 1] == '/') break;
+        if (lang.hasSlashLineComment() and c == '/' and i + 1 < line.len and line[i + 1] == '/') break;
         if ((lang == .python or lang == .shell) and c == '#') break;
-        if (context.hasSlashBlockComment(lang) and c == '/' and i + 1 < line.len and line[i + 1] == '*') {
+        if (lang.hasSlashBlockComment() and c == '/' and i + 1 < line.len and line[i + 1] == '*') {
             in_block = true;
             i += 2;
             continue;
@@ -275,16 +275,7 @@ pub fn isDeletableEmptyPair(table: *const PieceTable, offset: usize) bool {
     if (offset == 0 or offset >= table.totalBytes()) return false;
     const prev = table.byteAt(offset - 1) orelse return false;
     const next = table.byteAt(offset) orelse return false;
-    const matched = switch (prev) {
-        '(' => next == ')',
-        '[' => next == ']',
-        '{' => next == '}',
-        '"' => next == '"',
-        '\'' => next == '\'',
-        '`' => next == '`',
-        else => false,
-    };
-    if (!matched) return false;
+    if (surroundCloseFor(prev) != next) return false;
 
     // Do not pair-delete an escaped opener like `\"|`
     var bs: usize = 0;

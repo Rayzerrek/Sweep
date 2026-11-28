@@ -148,6 +148,21 @@ pub fn matchCppCSharpStringPrefix(line: []const u8, i: usize) ?CppPrefix {
     return null;
 }
 
+fn emitLitAndSpan(
+    gpa: std.mem.Allocator,
+    out_tokens: ?*std.ArrayList(Token),
+    base_offset: usize,
+    lit_start: *usize,
+    i: *usize,
+    span_len: usize,
+    kind: syntax.TokenKind,
+) error{OutOfMemory}!void {
+    try emitToken(gpa, out_tokens, base_offset + lit_start.*, i.* - lit_start.*, .string);
+    try emitToken(gpa, out_tokens, base_offset + i.*, span_len, kind);
+    i.* += span_len;
+    lit_start.* = i.*;
+}
+
 pub fn scanRustRawString(
     gpa: std.mem.Allocator,
     line: []const u8,
@@ -158,6 +173,7 @@ pub fn scanRustRawString(
     depth: u8,
     emit_open: bool,
 ) error{OutOfMemory}!StringScanResult {
+    _ = depth;
     var i = start_pos;
     if (emit_open) {
         const open_len = @min(hashes + 1, line.len - i);
@@ -170,35 +186,22 @@ pub fn scanRustRawString(
             var k: usize = 0;
             while (k < hashes and i + 1 + k < line.len and line[i + 1 + k] == '#') : (k += 1) {}
             if (k == hashes) {
-                try emitToken(gpa, out_tokens, base_offset + lit_start, i - lit_start, .string);
-                try emitToken(gpa, out_tokens, base_offset + i, 1 + hashes, .string);
+                try emitToken(gpa, out_tokens, base_offset + lit_start, i + 1 + hashes - lit_start, .string);
                 return .{ .next_i = i + 1 + hashes, .closed = true };
             }
         }
         // Placeholders cannot affect multi-line closing delimiters, so skip them in state-only mode.
         if (out_tokens != null) {
-            if (line[i] == '{') {
-                if (i + 1 < line.len and line[i + 1] == '{') {
-                    try emitToken(gpa, out_tokens, base_offset + lit_start, i - lit_start, .string);
-                    try emitToken(gpa, out_tokens, base_offset + i, 2, .constant);
-                    i += 2;
-                    lit_start = i;
-                    continue;
-                }
-                if (format_spec.matchRustPlaceholder(line, i)) |end_pos| {
-                    try emitToken(gpa, out_tokens, base_offset + lit_start, i - lit_start, .string);
-                    try format_spec.emitRustPlaceholder(gpa, line, i, end_pos, base_offset, out_tokens, depth);
-                    i = end_pos;
-                    lit_start = i;
-                    continue;
-                }
-            }
-            if (line[i] == '}' and i + 1 < line.len and line[i + 1] == '}') {
-                try emitToken(gpa, out_tokens, base_offset + lit_start, i - lit_start, .string);
-                try emitToken(gpa, out_tokens, base_offset + i, 2, .constant);
-                i += 2;
-                lit_start = i;
+            if ((line[i] == '{' or line[i] == '}') and i + 1 < line.len and line[i + 1] == line[i]) {
+                try emitLitAndSpan(gpa, out_tokens, base_offset, &lit_start, &i, 2, .constant);
                 continue;
+            }
+            if (line[i] == '{') {
+                if (try format_spec.checkAndEmitBracePlaceholder(gpa, .rust, line, i, lit_start, base_offset, out_tokens)) |next_i| {
+                    i = next_i;
+                    lit_start = i;
+                    continue;
+                }
             }
         }
         i += keywords.utf8SeqLen(line, i);
@@ -225,16 +228,11 @@ pub fn scanTsTemplate(
     while (i < line.len) {
         const c = line[i];
         if (c == '\\') {
-            try emitToken(gpa, out_tokens, base_offset + lit_start, i - lit_start, .string);
-            const esc_len = escapeSeqLen(line, i, .ts_js);
-            try emitToken(gpa, out_tokens, base_offset + i, esc_len, .constant);
-            i += esc_len;
-            lit_start = i;
+            try emitLitAndSpan(gpa, out_tokens, base_offset, &lit_start, &i, escapeSeqLen(line, i, .ts_js), .constant);
             continue;
         }
         if (c == '`') {
-            try emitToken(gpa, out_tokens, base_offset + lit_start, i - lit_start, .string);
-            try emitToken(gpa, out_tokens, base_offset + i, 1, .string);
+            try emitToken(gpa, out_tokens, base_offset + lit_start, i + 1 - lit_start, .string);
             return .{ .next_i = i + 1, .end_state = .normal };
         }
         if (c == '$' and i + 1 < line.len and line[i + 1] == '{') {
@@ -242,27 +240,20 @@ pub fn scanTsTemplate(
             try emitToken(gpa, out_tokens, base_offset + i, 2, .operator);
             const expr_start = i + 2;
             const scan = format_spec.findBalancedBraceExpr(line, expr_start, .ts_js);
+            const expr_slice = line[expr_start..scan.expr_end];
+            if (expr_slice.len > 0 and depth < 4) {
+                _ = try tokenizeInternal(gpa, .ts_js, expr_slice, .normal, base_offset + expr_start, out_tokens, depth + 1);
+            } else {
+                try emitToken(gpa, out_tokens, base_offset + expr_start, expr_slice.len, .plain);
+            }
             if (scan.closed) {
-                const expr_slice = line[expr_start..scan.expr_end];
-                if (expr_slice.len > 0 and depth < 4) {
-                    _ = try tokenizeInternal(gpa, .ts_js, expr_slice, .normal, base_offset + expr_start, out_tokens, depth + 1);
-                } else {
-                    try emitToken(gpa, out_tokens, base_offset + expr_start, expr_slice.len, .plain);
-                }
                 try emitToken(gpa, out_tokens, base_offset + scan.expr_end, 1, .operator);
                 i = scan.expr_end + 1;
                 lit_start = i;
                 continue;
-            } else {
-                const expr_slice = line[expr_start..line.len];
-                if (expr_slice.len > 0 and depth < 4) {
-                    _ = try tokenizeInternal(gpa, .ts_js, expr_slice, .normal, base_offset + expr_start, out_tokens, depth + 1);
-                } else {
-                    try emitToken(gpa, out_tokens, base_offset + expr_start, expr_slice.len, .plain);
-                }
-                const st: LexState = if (scan.open_depth >= 2) .ts_template_expr_2 else .ts_template_expr_1;
-                return .{ .next_i = line.len, .end_state = st };
             }
+            const st: LexState = if (scan.open_depth >= 2) .ts_template_expr_2 else .ts_template_expr_1;
+            return .{ .next_i = line.len, .end_state = st };
         }
         i += keywords.utf8SeqLen(line, i);
     }
@@ -290,21 +281,16 @@ pub fn scanStringContent(
         if (!cfg.multiline_line_only) {
             if (cfg.triple) {
                 if (i + 2 < line.len and line[i] == cfg.quote and line[i + 1] == cfg.quote and line[i + 2] == cfg.quote) {
-                    try emitToken(gpa, out_tokens, base_offset + lit_start, i - lit_start, .string);
-                    try emitToken(gpa, out_tokens, base_offset + i, 3, .string);
+                    try emitToken(gpa, out_tokens, base_offset + lit_start, i + 3 - lit_start, .string);
                     return .{ .next_i = i + 3, .closed = true };
                 }
             } else if (c == cfg.quote) {
                 if (cfg.raw and lang == .c_cpp and i + 1 < line.len and line[i + 1] == '"') {
                     // C# verbatim "" escape
-                    try emitToken(gpa, out_tokens, base_offset + lit_start, i - lit_start, .string);
-                    try emitToken(gpa, out_tokens, base_offset + i, 2, .constant);
-                    i += 2;
-                    lit_start = i;
+                    try emitLitAndSpan(gpa, out_tokens, base_offset, &lit_start, &i, 2, .constant);
                     continue;
                 }
-                try emitToken(gpa, out_tokens, base_offset + lit_start, i - lit_start, .string);
-                try emitToken(gpa, out_tokens, base_offset + i, 1, .string);
+                try emitToken(gpa, out_tokens, base_offset + lit_start, i + 1 - lit_start, .string);
                 return .{ .next_i = i + 1, .closed = true };
             }
         }
@@ -326,11 +312,7 @@ pub fn scanStringContent(
                     continue;
                 }
             }
-            try emitToken(gpa, out_tokens, base_offset + lit_start, i - lit_start, .string);
-            const esc_len = escapeSeqLen(line, i, lang);
-            try emitToken(gpa, out_tokens, base_offset + i, esc_len, .constant);
-            i += esc_len;
-            lit_start = i;
+            try emitLitAndSpan(gpa, out_tokens, base_offset, &lit_start, &i, escapeSeqLen(line, i, lang), .constant);
             continue;
         }
 
@@ -348,15 +330,11 @@ pub fn scanStringContent(
         // Python f-string & C# $"..." brace interpolation (must still run in state-only mode because inner quotes exist)
         if (cfg.interpolated and (c == '{' or c == '}')) {
             if (i + 1 < line.len and line[i + 1] == c) {
-                try emitToken(gpa, out_tokens, base_offset + lit_start, i - lit_start, .string);
-                try emitToken(gpa, out_tokens, base_offset + i, 2, .constant);
-                i += 2;
-                lit_start = i;
+                try emitLitAndSpan(gpa, out_tokens, base_offset, &lit_start, &i, 2, .constant);
                 continue;
             }
             if (c == '{') {
-                const end_brace = format_spec.findInterpolatedCloseBrace(lang, line, i + 1, cfg.quote, cfg.triple);
-                if (end_brace) |close_idx| {
+                if (format_spec.findInterpolatedCloseBrace(lang, line, i + 1, cfg.quote, cfg.triple)) |close_idx| {
                     try emitToken(gpa, out_tokens, base_offset + lit_start, i - lit_start, .string);
                     try format_spec.emitInterpolatedBraceField(gpa, lang, line, i, close_idx, base_offset, out_tokens, depth);
                     i = close_idx + 1;
@@ -370,15 +348,12 @@ pub fn scanStringContent(
         if (out_tokens != null) {
             // Non-interpolated brace placeholders (Python .format(), Rust, Zig, C++, Java)
             if (!cfg.interpolated and (lang == .python or lang == .rust or lang == .zig or lang == .c_cpp or lang == .java)) {
-                if ((c == '{' or c == '}') and i + 1 < line.len and line[i + 1] == c and (lang == .python or lang == .rust or lang == .zig or lang == .c_cpp)) {
-                    try emitToken(gpa, out_tokens, base_offset + lit_start, i - lit_start, .string);
-                    try emitToken(gpa, out_tokens, base_offset + i, 2, .constant);
-                    i += 2;
-                    lit_start = i;
+                if ((c == '{' or c == '}') and i + 1 < line.len and line[i + 1] == c and lang != .java) {
+                    try emitLitAndSpan(gpa, out_tokens, base_offset, &lit_start, &i, 2, .constant);
                     continue;
                 }
                 if (c == '{') {
-                    if (try format_spec.checkAndEmitBracePlaceholder(gpa, lang, line, i, lit_start, base_offset, out_tokens, depth)) |next_i| {
+                    if (try format_spec.checkAndEmitBracePlaceholder(gpa, lang, line, i, lit_start, base_offset, out_tokens)) |next_i| {
                         i = next_i;
                         lit_start = i;
                         continue;
@@ -389,25 +364,22 @@ pub fn scanStringContent(
             // Printf-style `%` specifiers
             if (c == '%' and format_spec.supportsPrintf(lang)) {
                 if (i + 1 < line.len and line[i + 1] == '%') {
-                    try emitToken(gpa, out_tokens, base_offset + lit_start, i - lit_start, .string);
-                    try emitToken(gpa, out_tokens, base_offset + i, 2, .constant);
-                    i += 2;
-                    lit_start = i;
+                    try emitLitAndSpan(gpa, out_tokens, base_offset, &lit_start, &i, 2, .constant);
                     continue;
                 }
                 if (format_spec.matchPrintfSpecifier(lang, line, i)) |pf| {
-                    try emitToken(gpa, out_tokens, base_offset + lit_start, i - lit_start, .string);
                     if (pf.key_len > 0) {
+                        try emitToken(gpa, out_tokens, base_offset + lit_start, i - lit_start, .string);
                         try emitToken(gpa, out_tokens, base_offset + i, 2, .operator);
                         try emitToken(gpa, out_tokens, base_offset + i + 2, pf.key_len, .plain);
                         try emitToken(gpa, out_tokens, base_offset + i + 2 + pf.key_len, 1, .operator);
                         const rest_start = i + 3 + pf.key_len;
                         try emitToken(gpa, out_tokens, base_offset + rest_start, i + pf.total_len - rest_start, .attribute);
+                        i += pf.total_len;
+                        lit_start = i;
                     } else {
-                        try emitToken(gpa, out_tokens, base_offset + i, pf.total_len, .attribute);
+                        try emitLitAndSpan(gpa, out_tokens, base_offset, &lit_start, &i, pf.total_len, .attribute);
                     }
-                    i += pf.total_len;
-                    lit_start = i;
                     continue;
                 }
             }

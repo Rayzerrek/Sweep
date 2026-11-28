@@ -77,33 +77,26 @@ pub const Language = enum {
     shell,
     hlsl,
 
-    pub fn displayName(self: Language) []const u8 {
-        return switch (self) {
-            .plain => "Plain Text",
-            .zig => "Zig",
-            .c_cpp => "C/C++",
-            .rust => "Rust",
-            .go => "Go",
-            .ts_js => "TypeScript / JS",
-            .python => "Python",
-            .java => "Java",
-            .lua => "Lua",
-            .json => "JSON",
-            .jsonc => "JSON with Comments",
-            .html_css => "HTML / CSS",
-            .svelte => "Svelte",
-            .markdown => "Markdown",
-            .shell => "Shell",
-            .hlsl => "HLSL",
-        };
-    }
-
     pub fn lineCommentPrefix(self: Language) ?[]const u8 {
         return switch (self) {
             .zig, .c_cpp, .rust, .go, .ts_js, .java, .hlsl, .jsonc => "//",
             .python, .shell => "#",
             .lua => "--",
             .plain, .json, .html_css, .svelte, .markdown => null,
+        };
+    }
+
+    pub fn hasSlashLineComment(self: Language) bool {
+        return switch (self) {
+            .zig, .c_cpp, .rust, .go, .ts_js, .java, .hlsl, .json, .jsonc => true,
+            else => false,
+        };
+    }
+
+    pub fn hasSlashBlockComment(self: Language) bool {
+        return switch (self) {
+            .c_cpp, .rust, .go, .ts_js, .java, .hlsl, .html_css, .jsonc => true,
+            else => false,
         };
     }
 
@@ -122,7 +115,7 @@ pub const Language = enum {
     }
 
     pub fn fromPath(path: []const u8) Language {
-        const base = basename(path);
+        const base = std.fs.path.basenameWindows(path);
         if (std.ascii.eqlIgnoreCase(base, "Dockerfile") or std.ascii.eqlIgnoreCase(base, "Makefile")) return .shell;
         const dot = std.mem.lastIndexOfScalar(u8, base, '.') orelse return .plain;
         const ext = base[dot + 1 ..];
@@ -130,14 +123,6 @@ pub const Language = enum {
         var lower: [16]u8 = undefined;
         for (ext, 0..) |c, idx| lower[idx] = std.ascii.toLower(c);
         return ext_map.get(lower[0..ext.len]) orelse .plain;
-    }
-
-    fn basename(path: []const u8) []const u8 {
-        var i = path.len;
-        while (i > 0) : (i -= 1) {
-            if (path[i - 1] == '/' or path[i - 1] == '\\') return path[i..];
-        }
-        return path;
     }
 };
 

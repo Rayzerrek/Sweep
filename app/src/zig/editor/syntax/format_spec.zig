@@ -144,17 +144,17 @@ pub fn scanShellDollar(
 
     // $(...)
     if (nxt == '(') {
-        const paren_end = findMatchingParen(line, start + 2);
-        if (paren_end) |close_idx| {
+        const scan = findBalancedDelimiter(line, start + 2, '(', ')', false, false);
+        if (scan.closed) {
             try emitToken(gpa, out_tokens, base_offset + start, 2, .operator);
-            const inner = line[start + 2 .. close_idx];
+            const inner = line[start + 2 .. scan.expr_end];
             if (inner.len > 0 and depth < 4) {
                 _ = try tokenizeInternal(gpa, .shell, inner, .normal, base_offset + start + 2, out_tokens, depth + 1);
             } else {
                 try emitToken(gpa, out_tokens, base_offset + start + 2, inner.len, .plain);
             }
-            try emitToken(gpa, out_tokens, base_offset + close_idx, 1, .operator);
-            return close_idx + 1 - start;
+            try emitToken(gpa, out_tokens, base_offset + scan.expr_end, 1, .operator);
+            return scan.expr_end + 1 - start;
         }
         return 0;
     }
@@ -190,43 +190,22 @@ pub fn scanShellDollar(
     return 0;
 }
 
-fn findMatchingParen(line: []const u8, start: usize) ?usize {
-    var i = start;
-    var pdepth: usize = 1;
-    var quote: u8 = 0;
-    while (i < line.len) {
-        const c = line[i];
-        if (quote != 0) {
-            if (quote != '\'' and c == '\\' and i + 1 < line.len) {
-                i += 2;
-                continue;
-            }
-            if (c == quote) quote = 0;
-            i += 1;
-            continue;
-        }
-        if (c == '"' or c == '\'') {
-            quote = c;
-        } else if (c == '(') {
-            pdepth += 1;
-        } else if (c == ')') {
-            pdepth -= 1;
-            if (pdepth == 0) return i;
-        }
-        i += 1;
-    }
-    return null;
-}
-
 pub const BraceExprScan = struct {
     closed: bool,
     expr_end: usize,
     open_depth: usize,
 };
 
-pub fn findBalancedBraceExpr(line: []const u8, start: usize, lang: Language) BraceExprScan {
+fn findBalancedDelimiter(
+    line: []const u8,
+    start: usize,
+    open_ch: u8,
+    close_ch: u8,
+    stop_at_slash_comment: bool,
+    allow_backtick: bool,
+) BraceExprScan {
     var i = start;
-    var bdepth: usize = 1;
+    var depth_count: usize = 1;
     var quote: u8 = 0;
     while (i < line.len) {
         const c = line[i];
@@ -239,23 +218,22 @@ pub fn findBalancedBraceExpr(line: []const u8, start: usize, lang: Language) Bra
             i += 1;
             continue;
         }
-        if (lang != .shell and c == '/' and i + 1 < line.len and line[i + 1] == '/') {
-            break;
-        }
-        if (c == '"' or c == '\'' or (lang == .ts_js and c == '`')) {
+        if (stop_at_slash_comment and c == '/' and i + 1 < line.len and line[i + 1] == '/') break;
+        if (c == '"' or c == '\'' or (allow_backtick and c == '`')) {
             quote = c;
-            i += 1;
-            continue;
-        }
-        if (c == '{') {
-            bdepth += 1;
-        } else if (c == '}') {
-            bdepth -= 1;
-            if (bdepth == 0) return .{ .closed = true, .expr_end = i, .open_depth = 0 };
+        } else if (c == open_ch) {
+            depth_count += 1;
+        } else if (c == close_ch) {
+            depth_count -= 1;
+            if (depth_count == 0) return .{ .closed = true, .expr_end = i, .open_depth = 0 };
         }
         i += 1;
     }
-    return .{ .closed = false, .expr_end = line.len, .open_depth = bdepth };
+    return .{ .closed = false, .expr_end = line.len, .open_depth = depth_count };
+}
+
+pub fn findBalancedBraceExpr(line: []const u8, start: usize, lang: Language) BraceExprScan {
+    return findBalancedDelimiter(line, start, '{', '}', lang != .shell, lang == .ts_js);
 }
 
 pub fn findInterpolatedCloseBrace(lang: Language, line: []const u8, start: usize, outer_quote: u8, outer_triple: bool) ?usize {
@@ -465,84 +443,69 @@ pub fn checkAndEmitBracePlaceholder(
     lit_start: usize,
     base_offset: usize,
     out_tokens: ?*std.ArrayList(Token),
-    depth: u8,
 ) error{OutOfMemory}!?usize {
     const close_idx = std.mem.indexOfScalarPos(u8, line, open_idx + 1, '}') orelse return null;
     const body = line[open_idx + 1 .. close_idx];
 
+    const valid = switch (lang) {
+        .zig => isValidZigFormatBody(body),
+        .rust => matchRustPlaceholderBody(body),
+        .python => isValidPyFormatBody(body),
+        .c_cpp => isValidCppFormatBody(body),
+        .java => isValidJavaMessageFormatBody(body),
+        else => false,
+    };
+    if (!valid) return null;
+
+    try emitToken(gpa, out_tokens, base_offset + lit_start, open_idx - lit_start, .string);
+    try emitToken(gpa, out_tokens, base_offset + open_idx, 1, .operator);
+    const body_base = base_offset + open_idx + 1;
     switch (lang) {
         .zig => {
-            if (!isValidZigFormatBody(body)) return null;
-            try emitToken(gpa, out_tokens, base_offset + lit_start, open_idx - lit_start, .string);
-            try emitToken(gpa, out_tokens, base_offset + open_idx, 1, .operator);
             var p: usize = 0;
             if (body.len >= 3 and body[0] == '[') {
                 if (std.mem.indexOfScalarPos(u8, body, 1, ']')) |rbr| {
-                    try emitToken(gpa, out_tokens, base_offset + open_idx + 1, 1, .punctuation);
-                    try emitToken(gpa, out_tokens, base_offset + open_idx + 2, rbr - 1, .plain);
-                    try emitToken(gpa, out_tokens, base_offset + open_idx + 1 + rbr, 1, .punctuation);
+                    try emitToken(gpa, out_tokens, body_base, 1, .punctuation);
+                    try emitToken(gpa, out_tokens, body_base + 1, rbr - 1, .plain);
+                    try emitToken(gpa, out_tokens, body_base + rbr, 1, .punctuation);
                     p = rbr + 1;
                 }
             } else if (body.len > 0 and std.ascii.isDigit(body[0])) {
                 var d: usize = 0;
                 while (d < body.len and std.ascii.isDigit(body[d])) : (d += 1) {}
-                try emitToken(gpa, out_tokens, base_offset + open_idx + 1, d, .number);
+                try emitToken(gpa, out_tokens, body_base, d, .number);
                 p = d;
             }
-            if (p < body.len) {
-                try emitToken(gpa, out_tokens, base_offset + open_idx + 1 + p, body.len - p, .attribute);
-            }
-            try emitToken(gpa, out_tokens, base_offset + close_idx, 1, .operator);
-            return close_idx + 1;
+            if (p < body.len) try emitToken(gpa, out_tokens, body_base + p, body.len - p, .attribute);
         },
         .rust => {
-            if (!matchRustPlaceholderBody(body)) return null;
-            try emitToken(gpa, out_tokens, base_offset + lit_start, open_idx - lit_start, .string);
-            try emitRustPlaceholder(gpa, line, open_idx, close_idx + 1, base_offset, out_tokens, depth);
-            return close_idx + 1;
+            const colon = std.mem.indexOfScalar(u8, body, ':') orelse body.len;
+            const arg = body[0..colon];
+            if (arg.len > 0) {
+                const kind: syntax.TokenKind = if (std.ascii.isDigit(arg[0])) .number else keywords.classifyWord(.rust, arg, "");
+                try emitToken(gpa, out_tokens, body_base, arg.len, kind);
+            }
+            if (colon < body.len) try emitToken(gpa, out_tokens, body_base + colon, body.len - colon, .attribute);
         },
         .python => {
-            if (!isValidPyFormatBody(body)) return null;
-            try emitToken(gpa, out_tokens, base_offset + lit_start, open_idx - lit_start, .string);
-            try emitToken(gpa, out_tokens, base_offset + open_idx, 1, .operator);
-            const split = findFormatSplit(body);
-            if (split.arg_end > 0) {
-                try emitPyFormatArg(gpa, body[0..split.arg_end], base_offset + open_idx + 1, out_tokens);
-            }
-            if (split.arg_end < body.len) {
-                try emitToken(gpa, out_tokens, base_offset + open_idx + 1 + split.arg_end, body.len - split.arg_end, .attribute);
-            }
-            try emitToken(gpa, out_tokens, base_offset + close_idx, 1, .operator);
-            return close_idx + 1;
+            const arg_end = findFormatSplit(body);
+            if (arg_end > 0) try emitPyFormatArg(gpa, body[0..arg_end], body_base, out_tokens);
+            if (arg_end < body.len) try emitToken(gpa, out_tokens, body_base + arg_end, body.len - arg_end, .attribute);
         },
         .c_cpp => {
-            if (!isValidCppFormatBody(body)) return null;
-            try emitToken(gpa, out_tokens, base_offset + lit_start, open_idx - lit_start, .string);
-            try emitToken(gpa, out_tokens, base_offset + open_idx, 1, .operator);
             const colon = std.mem.indexOfScalar(u8, body, ':') orelse body.len;
-            if (colon > 0) {
-                try emitToken(gpa, out_tokens, base_offset + open_idx + 1, colon, .number);
-            }
-            if (colon < body.len) {
-                try emitToken(gpa, out_tokens, base_offset + open_idx + 1 + colon, body.len - colon, .attribute);
-            }
-            try emitToken(gpa, out_tokens, base_offset + close_idx, 1, .operator);
-            return close_idx + 1;
+            if (colon > 0) try emitToken(gpa, out_tokens, body_base, colon, .number);
+            if (colon < body.len) try emitToken(gpa, out_tokens, body_base + colon, body.len - colon, .attribute);
         },
         .java => {
-            if (!isValidJavaMessageFormatBody(body)) return null;
-            try emitToken(gpa, out_tokens, base_offset + lit_start, open_idx - lit_start, .string);
-            try emitToken(gpa, out_tokens, base_offset + open_idx, 1, .operator);
             const comma = std.mem.indexOfScalar(u8, body, ',') orelse body.len;
-            try emitToken(gpa, out_tokens, base_offset + open_idx + 1, comma, .number);
-            if (comma < body.len) {
-                try emitToken(gpa, out_tokens, base_offset + open_idx + 1 + comma, body.len - comma, .attribute);
-            }
-            try emitToken(gpa, out_tokens, base_offset + close_idx, 1, .operator);
-            return close_idx + 1;
+            try emitToken(gpa, out_tokens, body_base, comma, .number);
+            if (comma < body.len) try emitToken(gpa, out_tokens, body_base + comma, body.len - comma, .attribute);
         },
-        else => return null,
+        else => unreachable,
     }
+    try emitToken(gpa, out_tokens, base_offset + close_idx, 1, .operator);
+    return close_idx + 1;
 }
 
 fn hasForbiddenSpecChar(slice: []const u8, allow_single_quote: bool) bool {
@@ -575,12 +538,6 @@ fn isValidZigFormatBody(body: []const u8) bool {
     return !(si < spec.len and spec[si] == ':' and hasForbiddenSpecChar(spec[si + 1 ..], false));
 }
 
-pub fn matchRustPlaceholder(line: []const u8, open_idx: usize) ?usize {
-    const close_idx = std.mem.indexOfScalarPos(u8, line, open_idx + 1, '}') orelse return null;
-    if (!matchRustPlaceholderBody(line[open_idx + 1 .. close_idx])) return null;
-    return close_idx + 1;
-}
-
 fn matchRustPlaceholderBody(body: []const u8) bool {
     if (body.len == 0) return true;
     const colon = std.mem.indexOfScalar(u8, body, ':') orelse body.len;
@@ -601,36 +558,7 @@ fn matchRustPlaceholderBody(body: []const u8) bool {
     return !(colon < body.len and hasForbiddenSpecChar(body[colon + 1 ..], false));
 }
 
-pub fn emitRustPlaceholder(
-    gpa: std.mem.Allocator,
-    line: []const u8,
-    open_idx: usize,
-    end_pos: usize,
-    base_offset: usize,
-    out_tokens: ?*std.ArrayList(Token),
-    depth: u8,
-) error{OutOfMemory}!void {
-    _ = depth;
-    const close_idx = end_pos - 1;
-    const body = line[open_idx + 1 .. close_idx];
-    try emitToken(gpa, out_tokens, base_offset + open_idx, 1, .operator);
-    const colon = std.mem.indexOfScalar(u8, body, ':') orelse body.len;
-    const arg = body[0..colon];
-    if (arg.len > 0) {
-        if (std.ascii.isDigit(arg[0])) {
-            try emitToken(gpa, out_tokens, base_offset + open_idx + 1, arg.len, .number);
-        } else {
-            const k = keywords.classifyWord(.rust, arg, "");
-            try emitToken(gpa, out_tokens, base_offset + open_idx + 1, arg.len, k);
-        }
-    }
-    if (colon < body.len) {
-        try emitToken(gpa, out_tokens, base_offset + open_idx + 1 + colon, body.len - colon, .attribute);
-    }
-    try emitToken(gpa, out_tokens, base_offset + close_idx, 1, .operator);
-}
-
-fn findFormatSplit(body: []const u8) struct { arg_end: usize } {
+fn findFormatSplit(body: []const u8) usize {
     var i: usize = 0;
     var in_brack = false;
     while (i < body.len) : (i += 1) {
@@ -639,16 +567,16 @@ fn findFormatSplit(body: []const u8) struct { arg_end: usize } {
         } else if (body[i] == ']') {
             in_brack = false;
         } else if (!in_brack and (body[i] == '!' or body[i] == ':')) {
-            return .{ .arg_end = i };
+            return i;
         }
     }
-    return .{ .arg_end = body.len };
+    return body.len;
 }
 
 fn isValidPyFormatBody(body: []const u8) bool {
     if (body.len == 0) return true;
-    const split = findFormatSplit(body);
-    const arg = body[0..split.arg_end];
+    const arg_end = findFormatSplit(body);
+    const arg = body[0..arg_end];
     if (arg.len > 0) {
         var i: usize = 0;
         if (std.ascii.isDigit(arg[0])) {
@@ -675,8 +603,8 @@ fn isValidPyFormatBody(body: []const u8) bool {
             }
         }
     }
-    if (split.arg_end < body.len) {
-        const tail = body[split.arg_end..];
+    if (arg_end < body.len) {
+        const tail = body[arg_end..];
         if (tail[0] == '!') {
             if (tail.len < 2 or (tail[1] != 'r' and tail[1] != 's' and tail[1] != 'a')) return false;
             if (tail.len > 2 and tail[2] != ':') return false;

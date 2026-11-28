@@ -61,7 +61,8 @@ pub fn tokenize(
             if (!res.closed) return .multiline_string;
             i = res.next_i;
             state = .normal;
-        } else if (findMultilineStringEnd(lang, line, 0)) |end_pos| {
+        } else if (lang == .lua and std.mem.indexOfPos(u8, line, 0, "]]") != null) {
+            const end_pos = std.mem.indexOfPos(u8, line, 0, "]]").? + 2;
             try emitToken(gpa, out_tokens, base_offset, end_pos, .string);
             i = end_pos;
             state = .normal;
@@ -149,7 +150,7 @@ pub fn tokenize(
         }
 
         // Line comments
-        if (hasLineCommentSlash(lang) and ch == '/' and i + 1 < line.len and line[i + 1] == '/') {
+        if (lang.hasSlashLineComment() and ch == '/' and i + 1 < line.len and line[i + 1] == '/') {
             try emitToken(gpa, out_tokens, base_offset + i, line.len - i, .comment);
             i = line.len;
             break;
@@ -175,7 +176,8 @@ pub fn tokenize(
             break;
         }
         if (lang == .lua and ch == '[' and i + 1 < line.len and line[i + 1] == '[') {
-            if (findMultilineStringEnd(lang, line, i + 2)) |end_pos| {
+            if (std.mem.indexOfPos(u8, line, i + 2, "]]")) |pos| {
+                const end_pos = pos + 2;
                 try emitToken(gpa, out_tokens, base_offset + i, end_pos - i, .string);
                 i = end_pos;
                 continue;
@@ -192,7 +194,7 @@ pub fn tokenize(
         }
 
         // Block comments
-        if (hasBlockCommentSlash(lang) and ch == '/' and i + 1 < line.len and line[i + 1] == '*') {
+        if (lang.hasSlashBlockComment() and ch == '/' and i + 1 < line.len and line[i + 1] == '*') {
             if (findBlockCommentEnd(lang, line, i + 2)) |end_pos| {
                 try emitToken(gpa, out_tokens, base_offset + i, end_pos - i, .comment);
                 i = end_pos;
@@ -418,20 +420,6 @@ fn tokenizeMarkdown(
     return .normal;
 }
 
-fn hasLineCommentSlash(lang: Language) bool {
-    return switch (lang) {
-        .zig, .c_cpp, .rust, .go, .ts_js, .java, .hlsl, .json, .jsonc => true,
-        else => false,
-    };
-}
-
-fn hasBlockCommentSlash(lang: Language) bool {
-    return switch (lang) {
-        .c_cpp, .rust, .go, .ts_js, .java, .hlsl, .html_css, .jsonc => true,
-        else => false,
-    };
-}
-
 fn findBlockCommentEnd(lang: Language, line: []const u8, from: usize) ?usize {
     if (lang == .lua) {
         if (std.mem.indexOfPos(u8, line, from, "]]")) |pos| return pos + 2;
@@ -443,33 +431,5 @@ fn findBlockCommentEnd(lang: Language, line: []const u8, from: usize) ?usize {
         return null;
     }
     if (std.mem.indexOfPos(u8, line, from, "*/")) |pos| return pos + 2;
-    return null;
-}
-
-fn findMultilineStringEnd(lang: Language, line: []const u8, from: usize) ?usize {
-    if (lang == .lua) {
-        const pos = std.mem.indexOfPos(u8, line, from, "]]") orelse return null;
-        return pos + 2;
-    }
-    if (lang == .java) {
-        const pos = std.mem.indexOfPos(u8, line, from, "\"\"\"") orelse return null;
-        return pos + 3;
-    }
-    if (lang == .python) {
-        if (std.mem.indexOfPos(u8, line, from, "\"\"\"")) |pos| return pos + 3;
-        if (std.mem.indexOfPos(u8, line, from, "'''")) |pos| return pos + 3;
-        return null;
-    }
-    if (lang == .ts_js) {
-        var i = from;
-        while (i < line.len) {
-            if (line[i] == '\\' and i + 1 < line.len) {
-                i += 2;
-                continue;
-            }
-            if (line[i] == '`') return i + 1;
-            i += 1;
-        }
-    }
     return null;
 }
