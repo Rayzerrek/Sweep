@@ -1,0 +1,439 @@
+const std = @import("std");
+const platform = @import("../../windows/platform.zig");
+const file_tree = @import("../../workspace/file_tree.zig");
+const app_mod = @import("../application.zig");
+const ui_dialogs = @import("dialogs.zig");
+
+const App = app_mod.App;
+const SidebarInlineKind = app_mod.SidebarInlineKind;
+
+pub fn setSidebarTarget(app: *App, path: []const u8, is_dir: bool) void {
+    app.sidebar_target_path.clearRetainingCapacity();
+    app.sidebar_target_path.appendSlice(app.gpa, path) catch {};
+    app.sidebar_target_is_dir = is_dir;
+}
+
+pub fn findNodeByPath(app: *const App, path: []const u8) ?usize {
+    for (app.tree.nodes.items, 0..) |n, idx| {
+        if (std.ascii.eqlIgnoreCase(n.full_path, path)) return idx;
+    }
+    return null;
+}
+
+pub fn beginSidebarInlineNew(app: *App, kind: SidebarInlineKind, target: file_tree.CreateTarget) void {
+    if (app.tree.root_path == null) {
+        if (kind == .new_file) _ = app.newScratchDoc() catch {} else app.executeCommand(.open_folder);
+        return;
+    }
+    if (!app.settings.show_sidebar) app.startSidebarToggle(true);
+
+    if (target == .root) {
+        app.selected_sidebar_node = null;
+    }
+    const parent_node = app.tree.resolveParentDir(target);
+    if (parent_node) |pid| {
+        app.tree.expandAncestors(app.gpa, pid) catch {};
+    }
+
+    var insert_vis: usize = 0;
+    var depth: u16 = 0;
+    if (parent_node) |pid| {
+        depth = app.tree.nodes.items[pid].depth + 1;
+        for (app.tree.visible_indices.items, 0..) |nidx, vi| {
+            if (nidx == pid) {
+                insert_vis = vi + 1;
+                break;
+            }
+        }
+    }
+
+    app.sidebar_inline_kind = kind;
+    app.sidebar_inline_parent_node = parent_node;
+    app.sidebar_inline_target_node = null;
+    app.sidebar_inline_depth = depth;
+    app.sidebar_inline_insert_vis_idx = insert_vis;
+    app.sidebar_inline_buf.clearRetainingCapacity();
+    app.sidebar_inline_cursor = 0;
+    app.sidebar_inline_anchor = 0;
+    app.sidebar_focused = true;
+    ensureSidebarVisRowVisible(app, insert_vis);
+    app.resetCursorBlink();
+    platform.c.sweep_window_invalidate();
+}
+
+pub fn beginSidebarInlineRename(app: *App, node_idx: usize) void {
+    if (node_idx >= app.tree.nodes.items.len) return;
+    if (!app.settings.show_sidebar) app.startSidebarToggle(true);
+
+    const node = app.tree.nodes.items[node_idx];
+    app.sidebar_inline_kind = .rename;
+    app.sidebar_inline_parent_node = node.parent;
+    app.sidebar_inline_target_node = node_idx;
+    app.sidebar_inline_depth = node.depth;
+    app.sidebar_inline_buf.clearRetainingCapacity();
+    app.sidebar_inline_buf.appendSlice(app.gpa, node.name) catch return;
+
+    // Pre-select the filename stem while keeping extension after caret.
+    var end_sel = node.name.len;
+    if (!node.is_dir) {
+        if (std.mem.lastIndexOfScalar(u8, node.name, '.')) |dot| {
+            if (dot > 0) end_sel = dot;
+        }
+    }
+    app.sidebar_inline_anchor = 0;
+    app.sidebar_inline_cursor = end_sel;
+    app.sidebar_focused = true;
+
+    for (app.tree.visible_indices.items, 0..) |nidx, vi| {
+        if (nidx == node_idx) {
+            ensureSidebarVisRowVisible(app, vi);
+            break;
+        }
+    }
+    app.resetCursorBlink();
+    platform.c.sweep_window_invalidate();
+}
+
+pub fn ensureSidebarVisRowVisible(app: *App, vis_idx: usize) void {
+    const view_h = app.sidebarScrollMetrics(0).viewport_len;
+    const row_top = @as(f32, @floatFromInt(vis_idx)) * 24.0;
+    var v = app.target_sidebar_scroll;
+    if (row_top < v) {
+        v = row_top;
+    } else if (row_top + 24.0 > v + view_h) {
+        v = row_top + 24.0 - view_h;
+    }
+    app.setScrollForTarget(.sidebar_v, v, .absolute);
+}
+
+pub fn cancelSidebarInline(app: *App) void {
+    app.sidebar_inline_kind = .none;
+    app.sidebar_inline_parent_node = null;
+    app.sidebar_inline_target_node = null;
+    platform.c.sweep_window_invalidate();
+}
+
+pub fn commitSidebarInline(app: *App) void {
+    const kind = app.sidebar_inline_kind;
+    if (kind == .none) return;
+    const raw_text = std.mem.trim(u8, app.sidebar_inline_buf.items, " \t\r\n");
+    const target_node_opt = app.sidebar_inline_target_node;
+    const parent_node_opt = app.sidebar_inline_parent_node;
+    app.sidebar_inline_kind = .none;
+
+    if (raw_text.len == 0) {
+        platform.c.sweep_window_invalidate();
+        return;
+    }
+
+    if (kind == .rename) {
+        if (target_node_opt) |tidx| {
+            if (tidx < app.tree.nodes.items.len) {
+                const node = app.tree.nodes.items[tidx];
+                const old_path = node.full_path;
+                const is_dir = node.is_dir;
+                if (!std.mem.eql(u8, raw_text, node.name)) {
+                    const parent_dir = std.fs.path.dirname(old_path) orelse "";
+                    const new_path_res = if (parent_dir.len > 0)
+                        std.fs.path.join(app.gpa, &.{ parent_dir, raw_text })
+                    else
+                        app.gpa.dupe(u8, raw_text);
+                    if (new_path_res) |new_path| {
+                        defer app.gpa.free(new_path);
+                        if (platform.c.sweep_rename_path(old_path.ptr, old_path.len, new_path.ptr, new_path.len)) {
+                            for (app.docs.items) |d| {
+                                if (d.path) |dp| {
+                                    if (std.ascii.eqlIgnoreCase(dp, old_path)) {
+                                        app.setDocumentPath(d, new_path) catch {};
+                                    } else if (is_dir and dp.len > old_path.len and (dp[old_path.len] == '\\' or dp[old_path.len] == '/') and std.ascii.eqlIgnoreCase(dp[0..old_path.len], old_path)) {
+                                        if (std.fmt.allocPrint(app.gpa, "{s}{s}", .{ new_path, dp[old_path.len..] })) |updated| {
+                                            defer app.gpa.free(updated);
+                                            app.setDocumentPath(d, updated) catch {};
+                                        } else |_| {}
+                                    }
+                                }
+                            }
+                            app.updateWindowTitle();
+                            app.refreshFileTree(null) catch {};
+                            app.selected_sidebar_node = findNodeByPath(app, new_path);
+                            app.showToast(platform.c.SWEEP_NOTICE_SUCCESS, "Renamed", app_mod.baseName(new_path));
+                        } else {
+                            app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Rename Failed", raw_text);
+                        }
+                    } else |_| {}
+                }
+            }
+        }
+        platform.c.sweep_window_invalidate();
+        return;
+    }
+
+    const base_dir = if (parent_node_opt) |pid| blk: {
+        if (pid < app.tree.nodes.items.len) break :blk app.tree.nodes.items[pid].full_path;
+        break :blk app.tree.root_path orelse return;
+    } else app.tree.root_path orelse return;
+
+    const full_path = std.fs.path.join(app.gpa, &.{ base_dir, raw_text }) catch return;
+    defer app.gpa.free(full_path);
+
+    if (kind == .new_file) {
+        if (std.fs.path.dirname(full_path)) |pdir| {
+            _ = platform.c.sweep_create_dir(pdir.ptr, pdir.len);
+        }
+        platform.writeFile(full_path, "") catch |err| {
+            app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Create Failed", @errorName(err));
+            return;
+        };
+        var expand_rel: ?[]const u8 = null;
+        if (app.tree.root_path) |root| {
+            if (full_path.len > root.len + 1) {
+                expand_rel = std.fs.path.dirname(full_path[root.len + 1 ..]);
+            }
+        }
+        app.refreshFileTree(expand_rel) catch {};
+        app.selected_sidebar_node = findNodeByPath(app, full_path);
+        app.openFile(full_path) catch {};
+        app.showToast(platform.c.SWEEP_NOTICE_SUCCESS, "Created File", app_mod.baseName(full_path));
+    } else if (kind == .new_folder) {
+        if (platform.c.sweep_create_dir(full_path.ptr, full_path.len)) {
+            var expand_rel: ?[]const u8 = null;
+            if (app.tree.root_path) |root| {
+                if (full_path.len > root.len + 1) {
+                    expand_rel = full_path[root.len + 1 ..];
+                }
+            }
+            app.refreshFileTree(expand_rel) catch {};
+            app.selected_sidebar_node = findNodeByPath(app, full_path);
+            app.showToast(platform.c.SWEEP_NOTICE_SUCCESS, "Created Folder", app_mod.baseName(full_path));
+        } else {
+            app.showToast(platform.c.SWEEP_NOTICE_ERROR, "Create Folder Failed", raw_text);
+        }
+    }
+    platform.c.sweep_window_invalidate();
+}
+
+fn inlineDeleteSelection(app: *App) void {
+    const s = @min(app.sidebar_inline_anchor, app.sidebar_inline_cursor);
+    const e = @max(app.sidebar_inline_anchor, app.sidebar_inline_cursor);
+    if (e > s and e <= app.sidebar_inline_buf.items.len) {
+        const tail = app.sidebar_inline_buf.items[e..];
+        std.mem.copyForwards(u8, app.sidebar_inline_buf.items[s..], tail);
+        app.sidebar_inline_buf.items.len -= (e - s);
+        app.sidebar_inline_cursor = s;
+        app.sidebar_inline_anchor = s;
+    }
+}
+
+pub fn inlineInsertText(app: *App, text: []const u8) void {
+    // Strip newlines from pasted or typed filenames
+    for (text) |ch| {
+        if (ch == '\r' or ch == '\n') continue;
+        inlineDeleteSelection(app);
+        const c = std.math.clamp(app.sidebar_inline_cursor, 0, app.sidebar_inline_buf.items.len);
+        app.sidebar_inline_buf.insert(app.gpa, c, ch) catch return;
+        app.sidebar_inline_cursor = c + 1;
+        app.sidebar_inline_anchor = app.sidebar_inline_cursor;
+    }
+    app.resetCursorBlink();
+    platform.c.sweep_window_invalidate();
+}
+
+pub fn handleSidebarInlineKey(app: *App, vk: u32, ctrl: bool, shift: bool, alt: bool) bool {
+    if (app.sidebar_inline_kind == .none) return false;
+    if (alt) return true;
+
+    const len = app.sidebar_inline_buf.items.len;
+    app.sidebar_inline_cursor = @min(app.sidebar_inline_cursor, len);
+    app.sidebar_inline_anchor = @min(app.sidebar_inline_anchor, len);
+
+    if (ctrl) {
+        switch (vk) {
+            'A' => {
+                app.sidebar_inline_anchor = 0;
+                app.sidebar_inline_cursor = len;
+            },
+            'C' => {
+                const s = @min(app.sidebar_inline_anchor, app.sidebar_inline_cursor);
+                const e = @max(app.sidebar_inline_anchor, app.sidebar_inline_cursor);
+                if (e > s) platform.writeClipboard(app.sidebar_inline_buf.items[s..e]);
+            },
+            'X' => {
+                const s = @min(app.sidebar_inline_anchor, app.sidebar_inline_cursor);
+                const e = @max(app.sidebar_inline_anchor, app.sidebar_inline_cursor);
+                if (e > s) {
+                    platform.writeClipboard(app.sidebar_inline_buf.items[s..e]);
+                    inlineDeleteSelection(app);
+                }
+            },
+            'V' => {
+                platform.c.sweep_window_paste_clipboard();
+            },
+            0x08 => { // Ctrl+Backspace
+                if (app.sidebar_inline_anchor != app.sidebar_inline_cursor) {
+                    inlineDeleteSelection(app);
+                } else if (app.sidebar_inline_cursor > 0) {
+                    var pos = app.sidebar_inline_cursor;
+                    while (pos > 0 and app.sidebar_inline_buf.items[pos - 1] == ' ') pos -= 1;
+                    while (pos > 0 and app.sidebar_inline_buf.items[pos - 1] != ' ' and app.sidebar_inline_buf.items[pos - 1] != '.' and app.sidebar_inline_buf.items[pos - 1] != '/' and app.sidebar_inline_buf.items[pos - 1] != '\\') pos -= 1;
+                    if (pos == app.sidebar_inline_cursor and pos > 0) pos -= 1;
+                    app.sidebar_inline_anchor = pos;
+                    inlineDeleteSelection(app);
+                }
+            },
+            0x25 => { // Ctrl+Left
+                var pos = app.sidebar_inline_cursor;
+                while (pos > 0 and app.sidebar_inline_buf.items[pos - 1] == ' ') pos -= 1;
+                while (pos > 0 and app.sidebar_inline_buf.items[pos - 1] != '.' and app.sidebar_inline_buf.items[pos - 1] != '/' and app.sidebar_inline_buf.items[pos - 1] != '\\') pos -= 1;
+                app.sidebar_inline_cursor = pos;
+                if (!shift) app.sidebar_inline_anchor = pos;
+            },
+            0x27 => { // Ctrl+Right
+                var pos = app.sidebar_inline_cursor;
+                while (pos < len and (app.sidebar_inline_buf.items[pos] == '.' or app.sidebar_inline_buf.items[pos] == '/' or app.sidebar_inline_buf.items[pos] == '\\')) pos += 1;
+                while (pos < len and app.sidebar_inline_buf.items[pos] != '.' and app.sidebar_inline_buf.items[pos] != '/' and app.sidebar_inline_buf.items[pos] != '\\') pos += 1;
+                app.sidebar_inline_cursor = pos;
+                if (!shift) app.sidebar_inline_anchor = pos;
+            },
+            else => return false,
+        }
+        app.resetCursorBlink();
+        platform.c.sweep_window_invalidate();
+        return true;
+    }
+
+    switch (vk) {
+        0x0D => commitSidebarInline(app),
+        0x1B => cancelSidebarInline(app),
+        0x08 => {
+            if (app.sidebar_inline_anchor != app.sidebar_inline_cursor) {
+                inlineDeleteSelection(app);
+            } else if (app.sidebar_inline_cursor > 0) {
+                var prev = app.sidebar_inline_cursor - 1;
+                while (prev > 0 and (app.sidebar_inline_buf.items[prev] & 0xC0) == 0x80) prev -= 1;
+                app.sidebar_inline_anchor = prev;
+                inlineDeleteSelection(app);
+            }
+        },
+        0x2E => {
+            if (app.sidebar_inline_anchor != app.sidebar_inline_cursor) {
+                inlineDeleteSelection(app);
+            } else if (app.sidebar_inline_cursor < len) {
+                var next = app.sidebar_inline_cursor + 1;
+                while (next < len and (app.sidebar_inline_buf.items[next] & 0xC0) == 0x80) next += 1;
+                app.sidebar_inline_anchor = next;
+                inlineDeleteSelection(app);
+            }
+        },
+        0x25 => { // Left
+            if (!shift and app.sidebar_inline_anchor != app.sidebar_inline_cursor) {
+                const s = @min(app.sidebar_inline_anchor, app.sidebar_inline_cursor);
+                app.sidebar_inline_cursor = s;
+                app.sidebar_inline_anchor = s;
+            } else if (app.sidebar_inline_cursor > 0) {
+                var prev = app.sidebar_inline_cursor - 1;
+                while (prev > 0 and (app.sidebar_inline_buf.items[prev] & 0xC0) == 0x80) prev -= 1;
+                app.sidebar_inline_cursor = prev;
+                if (!shift) app.sidebar_inline_anchor = prev;
+            }
+        },
+        0x27 => { // Right
+            if (!shift and app.sidebar_inline_anchor != app.sidebar_inline_cursor) {
+                const e = @max(app.sidebar_inline_anchor, app.sidebar_inline_cursor);
+                app.sidebar_inline_cursor = e;
+                app.sidebar_inline_anchor = e;
+            } else if (app.sidebar_inline_cursor < len) {
+                var next = app.sidebar_inline_cursor + 1;
+                while (next < len and (app.sidebar_inline_buf.items[next] & 0xC0) == 0x80) next += 1;
+                app.sidebar_inline_cursor = next;
+                if (!shift) app.sidebar_inline_anchor = next;
+            }
+        },
+        0x24 => { // Home
+            app.sidebar_inline_cursor = 0;
+            if (!shift) app.sidebar_inline_anchor = 0;
+        },
+        0x23 => { // End
+            app.sidebar_inline_cursor = len;
+            if (!shift) app.sidebar_inline_anchor = len;
+        },
+        else => return false,
+    }
+    app.resetCursorBlink();
+    platform.c.sweep_window_invalidate();
+    return true;
+}
+
+pub fn beginSidebarNewFile(app: *App, target: file_tree.CreateTarget) void {
+    beginSidebarInlineNew(app, .new_file, target);
+}
+
+pub fn beginSidebarNewFolder(app: *App, target: file_tree.CreateTarget) void {
+    beginSidebarInlineNew(app, .new_folder, target);
+}
+
+pub fn beginSidebarRename(app: *App, path: []const u8, is_dir: bool) void {
+    if (findNodeByPath(app, path)) |nidx| {
+        beginSidebarInlineRename(app, nidx);
+        return;
+    }
+    setSidebarTarget(app, path, is_dir);
+    ui_dialogs.openQuickInput(app, .sidebar_rename, "Rename", "Enter new name", app_mod.baseName(path));
+}
+
+pub fn beginSidebarDelete(app: *App, path: []const u8, is_dir: bool) void {
+    setSidebarTarget(app, path, is_dir);
+    var msg_buf: [512]u8 = undefined;
+    const name = app_mod.baseName(path);
+    const title = if (is_dir) "Delete Folder" else "Delete File";
+    const desc = std.fmt.bufPrint(&msg_buf, "Move '{s}' to the Recycle Bin?", .{name}) catch "Move item to Recycle Bin?";
+    ui_dialogs.openDialog(app, .sidebar_confirm_delete, .{
+        .kind = platform.c.SWEEP_DIALOG_CONFIRM_CLOSE,
+        .selected = 0,
+        .title = platform.text(title),
+        .description = platform.text(desc),
+        .initial_query = platform.text(""),
+        .replace_text = platform.text(""),
+        .items = null,
+        .item_count = 0,
+        .settings = ui_dialogs.makeUserSettingsStruct(app),
+        .palette = ui_dialogs.currentChromeStruct(app),
+        .find_replace_mode = false,
+        .find_case_sensitive = false,
+        .find_whole_word = false,
+        .match_current = 0,
+        .match_total = 0,
+    });
+}
+
+pub fn collapseAllFolders(app: *App) void {
+    for (app.tree.nodes.items) |*n| {
+        if (n.is_dir) n.expanded = false;
+    }
+    app.tree.rebuildVisible(app.gpa) catch {};
+    app.sidebar_scroll = 0;
+    app.target_sidebar_scroll = 0;
+    platform.c.sweep_window_invalidate();
+}
+
+pub const SelectedTarget = struct { path: []const u8, is_dir: bool };
+
+pub fn currentSelectedOrActiveTarget(app: *const App) ?SelectedTarget {
+    if (app.sidebar_focused) {
+        if (app.selected_sidebar_node) |idx| {
+            if (idx < app.tree.nodes.items.len) {
+                const n = app.tree.nodes.items[idx];
+                return .{ .path = n.full_path, .is_dir = n.is_dir };
+            }
+        }
+    }
+    if (app.activeEditorDoc()) |d| {
+        if (d.path) |p| return .{ .path = p, .is_dir = false };
+    }
+    if (app.selected_sidebar_node) |idx| {
+        if (idx < app.tree.nodes.items.len) {
+            const n = app.tree.nodes.items[idx];
+            return .{ .path = n.full_path, .is_dir = n.is_dir };
+        }
+    }
+    return null;
+}

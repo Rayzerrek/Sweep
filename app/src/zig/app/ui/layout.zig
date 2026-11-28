@@ -1,0 +1,434 @@
+const std = @import("std");
+const platform = @import("../../windows/platform.zig");
+const doc_mod = @import("../../editor/document.zig");
+const visual_col = @import("../../editor/visual_col.zig");
+const theme = @import("../../workspace/theme.zig");
+const pane_tree = @import("../../workspace/pane_tree.zig");
+const term_sess = @import("../../terminal/terminal_session.zig");
+const scrollbar_mod = @import("../scrollbar.zig");
+const motion = @import("../motion.zig");
+const app_mod = @import("../application.zig");
+
+const App = app_mod.App;
+const Document = doc_mod.Document;
+const PaneSlot = pane_tree.PaneSlot;
+const Rect = pane_tree.Rect;
+
+pub const ScrollInfo = struct {
+    m: scrollbar_mod.Metrics,
+    o: scrollbar_mod.Orientation,
+};
+
+pub const ScrollMode = enum { absolute, page, wheel, hold };
+
+pub const ScrollbarHit = struct {
+    target: scrollbar_mod.Target,
+    info: ScrollInfo,
+    hit: scrollbar_mod.HitResult,
+};
+
+pub fn onSystemThemeChanged(ctx: ?*anyopaque) callconv(.c) void {
+    const app: *App = @ptrCast(@alignCast(ctx.?));
+    const prev_dark = app.system_is_dark;
+    refreshSystemAppearance(app);
+    if (app.system_is_dark != prev_dark and app.settings.theme == .auto) {
+        syncPlatformThemeAndMetrics(app);
+        platform.c.sweep_window_invalidate();
+    }
+}
+
+pub fn refreshSystemAppearance(app: *App) void {
+    app.system_is_dark = platform.c.sweep_system_uses_dark_theme();
+}
+
+pub fn currentAppearance(app: *const App) *const theme.Appearance {
+    return app.settings.theme.appearanceFor(app.system_is_dark);
+}
+
+pub fn currentChromePalette(app: *const App) theme.ChromePalette {
+    return currentAppearance(app).chrome;
+}
+
+pub fn saveThemeChoice(app: *App, choice: theme.Choice) void {
+    app.settings.theme = choice;
+    const mode: i32 = switch (choice) {
+        .dark => 0,
+        .light => 1,
+        .auto => 2,
+    };
+    if (!platform.c.sweep_set_theme_preference(mode)) {
+        showToast(app, platform.c.SWEEP_NOTICE_WARNING, "Theme preference not saved", "The theme may revert when Sweep restarts.");
+    }
+}
+
+pub fn setTheme(app: *App, choice: theme.Choice) void {
+    if (choice == .auto) refreshSystemAppearance(app);
+    saveThemeChoice(app, choice);
+    syncPlatformThemeAndMetrics(app);
+    platform.c.sweep_window_invalidate();
+}
+
+pub fn syncPlatformThemeAndMetrics(app: *const App) void {
+    const t = currentAppearance(app).terminal;
+    const chrome = app.currentChromeStruct();
+    platform.c.sweep_window_set_chrome_palette(chrome);
+    if (app.active_dialog != .none) {
+        platform.c.sweep_dialog_set_palette(chrome);
+    }
+    platform.c.sweep_window_set_caption_drag_region(180.0, 138.0, app.settings.metrics().titlebar_height);
+    for (app.terminals.items) |term| {
+        term.applyTheme(t);
+    }
+}
+
+pub fn applyFontSettings(app: *App) void {
+    const fam = app.settings.fontFamilySlice();
+    var ew: f32 = app.ed_cell_w;
+    var eh: f32 = app.ed_cell_h;
+    var tw: f32 = app.term_cell_w;
+    var th: f32 = app.term_cell_h;
+    platform.c.sweep_window_set_fonts(
+        fam.ptr,
+        fam.len,
+        @floatFromInt(app.settings.editor_font_size),
+        @floatFromInt(app.settings.terminal_font_size),
+        &ew,
+        &eh,
+        &tw,
+        &th,
+    );
+    app.ed_cell_w = ew;
+    app.ed_cell_h = eh;
+    app.term_cell_w = tw;
+    app.term_cell_h = th;
+    for (app.docs.items) |d| d.max_line_w = 0;
+    layoutWorkspace(app);
+    platform.c.sweep_window_invalidate();
+}
+
+pub fn effectiveSidebarWidth(app: *const App) f32 {
+    if (app.sidebar_anim_active) return app.sidebar_anim_width;
+    return if (app.settings.show_sidebar) app.settings.sidebar_width else 0.0;
+}
+
+pub fn startSidebarToggle(app: *App, show: bool) void {
+    app.settings.show_sidebar = show;
+    const target: f32 = if (show) app.settings.sidebar_width else 0.0;
+    const cur = effectiveSidebarWidth(app);
+    if (platform.c.sweep_animations_enabled() and !std.math.approxEqAbs(f32, cur, target, 0.5)) {
+        if (!app.sidebar_anim_active) app.sidebar_spring.snap(cur);
+        app.sidebar_anim_width = app.sidebar_spring.pos;
+        app.sidebar_anim_active = true;
+        platform.c.sweep_window_request_animation_frame();
+    } else {
+        app.sidebar_spring.snap(target);
+        app.sidebar_anim_width = target;
+        app.sidebar_anim_active = false;
+    }
+    layoutWorkspaceImpl(app, !app.sidebar_anim_active);
+}
+
+pub fn workspaceRect(app: *const App) Rect {
+    const m = app.settings.metrics();
+    const sb_w = effectiveSidebarWidth(app);
+    const x = sb_w + m.workspace_padding;
+    const y = m.titlebar_height + m.workspace_padding;
+    const w = @max(app.client_w - sb_w - m.workspace_padding * 2.0, 40.0);
+    const h = @max(app.client_h - m.titlebar_height - m.workspace_padding * 2.0, 40.0);
+    return .{ .x = x, .y = y, .width = w, .height = h };
+}
+
+pub fn sidebarRect(app: *const App) Rect {
+    const m = app.settings.metrics();
+    return .{
+        .x = 0,
+        .y = m.titlebar_height,
+        .width = effectiveSidebarWidth(app),
+        .height = @max(app.client_h - m.titlebar_height, 0),
+    };
+}
+
+pub fn gutterWidth(app: *const App, doc: *const Document) f32 {
+    if (!app.settings.show_line_numbers) return 0.0;
+    const m = app.settings.metrics();
+    const digits: f32 = @floatFromInt(app_mod.digitCount(doc.table.lineCount()));
+    return @max(36.0, digits * app.ed_cell_w + m.gutter_padding * 1.5);
+}
+
+pub fn docForLeaf(app: *const App, leaf: *const PaneSlot) ?*Document {
+    return (if (leaf.active_doc_id) |id| app.findDoc(id) else null) orelse app.activeEditorDoc();
+}
+
+pub fn editorViewportRect(app: *const App, pane: *const PaneSlot) Rect {
+    const m = app.settings.metrics();
+    const header_h: f32 = if (multiplePanesVisible(app)) m.pane_header_height else 0;
+    return .{
+        .x = pane.bounds.x,
+        .y = pane.bounds.y + header_h,
+        .width = pane.bounds.width,
+        .height = @max(pane.bounds.height - header_h, 0),
+    };
+}
+
+pub fn maxScrollY(app: *const App, doc: *const Document, viewport_h: f32) f32 {
+    const content = @as(f32, @floatFromInt(doc.table.lineCount())) * app.ed_cell_h;
+    if (content <= viewport_h) return 0.0;
+    return @max(content - app.ed_cell_h * 2.0, 0.0);
+}
+
+pub fn editorHContentLen(app: *const App, doc: *const Document, viewport_w: f32) f32 {
+    if (doc.max_line_w <= 0.0) return viewport_w;
+    const m = app.settings.metrics();
+    return gutterWidth(app, doc) + m.code_padding_left + doc.max_line_w + 24.0;
+}
+
+pub fn editorVMetrics(app: *const App, leaf: *const PaneSlot, doc: *const Document, hover_t: f32) scrollbar_mod.Metrics {
+    const vp = editorViewportRect(app, leaf);
+    const has_h = editorHContentLen(app, doc, vp.width) > vp.width + 1.0;
+    return scrollbar_mod.computeVertical(vp, maxScrollY(app, doc, vp.height) + vp.height, doc.scroll_y, hover_t, has_h);
+}
+
+pub fn editorHMetrics(app: *const App, leaf: *const PaneSlot, doc: *const Document, hover_t: f32) scrollbar_mod.Metrics {
+    const vp = editorViewportRect(app, leaf);
+    const has_v = maxScrollY(app, doc, vp.height) > 1.0;
+    return scrollbar_mod.computeHorizontal(vp, editorHContentLen(app, doc, vp.width), doc.scroll_x, hover_t, has_v);
+}
+
+pub fn sidebarScrollMetrics(app: *const App, hover_t: f32) scrollbar_mod.Metrics {
+    const sr = sidebarRect(app);
+    const extra: usize = if (app.sidebar_inline_kind == .new_file or app.sidebar_inline_kind == .new_folder) 1 else 0;
+    const rows: f32 = @floatFromInt(app.tree.visible_indices.items.len + extra);
+    const vp = Rect{ .x = sr.x, .y = sr.y + 34.0, .width = @max(sr.width - 4.0, 0.0), .height = @max(sr.height - 34.0, 0.0) };
+    return scrollbar_mod.computeVertical(vp, rows * 24.0 + 8.0, app.sidebar_scroll, hover_t, false);
+}
+
+pub fn scrollInfoFor(app: *const App, t: scrollbar_mod.Target) ?ScrollInfo {
+    switch (t) {
+        .none => return null,
+        .sidebar_v => return .{ .m = sidebarScrollMetrics(app, 0), .o = .vertical },
+        .editor_v => |pid| {
+            const leaf = app.panes.findLeaf(pid) orelse return null;
+            const doc = docForLeaf(app, leaf) orelse return null;
+            return .{ .m = editorVMetrics(app, leaf, doc, 0), .o = .vertical };
+        },
+        .editor_h => |pid| {
+            const leaf = app.panes.findLeaf(pid) orelse return null;
+            const doc = docForLeaf(app, leaf) orelse return null;
+            return .{ .m = editorHMetrics(app, leaf, doc, 0), .o = .horizontal };
+        },
+    }
+}
+
+pub fn setScrollForTarget(app: *App, t: scrollbar_mod.Target, value: f32, mode: ScrollMode) void {
+    const info = scrollInfoFor(app, t) orelse return;
+    const offsets: struct { current: *f32, target: *f32 } = switch (t) {
+        .none => return,
+        .sidebar_v => .{ .current = &app.sidebar_scroll, .target = &app.target_sidebar_scroll },
+        .editor_v, .editor_h => |pid| blk: {
+            const leaf = app.panes.findLeaf(pid) orelse return;
+            const doc = docForLeaf(app, leaf) orelse return;
+            break :blk if (t == .editor_v)
+                .{ .current = &doc.scroll_y, .target = &doc.target_scroll_y }
+            else
+                .{ .current = &doc.scroll_x, .target = &doc.target_scroll_x };
+        },
+    };
+    const pos = switch (mode) {
+        .absolute => value,
+        .page => offsets.current.* + value,
+        .wheel => motion.wheelTarget(offsets.current.*, offsets.target.*, value),
+        .hold => offsets.current.*,
+    };
+    const v = std.math.clamp(pos, 0, info.m.max_scroll);
+    if (offsets.target.* != v) {
+        offsets.target.* = v;
+        if (t != .sidebar_v) app.scheduleSession();
+    }
+    if (mode == .absolute or mode == .hold or !platform.c.sweep_animations_enabled()) {
+        offsets.current.* = v;
+    }
+}
+
+pub fn scrollbarHitAt(app: *const App, x: f32, y: f32) ?ScrollbarHit {
+    if (effectiveSidebarWidth(app) > 10.0 and app.tree.root_path != null and sidebarRect(app).contains(x, y)) {
+        const sm = sidebarScrollMetrics(app, 0);
+        const hit = scrollbar_mod.hitTest(sm, .vertical, x, y);
+        if (hit.part != .none) return .{ .target = .sidebar_v, .info = .{ .m = sm, .o = .vertical }, .hit = hit };
+    }
+    if (app.panes.hitTestPane(x, y)) |pid| {
+        const leaf = app.panes.findLeaf(pid) orelse return null;
+        if (leaf.kind != .editor) return null;
+        const doc = docForLeaf(app, leaf) orelse return null;
+        const vm = editorVMetrics(app, leaf, doc, 0);
+        const vh = scrollbar_mod.hitTest(vm, .vertical, x, y);
+        if (vh.part != .none) return .{ .target = .{ .editor_v = pid }, .info = .{ .m = vm, .o = .vertical }, .hit = vh };
+        const hm = editorHMetrics(app, leaf, doc, 0);
+        const hh = scrollbar_mod.hitTest(hm, .horizontal, x, y);
+        if (hh.part != .none) return .{ .target = .{ .editor_h = pid }, .info = .{ .m = hm, .o = .horizontal }, .hit = hh };
+    }
+    return null;
+}
+
+pub fn beginScrollbarInteraction(app: *App, sb: ScrollbarHit) void {
+    const now = platform.tickMs();
+    switch (sb.hit.part) {
+        .thumb => {
+            // Stop any wheel animation before capturing a moving thumb.
+            setScrollForTarget(app, sb.target, 0, .hold);
+            app.scrollbars.dragging = sb.target;
+            app.scrollbars.drag_grab_offset = sb.hit.grab_offset;
+            app.scrollbars.notifyScroll(now);
+        },
+        .track_before, .track_after => {
+            const dir: f32 = if (sb.hit.part == .track_before) -1.0 else 1.0;
+            const page = sb.info.m.viewport_len * 0.85;
+            setScrollForTarget(app, sb.target, dir * page, .page);
+            app.scrollbars.notifyScroll(now);
+        },
+        .none => {},
+    }
+    platform.c.sweep_window_request_animation_frame();
+    platform.c.sweep_window_invalidate();
+}
+
+pub fn updateTabLayout(app: *App) void {
+    const pane = app.panes.focusedLeaf();
+    const active_id = if (pane) |leaf| leaf.active_doc_id else null;
+    app.tab_bar.layout(app.docs.items, active_id, app.client_w, app.settings.metrics().titlebar_height, 138.0);
+}
+
+pub fn selectTab(app: *App, idx: usize) void {
+    app.sidebar_focused = false;
+    app.assignDocToFocusedEditorPane(app.docs.items[idx].id);
+    updateWindowTitle(app);
+    platform.c.sweep_window_invalidate();
+}
+
+pub fn layoutWorkspace(app: *App) void {
+    layoutWorkspaceImpl(app, true);
+}
+
+pub fn layoutWorkspaceImpl(app: *App, resize_pty: bool) void {
+    const m = app.settings.metrics();
+    app.panes.layout(workspaceRect(app), m.pane_gap);
+    if (resize_pty) resizeTerminalPanes(app);
+}
+
+pub fn terminalGrid(app: *const App, bounds: Rect) term_sess.Grid {
+    const usable_w = bounds.width - app_mod.terminal_pad_x * 2;
+    const usable_h = bounds.height - app_mod.terminal_header_h - app_mod.terminal_pad_y * 2;
+    const scale = app.dpi / 96.0;
+    return .{
+        .cols = @intFromFloat(std.math.clamp(@floor(usable_w / app.term_cell_w), 2, 32767)),
+        .rows = @intFromFloat(std.math.clamp(@floor(usable_h / app.term_cell_h), 1, 32767)),
+        .cell_w_px = @intFromFloat(@max(1, @round(app.term_cell_w * scale))),
+        .cell_h_px = @intFromFloat(@max(1, @round(app.term_cell_h * scale))),
+    };
+}
+
+pub fn resizeTerminalPanes(app: *App) void {
+    for (app.terminals.items) |term| {
+        const pid = term.pane_id orelse continue;
+        if (app.panes.zoomed_pane_id) |zoomed| {
+            if (zoomed != pid) continue;
+        }
+        if (app.panes.findLeaf(pid)) |pane| term.resize(terminalGrid(app, pane.bounds));
+    }
+}
+
+pub fn updateWindowTitle(app: *const App) void {
+    var buf: [512]u8 = undefined;
+    if (app.activeEditorDoc()) |doc| {
+        const dirty_mark = if (doc.isDirty()) " \u{25CF}" else "";
+        const title = std.fmt.bufPrint(&buf, "{s}{s} - Sweep", .{ doc.display_name, dirty_mark }) catch "Sweep";
+        platform.c.sweep_window_set_title(title.ptr, title.len);
+    } else {
+        const title = "Sweep";
+        platform.c.sweep_window_set_title(title.ptr, title.len);
+    }
+}
+
+pub fn showToast(_: *const App, kind: u32, title: []const u8, msg: []const u8) void {
+    platform.c.sweep_window_toast(kind, title.ptr, title.len, msg.ptr, msg.len);
+}
+
+pub fn resetCursorBlink(app: *App) void {
+    app.scheduleSession();
+    app.cursor_visible = true;
+    if (app.settings.cursor_blink) {
+        platform.c.sweep_window_schedule_cursor_wake(530);
+    } else {
+        platform.c.sweep_window_schedule_cursor_wake(0);
+    }
+}
+
+pub fn ensureCaretVisible(app: *App, doc: *Document, pane: *const PaneSlot) void {
+    const m = app.settings.metrics();
+    const vp = editorViewportRect(app, pane);
+    const viewport_h = @max(vp.height - 8.0, app.ed_cell_h);
+    const prim = doc.cursors.primarySelection();
+    const lc = doc.table.offsetToLineCol(prim.head);
+    const caret_y = @as(f32, @floatFromInt(lc.line)) * app.ed_cell_h;
+    if (caret_y < doc.target_scroll_y) {
+        doc.target_scroll_y = caret_y;
+        doc.scroll_y = caret_y;
+    } else if (caret_y + app.ed_cell_h > doc.target_scroll_y + viewport_h) {
+        doc.target_scroll_y = caret_y + app.ed_cell_h - viewport_h;
+        doc.scroll_y = doc.target_scroll_y;
+    }
+
+    const view_w = @max(vp.width - gutterWidth(app, doc) - m.code_padding_left - 16.0, app.ed_cell_w * 4.0);
+    const lr = doc.table.lineRange(lc.line);
+    const prefix_len = @min(prim.head - lr.start, 4096);
+    var vis_col: usize = prefix_len;
+    if (prefix_len > 0) {
+        app.line_buf.resize(app.gpa, prefix_len) catch {};
+        if (app.line_buf.items.len >= prefix_len) {
+            _ = doc.table.copyRange(lr.start, lr.start + prefix_len, app.line_buf.items[0..prefix_len]);
+            vis_col = visual_col.visualColAtByte(app.line_buf.items[0..prefix_len], prefix_len, doc.tab_size);
+        }
+    }
+    const caret_x = @as(f32, @floatFromInt(vis_col)) * app.ed_cell_w;
+    if (caret_x < doc.scroll_x) {
+        doc.scroll_x = caret_x;
+        doc.target_scroll_x = caret_x;
+    } else if (caret_x + app.ed_cell_w * 2.0 > doc.scroll_x + view_w) {
+        doc.scroll_x = caret_x + app.ed_cell_w * 2.0 - view_w;
+        doc.target_scroll_x = doc.scroll_x;
+    }
+}
+
+pub fn multiplePanesVisible(app: *const App) bool {
+    if (app.panes.zoomed_pane_id != null) return false;
+    if (app.panes.root) |r| return r.kind == .branch;
+    return false;
+}
+
+pub fn dismissTabPath(app: *App) void {
+    if (app.tab_bar.dismissPath()) platform.c.sweep_window_invalidate();
+}
+
+pub fn rememberCursor(app: *App, doc: *Document) void {
+    doc.cursor_undo.remember(app.gpa, doc.table.revision, &doc.cursors) catch {};
+}
+
+pub fn revealEditorSelection(app: *App, doc: *Document) void {
+    if (app.panes.focusedLeaf()) |leaf| ensureCaretVisible(app, doc, leaf);
+    resetCursorBlink(app);
+    platform.c.sweep_window_invalidate();
+}
+
+pub fn selectFindMatches(app: *App, doc: *Document) void {
+    if (doc.search.query.items.len == 0) return;
+    const cursors = &doc.cursors;
+    const head = cursors.primarySelection().head;
+    doc.search.findAll(app.gpa, &doc.table, head) catch return;
+    const matches = doc.search.matches.items;
+    if (matches.len == 0) return;
+    rememberCursor(app, doc);
+    cursors.items.ensureTotalCapacity(app.gpa, matches.len) catch return;
+    cursors.items.clearRetainingCapacity();
+    for (matches) |m| cursors.items.appendAssumeCapacity(.{ .anchor = m.start, .head = m.end });
+    cursors.primary = doc.search.active_match orelse 0;
+    revealEditorSelection(app, doc);
+}

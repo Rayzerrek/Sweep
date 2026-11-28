@@ -1,0 +1,393 @@
+const std = @import("std");
+const platform = @import("../../windows/platform.zig");
+const doc_mod = @import("../../editor/document.zig");
+const lsp_mod = @import("../lsp.zig");
+const snippet_mod = @import("../snippet.zig");
+const app_mod = @import("../application.zig");
+
+const App = app_mod.App;
+const Document = doc_mod.Document;
+const Selection = doc_mod.Selection;
+
+// Paint already traverses the focused pane. Defer activation to the window
+// queue so opening a document never serializes text inside a GPU frame.
+pub fn observeLspFocus(app: *App, doc_id: ?u32, is_editor: bool) void {
+    const next = if (is_editor) doc_id else null;
+    if (!app.lsp_enabled or app.lsp_focused_doc == next) return;
+    app.lsp_focused_doc = next;
+    app.lsp_warm_pending = false;
+    app.lsp_warm_deadline = null;
+    app.lsp.dismissSignatureHelp();
+    clearHover(app);
+    const doc = app.findDoc(next orelse return) orelse return;
+    if (doc.usesLargeFileMode() or !lsp_mod.supports(doc.path orelse return)) return;
+    app.lsp_warm_pending = true;
+    app.lsp_warm_deadline = platform.tickMs() + 1;
+    rescheduleLspWake(app);
+}
+
+pub fn rescheduleLspWake(app: *App) void {
+    var earliest: ?i64 = null;
+    inline for ([_]?i64{
+        app.lsp_warm_deadline,
+        if (app.completion_wake) |w| w.deadline else null,
+        app.doc_sync_deadline,
+        app.hover_dwell_deadline,
+        app.tab_bar.path_deadline,
+    }) |cand| {
+        if (cand) |d| {
+            earliest = if (earliest) |e| @min(e, d) else d;
+        }
+    }
+    const target = earliest orelse {
+        if (app.lsp_wake_deadline != 0) {
+            app.lsp_wake_deadline = 0;
+            platform.c.sweep_window_schedule_lsp_wake(0);
+        }
+        return;
+    };
+    if (app.lsp_wake_deadline != 0 and app.lsp_wake_deadline <= target) return;
+    const now = platform.tickMs();
+    const delay: u32 = if (target <= now) 1 else @intCast(@min(target - now, 60_000));
+    app.lsp_wake_deadline = target;
+    platform.c.sweep_window_schedule_lsp_wake(delay);
+}
+
+pub fn clearHover(app: *App) void {
+    app.hover_dwell_deadline = null;
+    app.hover_dwell_offset = null;
+    app.hover_dwell_doc_id = null;
+    app.hover_active_offset = null;
+    app.hover_bounds = null;
+    app.lsp.dismissHover();
+}
+
+pub fn markDocChanged(app: *App, doc: *Document) void {
+    app.scheduleSession();
+    clearHover(app);
+    if (!app.lsp_enabled or !lsp_mod.supports(doc.path orelse "")) return;
+    if (doc.usesLargeFileMode()) {
+        app.lsp.forget(app.gpa, doc);
+        return;
+    }
+    app.doc_sync_doc_id = doc.id;
+    app.doc_sync_deadline = platform.tickMs() + 120;
+    rescheduleLspWake(app);
+}
+
+pub fn triggerHoverAt(app: *App, doc: *Document, offset: usize) void {
+    const diags = app.lsp.diagnosticsFor(doc);
+    var has_diag = false;
+    for (diags) |d| {
+        if (d.start > offset) break;
+        if (offset >= d.start and offset <= @max(d.end, d.start + 1)) {
+            has_diag = true;
+            break;
+        }
+    }
+    if (has_diag) platform.c.sweep_window_invalidate();
+    if (lsp_mod.supports(doc.path orelse "")) {
+        app.lsp.requestHover(app.gpa, doc, app.tree.root_path, offset);
+    }
+}
+
+pub fn jumpDiagnostic(app: *App, forward: bool) void {
+    const doc = app.activeEditorDoc() orelse return;
+    const diags = app.lsp.diagnosticsFor(doc);
+    if (diags.len == 0) {
+        app.showToast(platform.c.SWEEP_NOTICE_INFO, "Problems", "No diagnostics in current file");
+        return;
+    }
+    const head = doc.cursors.primarySelection().head;
+    var chosen: usize = 0;
+    if (forward) {
+        chosen = 0;
+        for (diags, 0..) |d, i| {
+            if (d.start > head) {
+                chosen = i;
+                break;
+            }
+        }
+    } else {
+        chosen = diags.len - 1;
+        var i = diags.len;
+        while (i > 0) {
+            i -= 1;
+            if (diags[i].start < head) {
+                chosen = i;
+                break;
+            }
+        }
+    }
+    const target = diags[chosen];
+    doc.cursors.setSingle(app.gpa, Selection.caret(@min(target.start, doc.table.totalBytes()))) catch {};
+    if (app.panes.focusedLeaf()) |leaf| app.ensureCaretVisible(doc, leaf);
+    app.hover_active_offset = target.start;
+    app.lsp.dismissHover();
+    app.resetCursorBlink();
+    platform.c.sweep_window_invalidate();
+}
+
+pub fn focusedEditorDocument(app: *const App) ?*Document {
+    const pane = app.panes.focusedLeaf() orelse return null;
+    if (pane.kind != .editor) return null;
+    return app.findDoc(pane.active_doc_id orelse return null);
+}
+
+pub fn completionEditor(app: *const App) ?*Document {
+    if (app.sidebar_focused or (app.active_dialog != .none and app.active_dialog != .find_replace) or app.context_menu.is_open) return null;
+    return focusedEditorDocument(app);
+}
+
+pub fn dismissCompletion(app: *App) void {
+    app.completion_wake = null;
+    app.completion_popup = null;
+    app.completion_first = 0;
+    app.completion_hover = null;
+    app.completion_pressed = null;
+    app.completion_was_open = false;
+    app.completion_sel_init = false;
+    const repaint = app.lsp.items.items.len != 0;
+    app.lsp.clear(app.gpa);
+    rescheduleLspWake(app);
+    if (repaint) platform.c.sweep_window_invalidate();
+}
+
+pub fn scheduleCompletion(app: *App, doc: *Document, typed: []const u8) void {
+    if (!app.lsp_enabled or doc.usesLargeFileMode()) return;
+    const b = typed[0];
+    const trigger: ?u8 = if (typed.len == 1 and app.lsp.isCompletionTrigger(doc, b)) b else null;
+    if (trigger == null and !std.ascii.isAlphanumeric(b) and b != '_' and b != '$' and b < 0x80) {
+        dismissCompletion(app);
+        return;
+    }
+    if (!lsp_mod.supports(doc.path orelse {
+        dismissCompletion(app);
+        return;
+    })) {
+        dismissCompletion(app);
+        return;
+    }
+    if (completionEditor(app) != doc or doc.cursors.items.items.len != 1) {
+        dismissCompletion(app);
+        return;
+    }
+    app.completion_wake = null;
+    app.lsp.cancelPending(app.gpa);
+    const can_retarget = trigger == null and !app.lsp.is_incomplete and app.lsp.retargetToCaret(doc);
+    if (can_retarget) {
+        app.completion_first = 0;
+        app.completion_hover = null;
+        app.completion_pressed = null;
+        app.lsp.resolveSelected(app.gpa);
+        platform.c.sweep_window_invalidate();
+    } else if (trigger != null or app.lsp.items.items.len == 0) {
+        if (app.lsp.items.items.len == 0) {
+            app.completion_popup = null;
+            app.completion_first = 0;
+            app.completion_hover = null;
+            app.completion_pressed = null;
+            app.completion_was_open = false;
+            app.completion_sel_init = false;
+        }
+    }
+    const debounce_ms: u32 = if (trigger != null) 10 else 25;
+    app.completion_wake = .{
+        .doc_id = doc.id,
+        .revision = doc.table.revision,
+        .head = doc.cursors.primarySelection().head,
+        .deadline = platform.tickMs() + debounce_ms,
+        .trigger = trigger,
+    };
+    rescheduleLspWake(app);
+}
+
+pub fn onLspWake(ctx: ?*anyopaque) callconv(.c) void {
+    const app: *App = @ptrCast(@alignCast(ctx.?));
+    app.lsp_wake_deadline = 0;
+    const now = platform.tickMs();
+
+    if (app.tab_bar.showPathIfDue(now)) {
+        if (!platform.c.sweep_animations_enabled()) _ = app.tab_bar.tickPath(0, false);
+        platform.c.sweep_window_request_animation_frame();
+        platform.c.sweep_window_invalidate();
+    }
+
+    if (app.lsp_warm_deadline) |wd| {
+        if (wd <= now) {
+            app.lsp_warm_deadline = null;
+            if (app.lsp_warm_pending) {
+                app.lsp_warm_pending = false;
+                if (focusedEditorDocument(app)) |doc| {
+                    if (app.lsp_focused_doc == doc.id) app.lsp.activate(app.gpa, doc, app.tree.root_path);
+                }
+            }
+        }
+    }
+
+    if (app.completion_wake) |wake| {
+        if (wake.deadline <= now) {
+            app.completion_wake = null;
+            if (completionEditor(app)) |doc| {
+                if (doc.id == wake.doc_id and doc.table.revision == wake.revision and
+                    doc.cursors.primarySelection().head == wake.head)
+                {
+                    app.lsp.request(app.gpa, doc, app.tree.root_path, if (wake.trigger) |b| &.{b} else null) catch {};
+                }
+            }
+        }
+    }
+
+    if (app.doc_sync_deadline) |sd| {
+        if (sd <= now) {
+            app.doc_sync_deadline = null;
+            if (app.doc_sync_doc_id) |did| {
+                if (app.findDoc(did)) |doc| app.lsp.flushDoc(app.gpa, doc);
+            }
+            app.doc_sync_doc_id = null;
+        }
+    }
+
+    if (app.hover_dwell_deadline) |hd| {
+        if (hd <= now) {
+            app.hover_dwell_deadline = null;
+            if (app.hover_dwell_doc_id) |did| {
+                if (app.hover_dwell_offset) |off| {
+                    if (completionEditor(app)) |doc| {
+                        if (doc.id == did and app.completion_popup == null) {
+                            app.hover_active_offset = off;
+                            triggerHoverAt(app, doc, off);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    rescheduleLspWake(app);
+}
+
+pub fn onLspMessage(ctx: ?*anyopaque, token: u32, bytes: [*c]const u8, len: usize) callconv(.c) void {
+    const app: *App = @ptrCast(@alignCast(ctx.?));
+    if (app.lsp.receive(app.gpa, token, if (bytes != null) bytes[0..len] else null, completionEditor(app))) {
+        app.completion_popup = null;
+        platform.c.sweep_window_invalidate();
+    }
+    if (app.lsp.takeDefinition(app.gpa)) |def_val| {
+        var def = def_val;
+        defer def.deinit(app.gpa);
+        if (def.empty_explicit) {
+            app.showToast(platform.c.SWEEP_NOTICE_INFO, "Definition", "No definition found");
+        } else if (def.path.len > 0) {
+            app.openFile(def.path) catch {};
+            if (app.activeEditorDoc()) |doc| {
+                const target_off = lsp_mod.utf16ToOffset(&doc.table, def.line, def.character) orelse
+                    doc.table.lineColToOffset(def.line, def.character);
+                doc.cursors.setSingle(app.gpa, Selection.caret(target_off)) catch {};
+                if (app.panes.focusedLeaf()) |leaf| app.ensureCaretVisible(doc, leaf);
+                app.resetCursorBlink();
+                platform.c.sweep_window_invalidate();
+            }
+        }
+    }
+    reportLspFailure(app);
+}
+
+pub fn reportLspFailure(app: *App) void {
+    const message = app.lsp.failureMessage();
+    if (app.lsp.takeFailure()) |server| {
+        app.showToast(platform.c.SWEEP_NOTICE_WARNING, server.label(), if (message.len != 0) message else "Check the language server installation and PATH.");
+    }
+}
+
+pub fn acceptCompletion(app: *App, doc: *Document) void {
+    if (!app.lsp.visible(doc)) return;
+    const item = app.lsp.items.items[app.lsp.selected];
+    if (item.primary >= item.edits.len) {
+        dismissCompletion(app);
+        return;
+    }
+    const pe = item.edits[item.primary];
+    const line_idx = doc.table.offsetToLineCol(pe.start).line;
+    const lr = doc.table.lineRange(line_idx);
+    var indent_end = lr.start;
+    while (indent_end < lr.end) {
+        const b = doc.table.byteAt(indent_end) orelse break;
+        if (b != ' ' and b != '\t') break;
+        indent_end += 1;
+    }
+    var indent_buf: [256]u8 = undefined;
+    const indent_len = @min(indent_end - lr.start, indent_buf.len);
+    _ = doc.table.copyRange(lr.start, lr.start + indent_len, indent_buf[0..indent_len]);
+    const followed_paren = doc.table.byteAt(pe.end) == '(';
+    const is_callable = item.kind == 2 or item.kind == 3 or item.kind == 4;
+
+    const exp = snippet_mod.expand(app.gpa, pe.text, .{
+        .is_snippet = item.insert_format == 2,
+        .line_ending = doc.table.line_ending.bytes(),
+        .base_indent = indent_buf[0..indent_len],
+        .tab_size = doc.tab_size,
+        .insert_spaces = doc.insert_spaces,
+        .followed_by_open_paren = followed_paren,
+        .is_callable = is_callable,
+    }) catch {
+        dismissCompletion(app);
+        return;
+    };
+    defer app.gpa.free(exp.text);
+
+    var edits_buf: [64]lsp_mod.Edit = undefined;
+    const n = @min(item.edits.len, edits_buf.len);
+    @memcpy(edits_buf[0..n], item.edits[0..n]);
+    edits_buf[item.primary].text = exp.text;
+
+    doc.applyTextEditsWithSelection(
+        app.gpa,
+        edits_buf[0..n],
+        item.primary,
+        .{ .anchor = exp.anchor, .head = exp.head },
+        platform.tickMs(),
+    ) catch {
+        dismissCompletion(app);
+        app.showToast(platform.c.SWEEP_NOTICE_WARNING, "Completion unavailable", "Could not apply the selected edit.");
+        return;
+    };
+    const inside_parens = exp.inside_call_parens;
+    dismissCompletion(app);
+    markDocChanged(app, doc);
+    if (inside_parens) {
+        app.lsp.requestSignatureHelp(app.gpa, doc, app.tree.root_path, "(", false);
+    }
+    app.updateWindowTitle();
+    if (app.panes.focusedLeaf()) |pane| app.ensureCaretVisible(doc, pane);
+    app.resetCursorBlink();
+    platform.c.sweep_window_invalidate();
+}
+
+pub fn moveCompletionSelection(app: *App, rows: usize, down: bool) void {
+    const last = app.lsp.items.items.len - 1;
+    if (down) {
+        app.lsp.selected = if (app.lsp.selected >= last) 0 else app.lsp.selected + 1;
+    } else {
+        app.lsp.selected = if (app.lsp.selected == 0) last else app.lsp.selected - 1;
+    }
+    app.completion_first = if (app.lsp.selected < app.completion_first)
+        app.lsp.selected
+    else
+        @max(app.completion_first, app.lsp.selected + 1 -| rows);
+    app.completion_hover = null;
+    app.lsp.resolveSelected(app.gpa);
+    if (platform.c.sweep_animations_enabled()) platform.c.sweep_window_request_animation_frame();
+}
+
+pub fn pageCompletionSelection(app: *App, rows: usize, down: bool) void {
+    const last = app.lsp.items.items.len - 1;
+    app.lsp.selected = if (down) @min(app.lsp.selected + rows, last) else app.lsp.selected -| rows;
+    app.completion_first = if (app.lsp.selected < app.completion_first)
+        app.lsp.selected
+    else
+        @max(app.completion_first, app.lsp.selected + 1 -| rows);
+    app.completion_hover = null;
+    app.lsp.resolveSelected(app.gpa);
+    if (platform.c.sweep_animations_enabled()) platform.c.sweep_window_request_animation_frame();
+}
