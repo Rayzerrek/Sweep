@@ -13,16 +13,13 @@ const comments = @import("document/comments.zig");
 pub const PieceTable = pt.PieceTable;
 pub const LineEnding = pt.LineEnding;
 pub const Selection = cursor.Selection;
-pub const CursorSet = cursor.CursorSet;
-pub const History = history.History;
-pub const EditOp = history.EditOp;
-pub const EditKind = history.EditKind;
-pub const Language = syntax.Language;
-pub const SyntaxCache = syntax.SyntaxCache;
-pub const SearchState = search.SearchState;
-pub const visual_col = @import("visual_col.zig");
 pub const TextEdit = text_edit.TextEdit;
-pub const PrimarySelection = text_edit.PrimarySelection;
+
+const CursorSet = cursor.CursorSet;
+const History = history.History;
+const Language = syntax.Language;
+const SyntaxCache = syntax.SyntaxCache;
+const SearchState = search.SearchState;
 
 pub const Document = struct {
     pub const Digest = [64]u8;
@@ -99,7 +96,7 @@ pub const Document = struct {
         const path_owned: ?[]u8 = if (path_in) |p| try gpa.dupe(u8, p) else null;
         errdefer if (path_owned) |p| gpa.free(p);
 
-        const name_slice = if (path_in) |p| baseName(p) else "untitled";
+        const name_slice = if (path_in) |p| std.fs.path.basenameWindows(p) else "untitled";
         const display = try gpa.dupe(u8, name_slice);
         errdefer gpa.free(display);
 
@@ -156,7 +153,7 @@ pub const Document = struct {
     pub fn setFilePath(self: *Document, gpa: std.mem.Allocator, new_path: []const u8) !void {
         const p = try gpa.dupe(u8, new_path);
         errdefer gpa.free(p);
-        const name = try gpa.dupe(u8, baseName(new_path));
+        const name = try gpa.dupe(u8, std.fs.path.basenameWindows(new_path));
         if (self.path) |old| gpa.free(old);
         gpa.free(self.display_name);
         self.path = p;
@@ -287,11 +284,11 @@ pub const Document = struct {
     }
 
     pub fn moveLinesUp(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
-        try line_ops.moveLinesUp(self, gpa, timestamp_ms);
+        try line_ops.moveLines(self, gpa, timestamp_ms, false);
     }
 
     pub fn moveLinesDown(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
-        try line_ops.moveLinesDown(self, gpa, timestamp_ms);
+        try line_ops.moveLines(self, gpa, timestamp_ms, true);
     }
 
     pub fn trimTrailingWhitespace(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
@@ -334,17 +331,12 @@ pub const Document = struct {
         return self.cursors.selectAllOccurrences(gpa, &self.table);
     }
 
-    // Edits are in original byte coordinates, sorted and non-overlapping.
-    pub fn applyTextEdits(self: *Document, gpa: std.mem.Allocator, edits: []const TextEdit, primary: usize, timestamp_ms: i64) !void {
-        try text_edit.applyTextEditsWithSelection(self, gpa, edits, primary, null, timestamp_ms);
-    }
-
     pub fn applyTextEditsWithSelection(
         self: *Document,
         gpa: std.mem.Allocator,
         edits: []const TextEdit,
         primary: usize,
-        primary_sel: ?PrimarySelection,
+        primary_sel: ?Selection,
         timestamp_ms: i64,
     ) !void {
         try text_edit.applyTextEditsWithSelection(self, gpa, edits, primary, primary_sel, timestamp_ms);
@@ -366,14 +358,6 @@ pub const Document = struct {
         const ok = try self.history.redo(gpa, &self.table, &self.cursors);
         if (ok) self.syntax_cache.reset();
         return ok;
-    }
-
-    fn baseName(path: []const u8) []const u8 {
-        var i = path.len;
-        while (i > 0) : (i -= 1) {
-            if (path[i - 1] == '/' or path[i - 1] == '\\') return path[i..];
-        }
-        return path;
     }
 };
 
@@ -612,11 +596,11 @@ test "completion applies original ranges and undoes edits as one action" {
     const tail = std.mem.indexOf(u8, initial, "tail").?;
     try doc.cursors.setSingle(gpa, Selection.caret(prefix + 3));
 
-    try doc.applyTextEdits(gpa, &.{
+    try doc.applyTextEditsWithSelection(gpa, &.{
         .{ .start = 0, .end = 0, .text = "import a;\r\n" },
         .{ .start = prefix, .end = prefix + 3, .text = "print" },
         .{ .start = tail, .end = tail + 4, .text = "" },
-    }, 1, 1000);
+    }, 1, null, 1000);
     const completed = try doc.exportBytes(gpa);
     defer gpa.free(completed);
     try std.testing.expectEqualStrings("import a;\r\nhead\r\n😀print();\r\n", completed);
@@ -805,6 +789,39 @@ test "commitTextEdits does not allocate syntax cache for plain or untracked docu
     var doc = try Document.initFromFileBytes(gpa, 1, "notes.txt", "a\nb\nc\nd\ne");
     defer doc.deinit(gpa);
 
-    try doc.applyTextEdits(gpa, &.{.{ .start = 0, .end = 1, .text = "x" }}, 0, 100);
+    try doc.applyTextEditsWithSelection(gpa, &.{.{ .start = 0, .end = 1, .text = "x" }}, 0, null, 100);
     try std.testing.expectEqual(@as(usize, 0), doc.syntax_cache.states.capacity);
+}
+
+test "multi-cursor insertText, deleteForward, and replaceAll undo and redo cleanly with length changes" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.initFromFileBytes(gpa, 1, "main.zig", "foo bar foo");
+    defer doc.deinit(gpa);
+
+    try doc.cursors.setSingle(gpa, .{ .anchor = 0, .head = 3 });
+    try doc.cursors.addCursor(gpa, .{ .anchor = 8, .head = 11 });
+    try doc.insertText(gpa, "quux", 100);
+    try expectDocumentBytes(&doc, "quux bar quux");
+    try std.testing.expect(try doc.undo(gpa));
+    try expectDocumentBytes(&doc, "foo bar foo");
+    try std.testing.expect(try doc.redo(gpa));
+    try expectDocumentBytes(&doc, "quux bar quux");
+
+    try doc.cursors.setSingle(gpa, Selection.caret(0));
+    try doc.cursors.addCursor(gpa, Selection.caret(9));
+    try doc.deleteForward(gpa, false, 200);
+    try expectDocumentBytes(&doc, "uux bar uux");
+    try std.testing.expect(try doc.undo(gpa));
+    try expectDocumentBytes(&doc, "quux bar quux");
+    try std.testing.expect(try doc.redo(gpa));
+    try expectDocumentBytes(&doc, "uux bar uux");
+
+    try doc.search.setQuery(gpa, "uux");
+    try doc.search.findAll(gpa, &doc.table, 0);
+    try std.testing.expectEqual(@as(usize, 2), try doc.replaceAll(gpa, "longer", 300));
+    try expectDocumentBytes(&doc, "longer bar longer");
+    try std.testing.expect(try doc.undo(gpa));
+    try expectDocumentBytes(&doc, "uux bar uux");
+    try std.testing.expect(try doc.redo(gpa));
+    try expectDocumentBytes(&doc, "longer bar longer");
 }

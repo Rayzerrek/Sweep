@@ -49,8 +49,12 @@ pub const CursorSet = struct {
     }
 
     pub fn restoreSlice(self: *CursorSet, gpa: std.mem.Allocator, saved: []const Selection, primary_idx: usize) !void {
-        self.items.clearRetainingCapacity();
-        try self.items.appendSlice(gpa, saved);
+        if (saved.ptr != self.items.items.ptr) {
+            self.items.clearRetainingCapacity();
+            try self.items.appendSlice(gpa, saved);
+        } else {
+            self.items.items.len = saved.len;
+        }
         if (self.items.items.len == 0) {
             try self.items.append(gpa, Selection.caret(0));
             self.primary = 0;
@@ -393,13 +397,7 @@ pub const CursorSet = struct {
     pub fn selectLines(self: *CursorSet, gpa: std.mem.Allocator, table: *const PieceTable) !void {
         const prim = self.primarySelection();
         const start_line = table.offsetToLineCol(prim.start()).line;
-        var end_line = table.offsetToLineCol(prim.end()).line;
-        const end_r = table.lineRange(end_line);
-        // If already ending at start of next line (after EOL), extend by 1 line cleanly.
-        if (!prim.isEmpty() and prim.end() == end_r.start and end_line > start_line) {
-            // already covers through previous line's EOL; add current line
-            end_line = @min(end_line, table.lineCount() - 1);
-        }
+        const end_line = table.offsetToLineCol(prim.end()).line;
         const s = table.lineRange(start_line).start;
         const e = table.lineRange(end_line).end_with_eol;
         try self.setSingle(gpa, .{ .anchor = s, .head = e });

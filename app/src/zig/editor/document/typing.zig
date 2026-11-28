@@ -3,11 +3,13 @@ const cursor = @import("../cursor.zig");
 const history = @import("../history.zig");
 const auto_edit = @import("../auto_edit.zig");
 const doc_mod = @import("../document.zig");
+const text_edit = @import("text_edit.zig");
 
 const Document = doc_mod.Document;
 const Selection = cursor.Selection;
-const EditOp = history.EditOp;
+const CursorSet = cursor.CursorSet;
 const EditKind = history.EditKind;
+const TextEdit = text_edit.TextEdit;
 
 const inline_cursor_cap = 8;
 
@@ -19,8 +21,6 @@ const CursorEdit = struct {
     head_rel: usize,
 };
 
-/// Applies ascending, non-overlapping per-cursor edits and records history in descending
-/// offset order so both undo and redo replay cleanly across multiple cursors.
 fn applyCursorEdits(
     doc: *Document,
     gpa: std.mem.Allocator,
@@ -30,58 +30,34 @@ fn applyCursorEdits(
 ) !void {
     if (edits.len == 0) return;
 
-    const before_cursors = try doc.cursors.cloneSlice(gpa);
-    defer gpa.free(before_cursors);
-    const before_primary = doc.cursors.primary;
+    var local_edits: [inline_cursor_cap]TextEdit = undefined;
+    const text_edits = if (edits.len <= local_edits.len) local_edits[0..edits.len] else try gpa.alloc(TextEdit, edits.len);
+    defer if (edits.len > local_edits.len) gpa.free(text_edits);
 
-    var ops: std.ArrayList(EditOp) = .empty;
-    errdefer {
-        for (ops.items) |op| op.deinit(gpa);
-        ops.deinit(gpa);
+    var inserted_bytes: usize = 0;
+    for (edits, text_edits) |ed, *te| {
+        te.* = .{ .start = ed.start, .end = ed.end, .text = ed.text };
+        inserted_bytes += ed.text.len;
     }
 
-    var min_line: usize = std.math.maxInt(usize);
-    var i = edits.len;
-    while (i > 0) {
-        i -= 1;
-        const ed = edits[i];
-        const del = try doc.table.copyRangeAlloc(gpa, ed.start, ed.end);
-        errdefer if (del.len > 0) gpa.free(del);
-        if (ed.end > ed.start) try doc.table.delete(gpa, ed.start, ed.end - ed.start);
-        if (ed.text.len > 0) try doc.table.insert(gpa, ed.start, ed.text);
-        const ins: []u8 = if (ed.text.len > 0) try gpa.dupe(u8, ed.text) else &.{};
-        errdefer if (ins.len > 0) gpa.free(ins);
+    const count = doc.cursors.items.items.len;
+    var local_after: [inline_cursor_cap]Selection = undefined;
+    const after_buf = if (count <= local_after.len) local_after[0..count] else try gpa.alloc(Selection, count);
+    defer if (count > local_after.len) gpa.free(after_buf);
 
-        try ops.append(gpa, .{
-            .offset = ed.start,
-            .deleted = del,
-            .inserted = ins,
-        });
-        const lc = doc.table.offsetToLineCol(ed.start);
-        min_line = @min(min_line, lc.line);
-    }
-
-    var cumulative_delta: isize = 0;
-    if (doc.cursors.items.items.len == edits.len) {
-        for (doc.cursors.items.items, edits) |*sel, ed| {
+    if (count == edits.len) {
+        var cumulative_delta: isize = 0;
+        for (edits, after_buf) |ed, *sel| {
             const base = @as(usize, @intCast(@as(isize, @intCast(ed.start)) + cumulative_delta));
-            sel.* = .{
-                .anchor = base + ed.anchor_rel,
-                .head = base + ed.head_rel,
-            };
+            sel.* = .{ .anchor = base + ed.anchor_rel, .head = base + ed.head_rel };
             cumulative_delta += @as(isize, @intCast(ed.text.len)) - @as(isize, @intCast(ed.end - ed.start));
         }
-        doc.cursors.normalize();
+        var mapped: CursorSet = .{ .items = .fromOwnedSlice(after_buf), .primary = doc.cursors.primary };
+        mapped.normalize();
+        try text_edit.commitTextEdits(doc, gpa, text_edits, inserted_bytes, mapped.items.items, mapped.primary, kind, timestamp_ms);
+    } else {
+        try text_edit.commitTextEdits(doc, gpa, text_edits, inserted_bytes, doc.cursors.items.items, doc.cursors.primary, kind, timestamp_ms);
     }
-
-    const after_cursors = try doc.cursors.cloneSlice(gpa);
-    defer gpa.free(after_cursors);
-
-    const line_hint = if (min_line == std.math.maxInt(usize)) 0 else min_line;
-    try doc.history.record(gpa, ops.items, before_cursors, before_primary, after_cursors, doc.cursors.primary, kind, timestamp_ms, line_hint);
-    ops.deinit(gpa);
-
-    doc.syntax_cache.invalidateFrom(line_hint);
 }
 
 pub fn typeText(doc: *Document, gpa: std.mem.Allocator, text: []const u8, timestamp_ms: i64) !void {
@@ -262,65 +238,16 @@ pub fn typeText(doc: *Document, gpa: std.mem.Allocator, text: []const u8, timest
 }
 
 pub fn insertText(doc: *Document, gpa: std.mem.Allocator, text: []const u8, timestamp_ms: i64) !void {
-    if (text.len == 0) return;
-    const before_cursors = try doc.cursors.cloneSlice(gpa);
-    defer gpa.free(before_cursors);
-    const before_primary = doc.cursors.primary;
-
-    var ops: std.ArrayList(EditOp) = .empty;
-    errdefer {
-        for (ops.items) |op| op.deinit(gpa);
-        ops.deinit(gpa);
+    const cursors = doc.cursors.items.items;
+    if (text.len == 0 or cursors.len == 0) return;
+    var local: [inline_cursor_cap]CursorEdit = undefined;
+    const edits = if (cursors.len <= local.len) local[0..cursors.len] else try gpa.alloc(CursorEdit, cursors.len);
+    defer if (cursors.len > local.len) gpa.free(edits);
+    for (cursors, edits) |sel, *ed| {
+        ed.* = .{ .start = sel.start(), .end = sel.end(), .text = text, .anchor_rel = text.len, .head_rel = text.len };
     }
-
-    // Apply from end to start so earlier offsets remain valid.
-    const count = doc.cursors.items.items.len;
-    var min_line: usize = std.math.maxInt(usize);
-
-    var i = count;
-    while (i > 0) {
-        i -= 1;
-        const sel = doc.cursors.items.items[i];
-        const s = sel.start();
-        const e = sel.end();
-        const del = try doc.table.copyRangeAlloc(gpa, s, e);
-        errdefer if (del.len > 0) gpa.free(del);
-        if (e > s) try doc.table.delete(gpa, s, e - s);
-        try doc.table.insert(gpa, s, text);
-        const ins = try gpa.dupe(u8, text);
-        errdefer gpa.free(ins);
-
-        try ops.append(gpa, .{
-            .offset = s,
-            .deleted = del,
-            .inserted = ins,
-        });
-        const lc = doc.table.offsetToLineCol(s);
-        min_line = @min(min_line, lc.line);
-    }
-
-    std.mem.reverse(EditOp, ops.items);
-
-    var cumulative_delta: isize = 0;
-    for (doc.cursors.items.items, 0..) |*sel, c_idx| {
-        const orig = before_cursors[c_idx];
-        const s = orig.start();
-        const e = orig.end();
-        const new_pos = @as(usize, @intCast(@as(isize, @intCast(s)) + cumulative_delta)) + text.len;
-        sel.* = Selection.caret(new_pos);
-        cumulative_delta += @as(isize, @intCast(text.len)) - @as(isize, @intCast(e - s));
-    }
-    doc.cursors.normalize();
-
-    const after_cursors = try doc.cursors.cloneSlice(gpa);
-    defer gpa.free(after_cursors);
-
     const kind: EditKind = if (text.len <= 4 and !std.mem.containsAtLeast(u8, text, 1, "\n")) .typing else .other;
-    const line_hint = if (min_line == std.math.maxInt(usize)) 0 else min_line;
-    try doc.history.record(gpa, ops.items, before_cursors, before_primary, after_cursors, doc.cursors.primary, kind, timestamp_ms, line_hint);
-    ops.deinit(gpa);
-
-    doc.syntax_cache.invalidateFrom(line_hint);
+    try applyCursorEdits(doc, gpa, edits, kind, timestamp_ms);
 }
 
 pub fn insertNewline(doc: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
@@ -398,25 +325,46 @@ pub fn insertNewline(doc: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) 
     try applyCursorEdits(doc, gpa, edits, .other, timestamp_ms);
 }
 
-pub fn backspace(doc: *Document, gpa: std.mem.Allocator, word: bool, timestamp_ms: i64) !void {
-    const before_cursors = try doc.cursors.cloneSlice(gpa);
-    defer gpa.free(before_cursors);
-    const before_primary = doc.cursors.primary;
+fn commitDeletes(
+    doc: *Document,
+    gpa: std.mem.Allocator,
+    starts: []const usize,
+    ends: []const usize,
+    timestamp_ms: i64,
+) !void {
+    const count = starts.len;
+    var local_edits: [inline_cursor_cap]TextEdit = undefined;
+    const edits = if (count <= local_edits.len) local_edits[0..count] else try gpa.alloc(TextEdit, count);
+    defer if (count > local_edits.len) gpa.free(edits);
 
-    var ops: std.ArrayList(EditOp) = .empty;
-    errdefer {
-        for (ops.items) |op| op.deinit(gpa);
-        ops.deinit(gpa);
+    var local_after: [inline_cursor_cap]Selection = undefined;
+    const after = if (count <= local_after.len) local_after[0..count] else try gpa.alloc(Selection, count);
+    defer if (count > local_after.len) gpa.free(after);
+
+    var edit_count: usize = 0;
+    var removed_so_far: usize = 0;
+    for (starts, ends, after) |s, e, *sel| {
+        const len = e -| s;
+        if (len > 0) {
+            edits[edit_count] = .{ .start = s, .end = e, .text = "" };
+            edit_count += 1;
+        }
+        sel.* = Selection.caret(s - removed_so_far);
+        removed_so_far += len;
     }
+    if (edit_count == 0) return;
 
+    var mapped: CursorSet = .{ .items = .fromOwnedSlice(after), .primary = doc.cursors.primary };
+    mapped.normalize();
+    try text_edit.commitTextEdits(doc, gpa, edits[0..edit_count], 0, mapped.items.items, mapped.primary, .delete, timestamp_ms);
+}
+
+pub fn backspace(doc: *Document, gpa: std.mem.Allocator, word: bool, timestamp_ms: i64) !void {
     const count = doc.cursors.items.items.len;
-    var min_line: usize = std.math.maxInt(usize);
+    if (count == 0) return;
 
-    var local_deltas: [inline_cursor_cap]usize = undefined;
     var local_starts: [inline_cursor_cap]usize = undefined;
     var local_ends: [inline_cursor_cap]usize = undefined;
-    const deltas = if (count <= inline_cursor_cap) local_deltas[0..count] else try gpa.alloc(usize, count);
-    defer if (count > inline_cursor_cap) gpa.free(deltas);
     const starts = if (count <= inline_cursor_cap) local_starts[0..count] else try gpa.alloc(usize, count);
     defer if (count > inline_cursor_cap) gpa.free(starts);
     const ends = if (count <= inline_cursor_cap) local_ends[0..count] else try gpa.alloc(usize, count);
@@ -425,23 +373,14 @@ pub fn backspace(doc: *Document, gpa: std.mem.Allocator, word: bool, timestamp_m
     for (doc.cursors.items.items, 0..) |sel, idx| {
         var s = sel.start();
         var e = sel.end();
-        if (s == e) {
-            if (s == 0) {
-                starts[idx] = 0;
-                ends[idx] = 0;
-                continue;
-            }
+        if (s == e and s > 0) {
             if (word) {
                 s = cursor.prevWordOffset(&doc.table, s);
             } else if (doc.auto_closing_brackets and auto_edit.isDeletableEmptyPair(&doc.table, s)) {
-                s = s - 1;
-                e = e + 1;
+                s -= 1;
+                e += 1;
             } else if (doc.auto_indent and doc.insert_spaces) {
-                if (auto_edit.leadingSpaceBackspaceLen(&doc.table, s, doc.tab_size)) |snap| {
-                    s = s - snap;
-                } else {
-                    s = prevCharOrCrlf(doc, s);
-                }
+                s = if (auto_edit.leadingSpaceBackspaceLen(&doc.table, s, doc.tab_size)) |snap| s - snap else prevCharOrCrlf(doc, s);
             } else {
                 s = prevCharOrCrlf(doc, s);
             }
@@ -451,54 +390,10 @@ pub fn backspace(doc: *Document, gpa: std.mem.Allocator, word: bool, timestamp_m
     }
 
     // Clamp adjacent pair deletions so multi-cursor ranges never overlap.
-    for (0..count) |idx| {
-        if (idx + 1 < count and ends[idx] > starts[idx + 1]) {
-            ends[idx] = starts[idx + 1];
-        }
-        deltas[idx] = ends[idx] -| starts[idx];
+    for (0..count - 1) |idx| {
+        if (ends[idx] > starts[idx + 1]) ends[idx] = starts[idx + 1];
     }
-
-    var i = count;
-    while (i > 0) {
-        i -= 1;
-        const s = starts[i];
-        const e = ends[i];
-        const len = deltas[i];
-        if (len > 0) {
-            const del = try doc.table.copyRangeAlloc(gpa, s, e);
-            errdefer gpa.free(del);
-            try doc.table.delete(gpa, s, len);
-            try ops.append(gpa, .{
-                .offset = s,
-                .deleted = del,
-                .inserted = &.{},
-            });
-            const lc = doc.table.offsetToLineCol(s);
-            min_line = @min(min_line, lc.line);
-        }
-    }
-
-    if (ops.items.len == 0) {
-        ops.deinit(gpa);
-        return;
-    }
-
-    var removed_so_far: usize = 0;
-    for (doc.cursors.items.items, 0..) |*sel, c_idx| {
-        const new_pos = starts[c_idx] - removed_so_far;
-        sel.* = Selection.caret(new_pos);
-        removed_so_far += deltas[c_idx];
-    }
-    doc.cursors.normalize();
-
-    const after_cursors = try doc.cursors.cloneSlice(gpa);
-    defer gpa.free(after_cursors);
-
-    const line_hint = if (min_line == std.math.maxInt(usize)) 0 else min_line;
-    try doc.history.record(gpa, ops.items, before_cursors, before_primary, after_cursors, doc.cursors.primary, .delete, timestamp_ms, line_hint);
-    ops.deinit(gpa);
-
-    doc.syntax_cache.invalidateFrom(line_hint);
+    try commitDeletes(doc, gpa, starts, ends, timestamp_ms);
 }
 
 fn prevCharOrCrlf(doc: *const Document, s: usize) usize {
@@ -510,38 +405,21 @@ fn prevCharOrCrlf(doc: *const Document, s: usize) usize {
 }
 
 pub fn deleteForward(doc: *Document, gpa: std.mem.Allocator, word: bool, timestamp_ms: i64) !void {
-    const before_cursors = try doc.cursors.cloneSlice(gpa);
-    defer gpa.free(before_cursors);
-    const before_primary = doc.cursors.primary;
-
-    var ops: std.ArrayList(EditOp) = .empty;
-    errdefer {
-        for (ops.items) |op| op.deinit(gpa);
-        ops.deinit(gpa);
-    }
-
     const count = doc.cursors.items.items.len;
-    var min_line: usize = std.math.maxInt(usize);
-    var local_deltas: [inline_cursor_cap]usize = undefined;
+    if (count == 0) return;
+
     var local_starts: [inline_cursor_cap]usize = undefined;
-    const deltas = if (count <= inline_cursor_cap) local_deltas[0..count] else try gpa.alloc(usize, count);
-    defer if (count > inline_cursor_cap) gpa.free(deltas);
+    var local_ends: [inline_cursor_cap]usize = undefined;
     const starts = if (count <= inline_cursor_cap) local_starts[0..count] else try gpa.alloc(usize, count);
     defer if (count > inline_cursor_cap) gpa.free(starts);
+    const ends = if (count <= inline_cursor_cap) local_ends[0..count] else try gpa.alloc(usize, count);
+    defer if (count > inline_cursor_cap) gpa.free(ends);
 
-    var i = count;
-    while (i > 0) {
-        i -= 1;
-        const sel = doc.cursors.items.items[i];
+    const total = doc.table.totalBytes();
+    for (doc.cursors.items.items, 0..) |sel, idx| {
         const s = sel.start();
         var e = sel.end();
-        if (s == e) {
-            const total = doc.table.totalBytes();
-            if (e >= total) {
-                starts[i] = s;
-                deltas[i] = 0;
-                continue;
-            }
+        if (s == e and e < total) {
             e = if (word) cursor.nextWordOffset(&doc.table, e) else blk: {
                 if (doc.table.byteAt(e) == '\r' and e + 1 < total and doc.table.byteAt(e + 1) == '\n') {
                     break :blk e + 2;
@@ -549,69 +427,43 @@ pub fn deleteForward(doc: *Document, gpa: std.mem.Allocator, word: bool, timesta
                 break :blk cursor.nextCharOffset(&doc.table, e);
             };
         }
-        const len = e - s;
-        starts[i] = s;
-        deltas[i] = len;
-        if (len > 0) {
-            const del = try doc.table.copyRangeAlloc(gpa, s, e);
-            errdefer gpa.free(del);
-            try doc.table.delete(gpa, s, len);
-            try ops.append(gpa, .{
-                .offset = s,
-                .deleted = del,
-                .inserted = &.{},
-            });
-            const lc = doc.table.offsetToLineCol(s);
-            min_line = @min(min_line, lc.line);
-        }
+        starts[idx] = s;
+        ends[idx] = e;
     }
 
-    if (ops.items.len == 0) {
-        ops.deinit(gpa);
-        return;
+    for (0..count - 1) |idx| {
+        if (ends[idx] > starts[idx + 1]) ends[idx] = starts[idx + 1];
     }
-    std.mem.reverse(EditOp, ops.items);
-
-    var removed_so_far: usize = 0;
-    for (doc.cursors.items.items, 0..) |*sel, c_idx| {
-        sel.* = Selection.caret(starts[c_idx] - removed_so_far);
-        removed_so_far += deltas[c_idx];
-    }
-    doc.cursors.normalize();
-
-    const after_cursors = try doc.cursors.cloneSlice(gpa);
-    defer gpa.free(after_cursors);
-
-    const line_hint = if (min_line == std.math.maxInt(usize)) 0 else min_line;
-    try doc.history.record(gpa, ops.items, before_cursors, before_primary, after_cursors, doc.cursors.primary, .delete, timestamp_ms, line_hint);
-    ops.deinit(gpa);
-
-    doc.syntax_cache.invalidateFrom(line_hint);
+    try commitDeletes(doc, gpa, starts, ends, timestamp_ms);
 }
 
 pub fn copyText(doc: *const Document, gpa: std.mem.Allocator) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-
+    const sels = doc.cursors.items.items;
     const prim = doc.cursors.primarySelection();
-    if (doc.cursors.items.items.len == 1 and prim.isEmpty()) {
+    if (sels.len == 1 and prim.isEmpty()) {
         const lc = doc.table.offsetToLineCol(prim.head);
         const range = doc.table.lineRange(lc.line);
-        const line_bytes = try doc.table.copyRangeAlloc(gpa, range.start, range.end_with_eol);
-        defer gpa.free(line_bytes);
-        try out.appendSlice(gpa, line_bytes);
-        return out.toOwnedSlice(gpa);
+        return doc.table.copyRangeAlloc(gpa, range.start, range.end_with_eol);
     }
 
-    for (doc.cursors.items.items, 0..) |sel, idx| {
-        if (idx > 0) try out.appendSlice(gpa, doc.table.line_ending.bytes());
-        if (!sel.isEmpty()) {
-            const part = try doc.table.copyRangeAlloc(gpa, sel.start(), sel.end());
-            defer gpa.free(part);
-            try out.appendSlice(gpa, part);
+    const eol = doc.table.line_ending.bytes();
+    var total: usize = if (sels.len > 1) (sels.len - 1) * eol.len else 0;
+    for (sels) |sel| total += sel.end() - sel.start();
+
+    const out = try gpa.alloc(u8, total);
+    var pos: usize = 0;
+    for (sels, 0..) |sel, idx| {
+        if (idx > 0) {
+            @memcpy(out[pos..][0..eol.len], eol);
+            pos += eol.len;
+        }
+        const len = sel.end() - sel.start();
+        if (len > 0) {
+            _ = doc.table.copyRange(sel.start(), sel.end(), out[pos..][0..len]);
+            pos += len;
         }
     }
-    return out.toOwnedSlice(gpa);
+    return out;
 }
 
 pub fn cutText(doc: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) ![]u8 {

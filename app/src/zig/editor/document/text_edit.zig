@@ -11,7 +11,6 @@ const CursorSet = cursor.CursorSet;
 const EditOp = history.EditOp;
 
 pub const TextEdit = struct { start: usize, end: usize, text: []const u8 };
-pub const PrimarySelection = struct { anchor: usize, head: usize };
 
 pub fn textEditLessThan(_: void, a: TextEdit, b: TextEdit) bool {
     return if (a.start == b.start) a.end > b.end else a.start < b.start;
@@ -106,7 +105,7 @@ pub fn applyTextEditsWithSelection(
     gpa: std.mem.Allocator,
     edits: []const TextEdit,
     primary: usize,
-    primary_sel: ?PrimarySelection,
+    primary_sel: ?Selection,
     timestamp_ms: i64,
 ) !void {
     if (primary >= edits.len) return error.InvalidTextEdit;
@@ -126,7 +125,7 @@ pub fn applyTextEditsWithSelection(
         .anchor = base_pos + @min(ps.anchor, edits[primary].text.len),
         .head = base_pos + @min(ps.head, edits[primary].text.len),
     } else Selection.caret(base_pos + edits[primary].text.len);
-    try commitTextEdits(doc, gpa, edits, inserted_bytes, &.{after}, 0, timestamp_ms);
+    try commitTextEdits(doc, gpa, edits, inserted_bytes, &.{after}, 0, .other, timestamp_ms);
 }
 
 pub fn applyFormatted(doc: *Document, gpa: std.mem.Allocator, before: []const u8, after: []const u8, timestamp_ms: i64) !bool {
@@ -165,7 +164,7 @@ pub fn applyFormatted(doc: *Document, gpa: std.mem.Allocator, before: []const u8
     cursors.normalize();
 
     const text = after[start..new_end];
-    try commitTextEdits(doc, gpa, &.{.{ .start = start, .end = old_end, .text = text }}, text.len, cursors.items.items, cursors.primary, timestamp_ms);
+    try commitTextEdits(doc, gpa, &.{.{ .start = start, .end = old_end, .text = text }}, text.len, cursors.items.items, cursors.primary, .other, timestamp_ms);
     if (std.mem.findScalar(u8, after, '\n')) |end| {
         doc.table.line_ending = if (end > 0 and after[end - 1] == '\r') .crlf else .lf;
     }
@@ -179,8 +178,10 @@ pub fn commitTextEdits(
     inserted_bytes: usize,
     after: []const Selection,
     after_primary: usize,
+    kind: history.EditKind,
     timestamp_ms: i64,
 ) !void {
+    if (edits.len == 0) return;
     // Reserve before recording; the edit phase cannot allocate or partially apply.
     // syntax_cache.invalidateFrom only shrinks, so do not preallocate states for the whole file.
     try doc.table.add.ensureUnusedCapacity(gpa, inserted_bytes);
@@ -189,9 +190,12 @@ pub fn commitTextEdits(
     const line_hint = doc.table.offsetToLineCol(edits[0].start).line;
 
     const ops = try gpa.alloc(EditOp, edits.len);
-    errdefer gpa.free(ops);
     var prepared: usize = 0;
-    errdefer for (ops[0..prepared]) |op| op.deinit(gpa);
+    var ops_transferred = false;
+    errdefer if (!ops_transferred) {
+        for (ops[0..prepared]) |op| op.deinit(gpa);
+        gpa.free(ops);
+    };
     while (prepared < edits.len) : (prepared += 1) {
         const edit = edits[edits.len - 1 - prepared];
         const deleted = try doc.table.copyRangeAlloc(gpa, edit.start, edit.end);
@@ -199,16 +203,17 @@ pub fn commitTextEdits(
         ops[prepared] = .{
             .offset = edit.start,
             .deleted = deleted,
-            .inserted = try gpa.dupe(u8, edit.text),
+            .inserted = if (edit.text.len != 0) try gpa.dupe(u8, edit.text) else &.{},
         };
     }
-    try doc.history.recordOwned(gpa, .fromOwnedSlice(ops), doc.cursors.items.items, doc.cursors.primary, after, after_primary, .other, timestamp_ms, line_hint);
+    try doc.history.record(gpa, .fromOwnedSlice(ops), doc.cursors.items.items, doc.cursors.primary, after, after_primary, kind, timestamp_ms, line_hint);
+    ops_transferred = true;
     var index = edits.len;
     while (index != 0) {
         index -= 1;
         const edit = edits[index];
-        doc.table.delete(gpa, edit.start, edit.end - edit.start) catch unreachable;
-        doc.table.insert(gpa, edit.start, edit.text) catch unreachable;
+        if (edit.end > edit.start) doc.table.delete(gpa, edit.start, edit.end - edit.start) catch unreachable;
+        if (edit.text.len > 0) doc.table.insert(gpa, edit.start, edit.text) catch unreachable;
     }
     doc.cursors.restoreSlice(gpa, after, after_primary) catch unreachable;
     doc.syntax_cache.invalidateFrom(line_hint);
@@ -236,5 +241,5 @@ pub fn commitMappedTextEdits(doc: *Document, gpa: std.mem.Allocator, edits: []co
     }
     var mapped: CursorSet = .{ .items = .fromOwnedSlice(after), .primary = doc.cursors.primary };
     mapped.normalize();
-    try commitTextEdits(doc, gpa, edits, inserted_bytes, mapped.items.items, mapped.primary, timestamp_ms);
+    try commitTextEdits(doc, gpa, edits, inserted_bytes, mapped.items.items, mapped.primary, .other, timestamp_ms);
 }

@@ -80,20 +80,11 @@ pub const History = struct {
         self.saved_seq = self.current_seq;
     }
 
-    pub fn clear(self: *History, gpa: std.mem.Allocator) void {
-        for (self.undo_stack.items) |*g| g.deinit(gpa);
-        self.undo_stack.clearRetainingCapacity();
-        for (self.redo_stack.items) |*g| g.deinit(gpa);
-        self.redo_stack.clearRetainingCapacity();
-        self.current_seq = 0;
-        self.saved_seq = 0;
-        self.next_seq = 1;
-    }
-
+    // The caller transfers ownership of `ops` (in descending offset order) and its texts only on success.
     pub fn record(
         self: *History,
         gpa: std.mem.Allocator,
-        ops_in: []const EditOp,
+        ops: std.ArrayList(EditOp),
         before_cursors: []const Selection,
         before_primary: usize,
         after_cursors: []const Selection,
@@ -103,11 +94,11 @@ pub const History = struct {
         line_hint: usize,
     ) !void {
         // Coalesce contiguous single-op typing within 500ms on the same line, never across a save point.
-        if (kind == .typing and self.current_seq != self.saved_seq and ops_in.len == 1 and self.undo_stack.items.len > 0) {
+        if (kind == .typing and self.current_seq != self.saved_seq and ops.items.len == 1 and self.undo_stack.items.len > 0) {
             var last = &self.undo_stack.items[self.undo_stack.items.len - 1];
             const dt = timestamp_ms - last.timestamp_ms;
             if (last.kind == kind and dt >= 0 and dt <= 500 and last.line_hint == line_hint and last.ops.items.len == 1) {
-                const new_op = ops_in[0];
+                const new_op = ops.items[0];
                 var prev_op = &last.ops.items[0];
                 if (new_op.deleted.len == 0 and prev_op.deleted.len == 0 and
                     new_op.offset == prev_op.offset + prev_op.inserted.len and
@@ -121,6 +112,8 @@ pub const History = struct {
                     gpa.free(prev_op.inserted);
                     prev_op.inserted = combined;
                     gpa.free(new_op.inserted);
+                    var mut_ops = ops;
+                    mut_ops.deinit(gpa);
 
                     if (last.after_cursors.len > 0) gpa.free(last.after_cursors);
                     last.after_cursors = after;
@@ -132,25 +125,6 @@ pub const History = struct {
             }
         }
 
-        var ops: std.ArrayList(EditOp) = .empty;
-        errdefer ops.deinit(gpa);
-        try ops.appendSlice(gpa, ops_in);
-        try self.recordOwned(gpa, ops, before_cursors, before_primary, after_cursors, after_primary, kind, timestamp_ms, line_hint);
-    }
-
-    // The caller transfers the operation array and its texts only on success.
-    pub fn recordOwned(
-        self: *History,
-        gpa: std.mem.Allocator,
-        ops: std.ArrayList(EditOp),
-        before_cursors: []const Selection,
-        before_primary: usize,
-        after_cursors: []const Selection,
-        after_primary: usize,
-        kind: EditKind,
-        timestamp_ms: i64,
-        line_hint: usize,
-    ) !void {
         const bc = try gpa.dupe(Selection, before_cursors);
         errdefer gpa.free(bc);
         const ac = try gpa.dupe(Selection, after_cursors);
@@ -246,18 +220,14 @@ test "history typing coalescing and undo/redo dirty tracking" {
 
     // Type 'a' then 'b' within 100ms -> coalesces into 1 undo group.
     try table.insert(gpa, 0, "a");
-    try hist.record(gpa, &.{.{
-        .offset = 0,
-        .deleted = &.{},
-        .inserted = try gpa.dupe(u8, "a"),
-    }}, &.{Selection.caret(0)}, 0, &.{Selection.caret(1)}, 0, .typing, 1000, 0);
+    var ops1: std.ArrayList(EditOp) = .empty;
+    try ops1.append(gpa, .{ .offset = 0, .deleted = &.{}, .inserted = try gpa.dupe(u8, "a") });
+    try hist.record(gpa, ops1, &.{Selection.caret(0)}, 0, &.{Selection.caret(1)}, 0, .typing, 1000, 0);
 
     try table.insert(gpa, 1, "b");
-    try hist.record(gpa, &.{.{
-        .offset = 1,
-        .deleted = &.{},
-        .inserted = try gpa.dupe(u8, "b"),
-    }}, &.{Selection.caret(1)}, 0, &.{Selection.caret(2)}, 0, .typing, 1100, 0);
+    var ops2: std.ArrayList(EditOp) = .empty;
+    try ops2.append(gpa, .{ .offset = 1, .deleted = &.{}, .inserted = try gpa.dupe(u8, "b") });
+    try hist.record(gpa, ops2, &.{Selection.caret(1)}, 0, &.{Selection.caret(2)}, 0, .typing, 1100, 0);
 
     try std.testing.expectEqual(@as(usize, 1), hist.undo_stack.items.len);
     try std.testing.expect(hist.isDirty());
