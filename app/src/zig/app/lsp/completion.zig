@@ -102,24 +102,23 @@ pub fn cleanDetail(raw: []const u8) []const u8 {
     return s;
 }
 
-pub fn extractDocString(tmp: Allocator, raw: []const u8) ?[]const u8 {
+fn extractMarkupText(tmp: Allocator, raw: []const u8, max_len: usize) ?[]const u8 {
     if (raw.len == 0) return null;
-    if (raw[0] == '"') return json_rpc.jsonString(tmp, raw, 4096);
+    if (raw[0] == '"') return json_rpc.jsonString(tmp, raw, max_len);
     if (raw[0] == '{') {
         const fields = json_rpc.objectFields(tmp, raw, struct { value: ?[]const u8 = null }) catch return null;
-        return json_rpc.optionalString(tmp, fields.value, 4096);
+        return json_rpc.optionalString(tmp, fields.value, max_len);
     }
     return null;
 }
 
+pub fn extractDocString(tmp: Allocator, raw: []const u8) ?[]const u8 {
+    return extractMarkupText(tmp, raw, 4096);
+}
+
 pub fn extractHoverContents(tmp: Allocator, raw: []const u8) ?[]const u8 {
-    if (raw.len == 0) return null;
-    if (raw[0] == '"') return json_rpc.jsonString(tmp, raw, 8192);
-    if (raw[0] == '{') {
-        const fields = json_rpc.objectFields(tmp, raw, struct { value: ?[]const u8 = null }) catch return null;
-        return json_rpc.optionalString(tmp, fields.value, 8192);
-    }
-    if (raw[0] == '[') {
+    if (extractMarkupText(tmp, raw, 8192)) |text| return text;
+    if (raw.len > 0 and raw[0] == '[') {
         var json = Json.init(tmp, raw);
         json.bind();
         defer json.scanner.deinit();
@@ -177,26 +176,23 @@ pub fn parseSigParams(
 
 pub fn parseDefinition(gpa: Allocator, tmp: Allocator, raw: []const u8) !?DefinitionTarget {
     if (raw.len == 0 or raw[0] == 'n') return null;
-    const obj = if (raw[0] == '[') blk: {
-        var json = Json.init(tmp, raw);
-        json.bind();
-        defer json.scanner.deinit();
-        if (!try json.take(.array_begin)) return null;
-        if (try json.take(.array_end)) return null;
-        break :blk try json.value(true);
-    } else raw;
-    if (obj.len == 0 or obj[0] != '{') return null;
-    const fields = try json_rpc.objectFields(tmp, obj, struct {
+    const WirePos = struct { line: usize, character: usize };
+    const WireRange = struct { start: WirePos, end: WirePos };
+    const WireLoc = struct {
         uri: ?[]const u8 = null,
-        range: ?[]const u8 = null,
+        range: ?WireRange = null,
         targetUri: ?[]const u8 = null,
-        targetSelectionRange: ?[]const u8 = null,
-        targetRange: ?[]const u8 = null,
-    });
-    const uri_raw = fields.targetUri orelse fields.uri orelse return null;
-    const uri = json_rpc.jsonString(tmp, uri_raw, 4096) orelse return null;
-    const range_raw = fields.targetSelectionRange orelse fields.targetRange orelse fields.range orelse return null;
-    const range = try json_rpc.parseRange(tmp, range_raw) orelse return null;
+        targetSelectionRange: ?WireRange = null,
+        targetRange: ?WireRange = null,
+    };
+    const loc: WireLoc = if (raw[0] == '[') blk: {
+        const list = std.json.parseFromSliceLeaky([]const WireLoc, tmp, raw, .{ .ignore_unknown_fields = true }) catch return null;
+        if (list.len == 0) return null;
+        break :blk list[0];
+    } else std.json.parseFromSliceLeaky(WireLoc, tmp, raw, .{ .ignore_unknown_fields = true }) catch return null;
+    const uri = loc.targetUri orelse loc.uri orelse return null;
+    if (uri.len > 4096) return null;
+    const range = loc.targetSelectionRange orelse loc.targetRange orelse loc.range orelse return null;
     const path = try uri_mod.uriToWindowsPath(gpa, uri);
     return .{
         .path = path,

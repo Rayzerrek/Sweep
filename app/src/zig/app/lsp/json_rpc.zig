@@ -247,102 +247,85 @@ pub fn isTrue(raw: ?[]const u8) bool {
     return if (raw) |value| std.mem.eql(u8, value, "true") else false;
 }
 
-fn syncKind(raw: ?[]const u8) SyncKind {
-    return switch (optionalUInt(raw) orelse 0) {
+fn syncKindInt(val: i64) SyncKind {
+    return switch (val) {
         1 => .full,
         2 => .incremental,
         else => .none,
     };
 }
 
-fn parseTriggerList(gpa: Allocator, tmp: Allocator, raw: []const u8, list: *std.ArrayList([]u8)) !void {
-    var json = Json.init(tmp, raw);
-    json.bind();
-    defer json.scanner.deinit();
-    if (!try json.take(.array_begin)) return;
-    while (!try json.take(.array_end)) {
-        const trigger = jsonString(tmp, try json.value(true), 8) orelse continue;
-        if (trigger.len == 0 or list.items.len >= 32) continue;
+fn copyTriggers(gpa: Allocator, val: std.json.Value, list: *std.ArrayList([]u8)) !void {
+    if (val != .array) return;
+    for (val.array.items) |item| {
+        if (item != .string) continue;
+        const trigger = item.string;
+        if (trigger.len == 0 or trigger.len > 8 or list.items.len >= 32) continue;
         const owned = try gpa.dupe(u8, trigger);
         errdefer gpa.free(owned);
         try list.append(gpa, owned);
     }
 }
 
-fn providerEnabled(raw: ?[]const u8) bool {
-    const v = raw orelse return false;
-    return v.len > 0 and (std.mem.eql(u8, v, "true") or v[0] == '{');
+fn providerEnabledVal(val: ?std.json.Value) bool {
+    const v = val orelse return false;
+    return (v == .bool and v.bool) or v == .object;
 }
 
 pub fn parseCapabilities(gpa: Allocator, tmp: Allocator, result: []const u8) !Capabilities {
-    const outer = try objectFields(tmp, result, struct { capabilities: ?[]const u8 = null });
-    const fields = try objectFields(tmp, outer.capabilities orelse return error.InvalidCapabilities, struct {
-        positionEncoding: ?[]const u8 = null,
-        textDocumentSync: ?[]const u8 = null,
-        completionProvider: ?[]const u8 = null,
-        signatureHelpProvider: ?[]const u8 = null,
-        hoverProvider: ?[]const u8 = null,
-        definitionProvider: ?[]const u8 = null,
-    });
-    if (fields.positionEncoding != null) {
-        const encoding = optionalString(tmp, fields.positionEncoding, 16) orelse return error.InvalidCapabilities;
-        if (!std.mem.eql(u8, encoding, "utf-16")) return error.UnsupportedPositionEncoding;
+    const Wire = struct {
+        capabilities: ?struct {
+            positionEncoding: ?std.json.Value = null,
+            textDocumentSync: ?std.json.Value = null,
+            completionProvider: ?std.json.Value = null,
+            signatureHelpProvider: ?std.json.Value = null,
+            hoverProvider: ?std.json.Value = null,
+            definitionProvider: ?std.json.Value = null,
+        } = null,
+    };
+    const parsed = std.json.parseFromSliceLeaky(Wire, tmp, result, .{ .ignore_unknown_fields = true }) catch return error.InvalidCapabilities;
+    const fields = parsed.capabilities orelse return error.InvalidCapabilities;
+    if (fields.positionEncoding) |enc| {
+        if (enc != .string) return error.InvalidCapabilities;
+        if (!std.mem.eql(u8, enc.string, "utf-16")) return error.UnsupportedPositionEncoding;
     }
     var caps: Capabilities = .{};
     errdefer caps.deinit(gpa);
-    if (fields.textDocumentSync) |raw| {
-        if (raw[0] == '{') {
-            const sync = try objectFields(tmp, raw, struct {
-                openClose: ?[]const u8 = null,
-                change: ?[]const u8 = null,
-                save: ?[]const u8 = null,
-            });
-            caps.open_close = isTrue(sync.openClose);
-            caps.sync = syncKind(sync.change);
-            if (sync.save) |save| {
-                if (save[0] == '{') {
-                    const options = try objectFields(tmp, save, struct { includeText: ?[]const u8 = null });
-                    caps.save = true;
-                    caps.include_text = isTrue(options.includeText);
-                } else {
-                    caps.save = isTrue(save);
-                }
-            }
-        } else {
-            caps.sync = syncKind(raw);
-            caps.open_close = caps.sync != .none;
+    if (fields.textDocumentSync) |sync| {
+        switch (sync) {
+            .object => |obj| {
+                caps.open_close = if (obj.get("openClose")) |v| v == .bool and v.bool else false;
+                if (obj.get("change")) |v| if (v == .integer) {
+                    caps.sync = syncKindInt(v.integer);
+                };
+                if (obj.get("save")) |save| switch (save) {
+                    .object => |sobj| {
+                        caps.save = true;
+                        caps.include_text = if (sobj.get("includeText")) |v| v == .bool and v.bool else false;
+                    },
+                    .bool => |b| caps.save = b,
+                    else => {},
+                };
+            },
+            .integer => |n| {
+                caps.sync = syncKindInt(n);
+                caps.open_close = caps.sync != .none;
+            },
+            else => {},
         }
     }
-    if (fields.completionProvider) |raw| {
-        if (raw[0] == '{') {
-            caps.completion = true;
-            const completion = try objectFields(tmp, raw, struct {
-                triggerCharacters: ?[]const u8 = null,
-                resolveProvider: ?[]const u8 = null,
-            });
-            caps.completion_resolve = isTrue(completion.resolveProvider);
-            if (completion.triggerCharacters) |triggers| {
-                try parseTriggerList(gpa, tmp, triggers, &caps.triggers);
-            }
-        }
-    }
-    if (fields.signatureHelpProvider) |raw| {
-        if (raw[0] == '{') {
-            caps.signature_help = true;
-            const sh = try objectFields(tmp, raw, struct {
-                triggerCharacters: ?[]const u8 = null,
-                retriggerCharacters: ?[]const u8 = null,
-            });
-            if (sh.triggerCharacters) |triggers| {
-                try parseTriggerList(gpa, tmp, triggers, &caps.sig_triggers);
-            }
-            if (sh.retriggerCharacters) |retriggers| {
-                try parseTriggerList(gpa, tmp, retriggers, &caps.sig_retriggers);
-            }
-        }
-    }
-    caps.hover = providerEnabled(fields.hoverProvider);
-    caps.definition = providerEnabled(fields.definitionProvider);
+    if (fields.completionProvider) |cp| if (cp == .object) {
+        caps.completion = true;
+        caps.completion_resolve = if (cp.object.get("resolveProvider")) |v| v == .bool and v.bool else false;
+        if (cp.object.get("triggerCharacters")) |t| try copyTriggers(gpa, t, &caps.triggers);
+    };
+    if (fields.signatureHelpProvider) |sh| if (sh == .object) {
+        caps.signature_help = true;
+        if (sh.object.get("triggerCharacters")) |t| try copyTriggers(gpa, t, &caps.sig_triggers);
+        if (sh.object.get("retriggerCharacters")) |t| try copyTriggers(gpa, t, &caps.sig_retriggers);
+    };
+    caps.hover = providerEnabledVal(fields.hoverProvider);
+    caps.definition = providerEnabledVal(fields.definitionProvider);
     return caps;
 }
 
