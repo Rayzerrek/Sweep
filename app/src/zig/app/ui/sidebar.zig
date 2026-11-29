@@ -38,17 +38,8 @@ pub fn beginSidebarInlineNew(app: *App, kind: SidebarInlineKind, target: file_tr
         app.tree.expandAncestors(app.gpa, pid) catch {};
     }
 
-    var insert_vis: usize = 0;
-    var depth: u16 = 0;
-    if (parent_node) |pid| {
-        depth = app.tree.nodes.items[pid].depth + 1;
-        for (app.tree.visible_indices.items, 0..) |nidx, vi| {
-            if (nidx == pid) {
-                insert_vis = vi + 1;
-                break;
-            }
-        }
-    }
+    const depth: u16 = if (parent_node) |pid| app.tree.nodes.items[pid].depth + 1 else 0;
+    const insert_vis = app.tree.inlineInsertVisibleIndex(parent_node, kind == .new_folder);
 
     app.sidebar_inline_kind = kind;
     app.sidebar_inline_parent_node = parent_node;
