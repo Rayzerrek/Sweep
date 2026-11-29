@@ -168,6 +168,10 @@ inline bool isPickerDialog() {
     return state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN;
 }
 
+inline bool isConfirmationDialog() {
+    return state.kind == SWEEP_DIALOG_CONFIRM_CLOSE || state.kind == SWEEP_DIALOG_CONFIRM_DELETE;
+}
+
 inline RECT pickerQueryFrame(LONG width) {
     return { px(8), px(8), width - px(8), px(40) };
 }

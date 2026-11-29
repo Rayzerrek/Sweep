@@ -255,7 +255,7 @@ void paintDialogBackground(HDC dc, RECT client) {
         return;
     }
 
-    if (state.kind == SWEEP_DIALOG_CONFIRM_CLOSE) {
+    if (isConfirmationDialog()) {
         RECT titleRc = { px(24), px(20), client.right - px(24), px(50) };
         HGDIOBJ old = SelectObject(dc, state.headingFont);
         SetTextColor(dc, ink);

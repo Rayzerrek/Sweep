@@ -592,25 +592,6 @@ extern "C" bool sweep_delete_path(const uint8_t* path_utf8, size_t path_len) {
     return deleteRecursiveFallback(wpath);
 }
 
-static bool strretToWide(const STRRET& sr, PCUITEMID_CHILD pidl, wchar_t* out, size_t cap) {
-    if (cap == 0) return false;
-    out[0] = 0;
-    if (sr.uType == STRRET_WSTR && sr.pOleStr) {
-        wcsncpy(out, sr.pOleStr, cap - 1);
-        out[cap - 1] = 0;
-        CoTaskMemFree(sr.pOleStr);
-        return true;
-    }
-    if (sr.uType == STRRET_OFFSET && pidl) {
-        const char* s = reinterpret_cast<const char*>(pidl) + sr.uOffset;
-        return MultiByteToWideChar(CP_ACP, 0, s, -1, out, static_cast<int>(cap)) > 0;
-    }
-    if (sr.uType == STRRET_CSTR) {
-        return MultiByteToWideChar(CP_ACP, 0, sr.cStr, -1, out, static_cast<int>(cap)) > 0;
-    }
-    return false;
-}
-
 static void normalizeDirPath(wchar_t* path) {
     for (wchar_t* p = path; *p; ++p) {
         if (*p == L'/') *p = L'\\';
@@ -651,6 +632,10 @@ extern "C" bool sweep_restore_deleted_path(const uint8_t* path_utf8, size_t path
         return false;
     }
 
+    // System.FileName preserves the original extension even when Explorer hides it.
+    static constexpr PROPERTYKEY kPropFileName = {
+        { 0x41CF5AE0, 0xF75A, 0x4806, { 0xBD, 0x87, 0x59, 0xC7, 0xD9, 0x24, 0x8E, 0xB9 } }, 100
+    };
     // PSGUID_DISPLACED {9B174B33-40FF-11D2-A27E-00C04FC30871}: pid 2 = original dir, pid 3 = deletion time.
     static constexpr PROPERTYKEY kPropOrigLoc = {
         { 0x9B174B33, 0x40FF, 0x11D2, { 0xA2, 0x7E, 0x00, 0xC0, 0x4F, 0xC3, 0x08, 0x71 } }, 2
@@ -668,23 +653,21 @@ extern "C" bool sweep_restore_deleted_path(const uint8_t* path_utf8, size_t path
         uint64_t del_time = 0;
         SweepComPtr<IShellItem2> item;
         if (SUCCEEDED(SHCreateItemWithParent(nullptr, bin.Get(), item_pidl, IID_PPV_ARGS(&item))) && item) {
-            PWSTR orig_dir = nullptr;
-            if (SUCCEEDED(item->GetString(kPropOrigLoc, &orig_dir)) && orig_dir) {
-                normalizeDirPath(orig_dir);
-                if (_wcsicmp(orig_dir, target_dir) == 0) {
-                    STRRET sr = {};
-                    wchar_t item_name[1024] = {};
-                    if (SUCCEEDED(bin->GetDisplayNameOf(item_pidl, SHGDN_INFOLDER | SHGDN_FOREDITING, &sr)) &&
-                        strretToWide(sr, item_pidl, item_name, ARRAYSIZE(item_name)) &&
-                        _wcsicmp(item_name, target_name) == 0) {
-                        matched = true;
-                        FILETIME ft = {};
-                        if (SUCCEEDED(item->GetFileTime(kPropDateDeleted, &ft))) {
-                            del_time = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
-                        }
-                    }
+            PWSTR item_name = nullptr;
+            const bool same_name = SUCCEEDED(item->GetString(kPropFileName, &item_name)) &&
+                item_name && _wcsicmp(item_name, target_name) == 0;
+            CoTaskMemFree(item_name);
+            if (same_name) {
+                PWSTR orig_dir = nullptr;
+                if (SUCCEEDED(item->GetString(kPropOrigLoc, &orig_dir)) && orig_dir) {
+                    normalizeDirPath(orig_dir);
+                    matched = _wcsicmp(orig_dir, target_dir) == 0;
                 }
                 CoTaskMemFree(orig_dir);
+                FILETIME ft = {};
+                if (matched && SUCCEEDED(item->GetFileTime(kPropDateDeleted, &ft))) {
+                    del_time = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+                }
             }
         }
         if (matched && (!best_pidl || del_time >= best_time)) {

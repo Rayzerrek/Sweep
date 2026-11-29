@@ -597,13 +597,11 @@ bool createDialogControls() {
             makeLabel(idTrustHint, L"You can still browse and edit files without trust.");
         HWND path = complete ? makeEdit(idTrustPath, state.description, nullptr) : nullptr;
         complete = path && SendMessageW(path, EM_SETREADONLY, TRUE, 0);
+    } else if (state.kind == SWEEP_DIALOG_CONFIRM_DELETE) {
+        complete = makeButton(idSaveClose, L"Delete") && makeButton(idClose, L"Cancel");
     } else if (state.kind == SWEEP_DIALOG_CONFIRM_CLOSE) {
-        if (wcsstr(state.title, L"Delete") != nullptr) {
-            complete = makeButton(idSaveClose, L"Delete") && makeButton(idClose, L"Cancel");
-        } else {
-            complete = makeButton(idSaveClose, L"Save") &&
-                makeButton(idDiscardClose, L"Don't Save") && makeButton(idClose, L"Cancel");
-        }
+        complete = makeButton(idSaveClose, L"Save") &&
+            makeButton(idDiscardClose, L"Don't Save") && makeButton(idClose, L"Cancel");
     }
 
     if (complete) {
@@ -736,8 +734,8 @@ void layoutDialogControls() {
         place(idTrustHint, px(24), px(152), w - px(48), px(20));
         place(idClose, w - px(268), h - px(50), px(126), px(32));
         place(idTrustFolder, w - px(134), h - px(50), px(110), px(32));
-    } else if (state.kind == SWEEP_DIALOG_CONFIRM_CLOSE) {
-        if (GetDlgItem(state.window, idDiscardClose)) {
+    } else if (isConfirmationDialog()) {
+        if (state.kind == SWEEP_DIALOG_CONFIRM_CLOSE) {
             place(idSaveClose, w - px(294), h - px(48), px(86), px(32));
             place(idDiscardClose, w - px(200), h - px(48), px(96), px(32));
             place(idClose, w - px(96), h - px(48), px(76), px(32));

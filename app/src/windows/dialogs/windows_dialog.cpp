@@ -96,16 +96,16 @@ static HFONT makeUiFont(const wchar_t* family, float size, int weight) {
 }
 
 static bool rebuildGdiResources() {
-    const bool workspaceTrust = state.kind == SWEEP_DIALOG_WORKSPACE_TRUST;
-    const wchar_t* family = workspaceTrust ? L"Segoe UI" : dialogUiFontFamily();
+    const bool regularSegoe = state.kind == SWEEP_DIALOG_WORKSPACE_TRUST || state.kind == SWEEP_DIALOG_CONFIRM_DELETE;
+    const wchar_t* family = regularSegoe ? L"Segoe UI" : dialogUiFontFamily();
     const HFONT font = makeUiFont(family, 13, FW_NORMAL);
-    const HFONT bold = workspaceTrust ? nullptr : makeUiFont(family, 13, FW_SEMIBOLD);
+    const HFONT bold = regularSegoe ? nullptr : makeUiFont(family, 13, FW_SEMIBOLD);
     const HFONT small = makeUiFont(family, 11.5f, FW_NORMAL);
-    const bool regularHeading = workspaceTrust || state.kind == SWEEP_DIALOG_SETTINGS;
+    const bool regularHeading = regularSegoe || state.kind == SWEEP_DIALOG_SETTINGS;
     const HFONT heading = makeUiFont(family, 18, regularHeading ? FW_NORMAL : FW_SEMIBOLD);
     const HBRUSH bg = CreateSolidBrush(surfaceBg());
     const HBRUSH field = CreateSolidBrush(fieldBg());
-    if (!font || (!workspaceTrust && !bold) || !small || !heading || !bg || !field) {
+    if (!font || (!regularSegoe && !bold) || !small || !heading || !bg || !field) {
         const HGDIOBJ incomplete[] = { font, bold, small, heading, bg, field };
         for (HGDIOBJ object : incomplete) {
             if (object) DeleteObject(object);
@@ -246,8 +246,8 @@ void acceptCurrentDialog() {
         notifyEvent(shift ? SWEEP_DIALOG_EV_FIND_PREV : SWEEP_DIALOG_EV_FIND_NEXT, 0, q, r);
         return;
     }
-    if (state.kind == SWEEP_DIALOG_CONFIRM_CLOSE || state.kind == SWEEP_DIALOG_WORKSPACE_TRUST) {
-        const int targetId = GetDlgItem(state.window, idDiscardClose) ? idSaveClose : idClose;
+    if (isConfirmationDialog() || state.kind == SWEEP_DIALOG_WORKSPACE_TRUST) {
+        const int targetId = state.kind == SWEEP_DIALOG_CONFIRM_CLOSE ? idSaveClose : idClose;
         if (HWND btn = GetDlgItem(state.window, targetId)) SendMessageW(btn, BM_CLICK, 0, 0);
         return;
     }
@@ -307,6 +307,7 @@ static void computeDialogBounds(RECT& outRect) {
         state.height = 564.0f;
         break;
     case SWEEP_DIALOG_CONFIRM_CLOSE:
+    case SWEEP_DIALOG_CONFIRM_DELETE:
         state.width = 440.0f;
         state.height = 176.0f;
         break;
@@ -927,7 +928,7 @@ extern "C" int sweep_dialog_open(SweepDialogRequest req) {
     HWND focusCtrl = GetDlgItem(state.window, idQuery);
     if (!focusCtrl) {
         int initialId = idClose;
-        if (state.kind == SWEEP_DIALOG_CONFIRM_CLOSE && GetDlgItem(state.window, idDiscardClose)) initialId = idSaveClose;
+        if (state.kind == SWEEP_DIALOG_CONFIRM_CLOSE) initialId = idSaveClose;
         else if (state.kind == SWEEP_DIALOG_SETTINGS) initialId = state.settingsPage == 0 ? idPageEditor : idPageTerminal;
         focusCtrl = GetDlgItem(state.window, initialId);
     }

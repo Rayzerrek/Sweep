@@ -396,7 +396,7 @@ pub fn beginSidebarDelete(app: *App, path: []const u8, is_dir: bool) void {
     const desc = std.fmt.bufPrint(&msg_buf, "Move '{s}' to the Recycle Bin?", .{name}) catch "Move item to Recycle Bin?";
     ui_dialogs.openDialog(app, .sidebar_confirm_delete, ui_dialogs.request(
         app,
-        platform.c.SWEEP_DIALOG_CONFIRM_CLOSE,
+        platform.c.SWEEP_DIALOG_CONFIRM_DELETE,
         title,
         desc,
     ));
