@@ -22,6 +22,12 @@ pub const WireEdit = struct {
     newText: ?[]const u8 = null,
 };
 
+pub const EditSet = struct {
+    len: usize = 0,
+    primary: usize = 0,
+    edits: [types.max_extra_edits + 1]Edit = undefined,
+};
+
 pub const Candidate = struct {
     kind: u8,
     insert_format: u8,
@@ -36,9 +42,7 @@ pub const Candidate = struct {
     filter_text: []const u8,
     sort_text: []const u8,
     raw_item: []const u8,
-    edit_count: usize,
-    primary: usize,
-    edits: [types.max_extra_edits + 1]Edit,
+    edit_set: EditSet = .{},
 };
 
 pub const Ranked = struct {
@@ -83,7 +87,6 @@ pub const Ranked = struct {
         self.order[at] = slot;
         const entry = &self.items[slot];
         entry.* = candidate.*;
-        @memcpy(entry.edits[0..candidate.edit_count], candidate.edits[0..candidate.edit_count]);
     }
 };
 
@@ -354,15 +357,13 @@ pub fn bestCompletions(
             .filter_text = filter,
             .sort_text = sort_text,
             .raw_item = raw,
-            .edit_count = 1,
-            .primary = 0,
-            .edits = undefined,
+            .edit_set = .{ .len = 1, .primary = 0 },
         };
         const rank = ranked.insertion(&candidate);
         if (rank == types.max_items) continue;
-        candidate.edits[0] = .{ .start = range.start, .end = range.end, .text = text };
+        candidate.edit_set.edits[0] = .{ .start = range.start, .end = range.end, .text = text };
         if (fields.additionalTextEdits) |extra| {
-            if (!try addEdits(tmp, &positions, extra, &candidate)) continue;
+            if (!try addEdits(tmp, &positions, extra, &candidate.edit_set)) continue;
         }
         ranked.put(rank, &candidate);
     }
@@ -417,14 +418,14 @@ fn primaryRange(tmp: Allocator, positions: *PositionCache, edit: WireEdit, caret
     return range;
 }
 
-pub fn addEdits(tmp: Allocator, positions: *PositionCache, bytes: []const u8, candidate: *Candidate) !bool {
+pub fn addEdits(tmp: Allocator, positions: *PositionCache, bytes: []const u8, edit_set: *EditSet) !bool {
     var json = Json.init(tmp, bytes);
     json.bind();
     defer json.scanner.deinit();
     if (!try json.take(.array_begin)) return false;
-    var text_bytes = candidate.edits[0].text.len;
+    var text_bytes = edit_set.edits[0].text.len;
     while (!try json.take(.array_end)) {
-        if (candidate.edit_count == candidate.edits.len) return false;
+        if (edit_set.len == edit_set.edits.len) return false;
         const raw = try json.value(true);
         if (raw[0] != '{') return false;
         const fields = try json_rpc.objectFields(tmp, raw, WireEdit);
@@ -434,15 +435,15 @@ pub fn addEdits(tmp: Allocator, positions: *PositionCache, bytes: []const u8, ca
         if (text.len > types.max_retained_text - text_bytes) return false;
         text_bytes += text.len;
         const edit = Edit{ .start = normalized.start, .end = normalized.end, .text = text };
-        var i = candidate.edit_count;
-        while (i > 0 and candidate.edits[i - 1].start > edit.start) : (i -= 1) {
-            candidate.edits[i] = candidate.edits[i - 1];
+        var i = edit_set.len;
+        while (i > 0 and edit_set.edits[i - 1].start > edit.start) : (i -= 1) {
+            edit_set.edits[i] = edit_set.edits[i - 1];
         }
-        if (i == 0 or i <= candidate.primary) candidate.primary += 1;
-        candidate.edits[i] = edit;
-        candidate.edit_count += 1;
+        if (i == 0 or i <= edit_set.primary) edit_set.primary += 1;
+        edit_set.edits[i] = edit;
+        edit_set.len += 1;
     }
-    const edits = candidate.edits[0..candidate.edit_count];
+    const edits = edit_set.edits[0..edit_set.len];
     for (edits[1..], edits[0 .. edits.len - 1]) |current, previous| {
         if (previous.end > current.start or previous.start == current.start) return false;
     }

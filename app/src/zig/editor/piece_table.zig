@@ -172,7 +172,7 @@ pub const PieceTable = struct {
         return self.total_line_breaks + 1;
     }
 
-    fn pieceSlice(self: *const PieceTable, piece: Piece) []const u8 {
+    pub fn pieceSlice(self: *const PieceTable, piece: Piece) []const u8 {
         const buf = switch (piece.source) {
             .original => self.original,
             .add => self.add.items,

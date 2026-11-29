@@ -159,6 +159,40 @@ fn drawKindIcon(kind: u8, tile_x: f32, tile_y: f32, scale: f32, bg: u32, sp: the
     }
 }
 
+const Anchor = struct {
+    x: f32,
+    top: f32,
+    bottom: f32,
+};
+
+fn offsetAnchor(
+    doc: *const Document,
+    offset: usize,
+    vp: Rect,
+    code_x: f32,
+    ed_cell_w: f32,
+    ed_cell_h: f32,
+    line_buf: *std.ArrayList(u8),
+    gpa: std.mem.Allocator,
+) ?Anchor {
+    const lc = doc.table.offsetToLineCol(offset);
+    const top = vp.y + 4.0 + @as(f32, @floatFromInt(lc.line)) * ed_cell_h - doc.scroll_y;
+    const bottom = top + ed_cell_h;
+    if (bottom <= vp.y or top >= vp.y + vp.height) return null;
+    const col = visualColAtOffset(doc, lc.line, offset, line_buf, gpa) orelse return null;
+    return .{
+        .x = code_x + @as(f32, @floatFromInt(col)) * ed_cell_w - doc.scroll_x,
+        .top = top,
+        .bottom = bottom,
+    };
+}
+
+fn drawPopoverBox(r: Rect, bg: u32, border: u32, alpha: u8) void {
+    platform.drawRoundedRect(r.x - 2, r.y - 1, r.width + 4, r.height + 4, 8, 0, 0x000000, alpha / 6);
+    platform.drawRoundedRect(r.x, r.y, r.width, r.height, 6, 0, border, alpha);
+    platform.drawRoundedRect(r.x + 1, r.y + 1, r.width - 2, r.height - 2, 5, 0, bg, alpha);
+}
+
 pub fn layoutCompletion(
     lsp: *const lsp_mod.Manager,
     doc: *const Document,
@@ -172,15 +206,12 @@ pub fn layoutCompletion(
 ) ?CompletionPopup {
     if (lsp.items.items.len == 0 or !lsp.visible(doc)) return null;
     const caret = doc.cursors.primarySelection().head;
-    const lc = doc.table.offsetToLineCol(caret);
-    const caret_top = vp.y + 4.0 + @as(f32, @floatFromInt(lc.line)) * ed_cell_h - doc.scroll_y;
-    const caret_bottom = caret_top + ed_cell_h;
+    const anchor = offsetAnchor(doc, caret, vp, code_x, ed_cell_w, ed_cell_h, line_buf, gpa) orelse return null;
     const bottom = vp.y + vp.height;
-    if (caret_bottom <= vp.y or caret_top >= bottom) return null;
 
     const wanted = @min(completion_max_rows, lsp.items.items.len);
-    const below = @max(0, bottom - caret_bottom);
-    const above = @max(0, caret_top - vp.y);
+    const below = @max(0, bottom - anchor.bottom);
+    const above = @max(0, anchor.top - vp.y);
     const insets = completion_inset * 2.0;
     const open_above = below < @as(f32, @floatFromInt(wanted)) * completion_row_height + insets and above > below;
     const rows: usize = @intFromFloat(@floor(@max(0, (if (open_above) above else below) - insets) / completion_row_height));
@@ -200,28 +231,23 @@ pub fn layoutCompletion(
     const width = @min(@min(max_row_w, 500.0), vp.x + vp.width - code_x);
     if (width < 140) return null;
 
-    const col = visualColAtOffset(doc, lc.line, caret, line_buf, gpa) orelse return null;
-    const caret_x = code_x + @as(f32, @floatFromInt(col)) * ed_cell_w - doc.scroll_x;
     const height = @as(f32, @floatFromInt(count)) * completion_row_height + insets;
-    const popup_x = std.math.clamp(caret_x - 32.0, code_x, vp.x + vp.width - width);
-    const popup_y = if (open_above) caret_top - height - 2.0 else caret_bottom + 2.0;
+    const popup_x = std.math.clamp(anchor.x - 32.0, code_x, vp.x + vp.width - width);
+    const popup_y = if (open_above) anchor.top - height - 2.0 else anchor.bottom + 2.0;
 
     var doc_bounds: ?Rect = null;
     if (lsp.selected < lsp.items.items.len) {
         const sel_item = lsp.items.items[lsp.selected];
-        const show_doc = sel_item.documentation.len > 0 or sel_item.detail.len > 28;
-        if (show_doc) {
-            const doc_h = estimateDocCardHeight(sel_item);
+        if (sel_item.documentation.len > 0 or sel_item.detail.len > 28) {
             const right_space = (vp.x + vp.width) - (popup_x + width + 6.0);
             const left_space = (popup_x - 6.0) - vp.x;
-            if (right_space >= 210.0) {
-                const dw = @min(310.0, right_space);
+            const place_right = right_space >= 210.0;
+            if (place_right or left_space >= 210.0) {
+                const dw = @min(310.0, if (place_right) right_space else left_space);
+                const doc_h = estimateDocCardHeight(sel_item, @max(dw - 20.0, 20.0));
                 const dy = std.math.clamp(popup_y, vp.y + 4.0, @max(vp.y + 4.0, bottom - doc_h - 4.0));
-                doc_bounds = .{ .x = popup_x + width + 6.0, .y = dy, .width = dw, .height = doc_h };
-            } else if (left_space >= 210.0) {
-                const dw = @min(310.0, left_space);
-                const dy = std.math.clamp(popup_y, vp.y + 4.0, @max(vp.y + 4.0, bottom - doc_h - 4.0));
-                doc_bounds = .{ .x = popup_x - dw - 6.0, .y = dy, .width = dw, .height = doc_h };
+                const dx = if (place_right) popup_x + width + 6.0 else popup_x - dw - 6.0;
+                doc_bounds = .{ .x = dx, .y = dy, .width = dw, .height = doc_h };
             }
         }
     }
@@ -229,7 +255,7 @@ pub fn layoutCompletion(
     return .{
         .bounds = .{ .x = popup_x, .y = popup_y, .width = width, .height = height },
         .doc_bounds = doc_bounds,
-        .anchor_x = std.math.clamp(caret_x, popup_x, popup_x + width),
+        .anchor_x = std.math.clamp(anchor.x, popup_x, popup_x + width),
         .anchor_y = if (open_above) popup_y + height else popup_y,
         .first = first_in.*,
         .count = count,
@@ -237,16 +263,11 @@ pub fn layoutCompletion(
     };
 }
 
-fn estimateDocCardHeight(item: lsp_mod.Item) f32 {
+fn estimateDocCardHeight(item: lsp_mod.Item, inner_w: f32) f32 {
     var h: f32 = 16.0;
     if (item.detail.len > 0) h += 24.0;
     if (item.documentation.len > 0) {
-        var lines: usize = 1;
-        for (item.documentation) |c| {
-            if (c == '\n') lines += 1;
-        }
-        const wrapped_extra = item.documentation.len / 44;
-        const est_lines = @min(lines + wrapped_extra, 9);
+        const est_lines = @min(countWrappedSmallLines(item.documentation, inner_w), 9);
         h += @as(f32, @floatFromInt(est_lines)) * 16.0 + 4.0;
     }
     return std.math.clamp(h, 40.0, 196.0);
@@ -358,13 +379,7 @@ fn drawHighlightedCodeLabel(
     alpha: u8,
 ) f32 {
     if (label.len == 0) return 0;
-    const is_ascii = blk: {
-        for (label) |c| {
-            if (c >= 0x80) break :blk false;
-        }
-        break :blk true;
-    };
-    if (!is_ascii or prefix.len == 0 or label.len > 64) {
+    if (!isAsciiSlice(label) or prefix.len == 0 or label.len > 64) {
         platform.drawTextUi(x, y, max_w, h, label, 2, primary_rgb, alpha);
         return @min(platform.measureTextUi(label, 2), max_w);
     }
@@ -402,9 +417,7 @@ fn drawHighlightedCodeLabel(
 }
 
 fn drawDocCard(db: Rect, item: lsp_mod.Item, bg: u32, border: u32, cp: theme.ChromePalette, alpha: u8) void {
-    platform.drawRoundedRect(db.x - 2, db.y - 1, db.width + 4, db.height + 4, 8, 0, 0x000000, alpha / 6);
-    platform.drawRoundedRect(db.x, db.y, db.width, db.height, 6, 0, border, alpha);
-    platform.drawRoundedRect(db.x + 1, db.y + 1, db.width - 2, db.height - 2, 5, 0, bg, alpha);
+    drawPopoverBox(db, bg, border, alpha);
 
     platform.pushClip(db.x + 10, db.y + 6, @max(db.width - 20, 10), @max(db.height - 12, 10));
     defer platform.popClip();
@@ -517,13 +530,7 @@ pub fn drawSignatureHelp(
     const sig = sh.signatures[sig_idx];
 
     const caret = doc.cursors.primarySelection().head;
-    const lc = doc.table.offsetToLineCol(caret);
-    const caret_top = vp.y + 4.0 + @as(f32, @floatFromInt(lc.line)) * ed_cell_h - doc.scroll_y;
-    const caret_bottom = caret_top + ed_cell_h;
-    if (caret_bottom <= vp.y or caret_top >= vp.y + vp.height) return;
-
-    const col = visualColAtOffset(doc, lc.line, caret, line_buf, gpa) orelse return;
-    const caret_x = code_x + @as(f32, @floatFromInt(col)) * ed_cell_w - doc.scroll_x;
+    const anchor = offsetAnchor(doc, caret, vp, code_x, ed_cell_w, ed_cell_h, line_buf, gpa) orelse return;
 
     var count_buf: [24]u8 = undefined;
     const counter_text = if (sh.signatures.len > 1)
@@ -536,23 +543,21 @@ pub fn drawSignatureHelp(
     const has_doc = sig.documentation.len > 0;
     const h: f32 = if (has_doc) 52.0 else 28.0;
 
-    const x = std.math.clamp(caret_x - 16.0, code_x, @max(code_x, vp.x + vp.width - w - 6.0));
+    const x = std.math.clamp(anchor.x - 16.0, code_x, @max(code_x, vp.x + vp.width - w - 6.0));
     var place_below = false;
     if (completion_popup) |cp_pop| {
         if (cp_pop.open_above) place_below = true;
-    } else if (caret_top - vp.y < h + 6.0) {
+    } else if (anchor.top - vp.y < h + 6.0) {
         place_below = true;
     }
     const y = if (place_below)
-        @min(caret_bottom + 4.0, vp.y + vp.height - h - 4.0)
+        @min(anchor.bottom + 4.0, vp.y + vp.height - h - 4.0)
     else
-        @max(vp.y + 4.0, caret_top - h - 4.0);
+        @max(vp.y + 4.0, anchor.top - h - 4.0);
 
     const bg = theme.mix(cp.pane_bg, cp.text_primary, 0.05);
     const border = theme.mix(bg, cp.text_primary, 0.18);
-    platform.drawRoundedRect(x - 2, y - 1, w + 4, h + 4, 8, 0, 0x000000, 44);
-    platform.drawRoundedRect(x, y, w, h, 6, 0, border, 255);
-    platform.drawRoundedRect(x + 1, y + 1, w - 2, h - 2, 5, 0, bg, 255);
+    drawPopoverBox(.{ .x = x, .y = y, .width = w, .height = h }, bg, border, 255);
 
     var tx = x + 10.0;
     if (counter_text.len > 0) {
@@ -562,28 +567,27 @@ pub fn drawSignatureHelp(
     }
 
     const max_sig_w = @max(x + w - 10.0 - tx, 20.0);
-    const param_opt: ?lsp_mod.ParamSpan = if (sh.active_parameter < sig.params.len) sig.params[sh.active_parameter] else null;
-    if (param_opt) |p| {
+    const active_param: ?lsp_mod.ParamSpan = if (sh.active_parameter < sig.params.len and isAsciiSlice(sig.label)) blk: {
+        const p = sig.params[sh.active_parameter];
         const ps = @min(p.start, sig.label.len);
         const pe = @min(p.end, sig.label.len);
-        const before = sig.label[0..ps];
-        const active = sig.label[ps..pe];
-        const after = sig.label[pe..];
-        if (isAsciiSlice(sig.label) and ps < pe) {
-            const bw = platform.measureTextUi(before, 2);
-            const aw = platform.measureTextUi(active, 3);
-            if (before.len > 0) platform.drawTextUi(tx, y + 6.0, @min(bw + 4.0, max_sig_w), 18.0, before, 2, cp.text_muted, 240);
-            if (bw < max_sig_w) {
-                const ax = tx + bw;
-                const draw_aw = @min(aw, max_sig_w - bw);
-                platform.drawRoundedRect(ax - 1.5, y + 5.0, draw_aw + 3.0, 17.0, 3.0, 0, theme.mix(bg, cp.text_primary, 0.11), 255);
-                platform.drawTextUi(ax, y + 6.0, @min(aw + 4.0, max_sig_w - bw), 18.0, active, 3, cp.text_primary, 255);
-            }
-            if (after.len > 0 and bw + aw < max_sig_w) {
-                platform.drawTextUi(tx + bw + aw, y + 6.0, max_sig_w - bw - aw, 18.0, after, 2, cp.text_muted, 240);
-            }
-        } else {
-            platform.drawTextUi(tx, y + 6.0, max_sig_w, 18.0, sig.label, 2, cp.text_primary, 255);
+        break :blk if (ps < pe) .{ .start = ps, .end = pe } else null;
+    } else null;
+    if (active_param) |p| {
+        const before = sig.label[0..p.start];
+        const active = sig.label[p.start..p.end];
+        const after = sig.label[p.end..];
+        const bw = platform.measureTextUi(before, 2);
+        const aw = platform.measureTextUi(active, 3);
+        if (before.len > 0) platform.drawTextUi(tx, y + 6.0, @min(bw + 4.0, max_sig_w), 18.0, before, 2, cp.text_muted, 240);
+        if (bw < max_sig_w) {
+            const ax = tx + bw;
+            const draw_aw = @min(aw, max_sig_w - bw);
+            platform.drawRoundedRect(ax - 1.5, y + 5.0, draw_aw + 3.0, 17.0, 3.0, 0, theme.mix(bg, cp.text_primary, 0.11), 255);
+            platform.drawTextUi(ax, y + 6.0, @min(aw + 4.0, max_sig_w - bw), 18.0, active, 3, cp.text_primary, 255);
+        }
+        if (after.len > 0 and bw + aw < max_sig_w) {
+            platform.drawTextUi(tx + bw + aw, y + 6.0, max_sig_w - bw - aw, 18.0, after, 2, cp.text_muted, 240);
         }
     } else {
         platform.drawTextUi(tx, y + 6.0, max_sig_w, 18.0, sig.label, 2, cp.text_primary, 255);
@@ -617,20 +621,10 @@ pub fn drawLineDiagnostics(
     cp: theme.ChromePalette,
 ) void {
     if (diags.len == 0) return;
-    // Find first diagnostic whose end > line_start, or start >= line_start.
-    var lo: usize = 0;
-    var hi: usize = diags.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        if (diags[mid].end < line_start) lo = mid + 1 else hi = mid;
-    }
-    // Also back up slightly in case an earlier multiline diagnostic spans into this line.
-    while (lo > 0 and diags[lo - 1].end >= line_start) lo -= 1;
-
+    // Diagnostics are sorted by start (not end) and capped at 256, so a linear scan
+    // with early exit on d.start > line_end handles multiline spans accurately.
     var worst_sev: u8 = 255;
-    var idx = lo;
-    while (idx < diags.len) : (idx += 1) {
-        const d = diags[idx];
+    for (diags) |d| {
         if (d.start > line_end) break;
         if (d.end < line_start) continue;
         worst_sev = @min(worst_sev, d.severity);
@@ -713,13 +707,7 @@ pub fn drawHoverPopover(
     }
     if (matching_count == 0 and hover_opt == null) return null;
 
-    const lc = doc.table.offsetToLineCol(off);
-    const col = visualColAtOffset(doc, lc.line, off, line_buf, gpa) orelse return null;
-
-    const anchor_x = code_x + @as(f32, @floatFromInt(col)) * ed_cell_w - doc.scroll_x;
-    const line_top = vp.y + 4.0 + @as(f32, @floatFromInt(lc.line)) * ed_cell_h - doc.scroll_y;
-    const line_bottom = line_top + ed_cell_h;
-    if (line_bottom <= vp.y or line_top >= vp.y + vp.height) return null;
+    const anchor = offsetAnchor(doc, off, vp, code_x, ed_cell_w, ed_cell_h, line_buf, gpa) orelse return null;
 
     var w: f32 = 240.0;
     for (matching_diags[0..matching_count]) |d| {
@@ -752,18 +740,16 @@ pub fn drawHoverPopover(
     }
     h = std.math.clamp(h, 36.0, @min(260.0, @max(vp.height - 16.0, 40.0)));
 
-    const open_below = (line_top - vp.y) < h + 8.0;
-    const x = std.math.clamp(anchor_x - 16.0, code_x, @max(code_x, vp.x + vp.width - w - 8.0));
+    const open_below = (anchor.top - vp.y) < h + 8.0;
+    const x = std.math.clamp(anchor.x - 16.0, code_x, @max(code_x, vp.x + vp.width - w - 8.0));
     const y = if (open_below)
-        @min(line_bottom + 4.0, vp.y + vp.height - h - 4.0)
+        @min(anchor.bottom + 4.0, vp.y + vp.height - h - 4.0)
     else
-        @max(vp.y + 4.0, line_top - h - 4.0);
+        @max(vp.y + 4.0, anchor.top - h - 4.0);
 
     const bg = theme.mix(cp.pane_bg, cp.text_primary, 0.05);
     const border = theme.mix(bg, cp.text_primary, 0.18);
-    platform.drawRoundedRect(x - 2, y - 1, w + 4, h + 4, 8, 0, 0x000000, 44);
-    platform.drawRoundedRect(x, y, w, h, 6, 0, border, 255);
-    platform.drawRoundedRect(x + 1, y + 1, w - 2, h - 2, 5, 0, bg, 255);
+    drawPopoverBox(.{ .x = x, .y = y, .width = w, .height = h }, bg, border, 255);
 
     platform.pushClip(x + 10.0, y + 6.0, @max(w - 20.0, 10.0), @max(h - 12.0, 10.0));
     defer platform.popClip();

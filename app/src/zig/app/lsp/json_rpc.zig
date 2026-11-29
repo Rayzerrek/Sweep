@@ -47,7 +47,7 @@ pub const DocText = struct {
         var border_len: usize = 0;
         var border_need: usize = 0;
         for (self.table.pieces.items) |piece| {
-            var bytes = uri_mod.pieceBytes(self.table, piece);
+            var bytes = self.table.pieceSlice(piece);
             if (border_len != 0) {
                 const count = @min(border_need - border_len, bytes.len);
                 @memcpy(border[border_len..][0..count], bytes[0..count]);

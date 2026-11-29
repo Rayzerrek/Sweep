@@ -1,14 +1,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const editor = @import("../../editor/document.zig");
-const pt_mod = @import("../../editor/piece_table.zig");
 const trust_mod = @import("../workspace_trust.zig");
 const types = @import("types.zig");
 const platform_mod = if (builtin.is_test) struct {} else @import("../../windows/platform.zig");
 
 const Allocator = std.mem.Allocator;
 const PieceTable = editor.PieceTable;
-const Piece = pt_mod.Piece;
 const ServerKind = types.ServerKind;
 const Position = types.Position;
 const Range = types.Range;
@@ -19,22 +17,24 @@ fn lspPathExists(path: []const u8) bool {
     return platform_mod.c.sweep_path_exists(path.ptr, path.len);
 }
 
-pub fn pieceBytes(table: *const PieceTable, piece: Piece) []const u8 {
-    const source: []const u8 = switch (piece.source) {
-        .original => table.original,
-        .add => table.add.items,
-    };
-    return source[piece.start..][0..piece.len];
-}
-
 pub const RangeIterator = struct {
     table: *const PieceTable,
-    piece: usize = 0,
+    piece: usize,
     skip: usize,
     remaining: usize,
 
     pub fn init(table: *const PieceTable, start: usize, end: usize) RangeIterator {
-        return .{ .table = table, .skip = start, .remaining = end - start };
+        const remaining = end - start;
+        if (remaining == 0) return .{ .table = table, .piece = 0, .skip = 0, .remaining = 0 };
+        const pieces = table.pieces.items;
+        var lo: usize = 0;
+        var hi: usize = pieces.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (pieces[mid].doc_offset + pieces[mid].len <= start) lo = mid + 1 else hi = mid;
+        }
+        const skip = if (lo < pieces.len) start - pieces[lo].doc_offset else 0;
+        return .{ .table = table, .piece = lo, .skip = skip, .remaining = remaining };
     }
 
     pub fn next(self: *RangeIterator) ?[]const u8 {
@@ -43,12 +43,8 @@ pub const RangeIterator = struct {
         while (self.piece < pieces.len) {
             const piece = pieces[self.piece];
             self.piece += 1;
-            if (self.skip >= piece.len) {
-                self.skip -= piece.len;
-                continue;
-            }
             const size = @min(self.remaining, piece.len - self.skip);
-            const span = pieceBytes(self.table, piece)[self.skip..][0..size];
+            const span = self.table.pieceSlice(piece)[self.skip..][0..size];
             self.remaining -= size;
             self.skip = 0;
             return span;
@@ -88,9 +84,34 @@ pub fn positionAt(table: *const PieceTable, offset: usize) ?Position {
     return .{ .line = loc.line, .character = units };
 }
 
+pub fn positionToOffset(table: *const PieceTable, pos: Position) ?usize {
+    if (pos.line >= table.lineCount()) return null;
+    const line = table.lineRange(pos.line);
+    var remain = pos.character;
+    var at = line.start;
+    var iter = RangeIterator.init(table, line.start, line.end);
+    while (iter.next()) |part| {
+        for (part) |byte| {
+            defer at += 1;
+            if (isContinuation(byte)) continue;
+            if (remain == 0) return at;
+            const units: usize = if (byte >= 0xf0) 2 else 1;
+            if (remain < units) return null; // Inside a UTF-16 surrogate pair.
+            remain -= units;
+        }
+    }
+    return line.end; // LSP clamps columns past the end of the line.
+}
+
+pub fn rangeToByteRange(table: *const PieceTable, from: Range) ?ByteRange {
+    const start = positionToOffset(table, from.start) orelse return null;
+    const end = positionToOffset(table, from.end) orelse return null;
+    if (start > end) return null;
+    return .{ .start = start, .end = end };
+}
+
 pub fn utf16ToOffset(table: *const PieceTable, line: usize, character: usize) ?usize {
-    var cache: PositionCache = .{ .table = table };
-    return cache.offset(.{ .line = line, .character = character });
+    return positionToOffset(table, .{ .line = line, .character = character });
 }
 
 pub fn utf16UnitToByte(utf8: []const u8, target_units: usize) usize {
@@ -118,29 +139,11 @@ pub const PositionCache = struct {
         for (self.entries[0..self.count]) |entry| {
             if (entry.pos.line == pos.line and entry.pos.character == pos.character) return entry.offset;
         }
-        const found = self.findOffset(pos) orelse return null;
+        const found = positionToOffset(self.table, pos) orelse return null;
         self.entries[self.next_slot] = .{ .pos = pos, .offset = found };
         self.next_slot = (self.next_slot + 1) % self.entries.len;
         self.count = @min(self.count + 1, self.entries.len);
         return found;
-    }
-
-    fn findOffset(self: *const PositionCache, pos: Position) ?usize {
-        const line = self.table.lineRange(pos.line);
-        var remain = pos.character;
-        var at = line.start;
-        var iter = RangeIterator.init(self.table, line.start, line.end);
-        while (iter.next()) |part| {
-            for (part) |byte| {
-                defer at += 1;
-                if (isContinuation(byte)) continue;
-                if (remain == 0) return at;
-                const units: usize = if (byte >= 0xf0) 2 else 1;
-                if (remain < units) return null; // Inside a UTF-16 surrogate pair.
-                remain -= units;
-            }
-        }
-        return line.end; // LSP clamps columns past the end of the line.
     }
 
     pub fn range(self: *PositionCache, from: Range) ?ByteRange {

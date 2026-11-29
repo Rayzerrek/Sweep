@@ -19,7 +19,6 @@ const HoverInfo = types.HoverInfo;
 const ByteRange = types.ByteRange;
 const PositionCache = uri_mod.PositionCache;
 const Json = json_rpc.Json;
-const Candidate = completion.Candidate;
 const Ranked = completion.Ranked;
 const OpenDoc = open_doc.OpenDoc;
 
@@ -122,32 +121,15 @@ pub fn applyResolvedItem(
     }
     if (fields.additionalTextEdits) |extra| {
         if (item.edits.len == 1 and allow_extra_edits) {
-            var cand: Candidate = .{
-                .kind = item.kind,
-                .insert_format = item.insert_format,
-                .deprecated = item.deprecated,
-                .tier = 0,
-                .preselect = false,
-                .score = 0,
-                .label = item.label,
-                .label_detail = item.label_detail,
-                .detail = item.detail,
-                .documentation = item.documentation,
-                .filter_text = item.filter_text,
-                .sort_text = "",
-                .raw_item = "",
-                .edit_count = 1,
-                .primary = 0,
-                .edits = undefined,
-            };
-            cand.edits[0] = item.edits[0];
+            var edit_set: completion.EditSet = .{ .len = 1, .primary = 0 };
+            edit_set.edits[0] = item.edits[0];
             var positions: PositionCache = .{ .table = &doc.table };
-            if (completion.addEdits(tmp, &positions, extra, &cand) catch false) {
-                if (cand.edit_count > 1) {
-                    if (owned.dupe(Edit, cand.edits[0..cand.edit_count])) |new_edits| {
+            if (completion.addEdits(tmp, &positions, extra, &edit_set) catch false) {
+                if (edit_set.len > 1) {
+                    if (owned.dupe(Edit, edit_set.edits[0..edit_set.len])) |new_edits| {
                         var ok = true;
                         for (new_edits, 0..) |*ed, ei| {
-                            if (ei == cand.primary) continue;
+                            if (ei == edit_set.primary) continue;
                             ed.text = owned.dupe(u8, ed.text) catch {
                                 ok = false;
                                 break;
@@ -155,7 +137,7 @@ pub fn applyResolvedItem(
                         }
                         if (ok) {
                             item.edits = new_edits;
-                            item.primary = cand.primary;
+                            item.primary = edit_set.primary;
                             changed = true;
                         }
                     } else |_| {}
@@ -266,8 +248,7 @@ pub fn parseHover(
     var br: ?ByteRange = null;
     if (fields.range) |rw| {
         if (json_rpc.parseRange(tmp, rw) catch null) |r| {
-            var positions: PositionCache = .{ .table = &doc.table };
-            br = positions.range(r);
+            br = uri_mod.rangeToByteRange(&doc.table, r);
         }
     }
     if (br == null) {
@@ -302,9 +283,9 @@ pub fn populateCompletions(
     for (parsed.order[0..parsed.len]) |slot| {
         const candidate = &parsed.items[slot];
         var needed = candidate.label.len + candidate.label_detail.len + candidate.detail.len + candidate.documentation.len + candidate.filter_text.len;
-        for (candidate.edits[0..candidate.edit_count]) |edit| needed += edit.text.len;
+        for (candidate.edit_set.edits[0..candidate.edit_set.len]) |edit| needed += edit.text.len;
         if (needed > types.max_retained_text - text_bytes) continue;
-        const edits = try owned.dupe(Edit, candidate.edits[0..candidate.edit_count]);
+        const edits = try owned.dupe(Edit, candidate.edit_set.edits[0..candidate.edit_set.len]);
         for (edits) |*edit| edit.text = try owned.dupe(u8, edit.text);
         const raw_copy = if (candidate.raw_item.len > 0 and candidate.raw_item.len <= 8192 and text_bytes + needed + candidate.raw_item.len <= types.max_retained_text)
             try owned.dupe(u8, candidate.raw_item)
@@ -322,7 +303,7 @@ pub fn populateCompletions(
             .filter_text = if (candidate.filter_text.len != 0) try owned.dupe(u8, candidate.filter_text) else "",
             .raw_item = raw_copy,
             .edits = edits,
-            .primary = candidate.primary,
+            .primary = candidate.edit_set.primary,
         });
         text_bytes += needed + raw_copy.len;
     }
