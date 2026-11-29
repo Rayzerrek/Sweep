@@ -46,7 +46,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{
         .preferred_optimize_mode = .safe,
     });
-    const version = b.option([]const u8, "version", "Application version embedded in the installer") orelse "0.1.0";
+    const version = b.option([]const u8, "version", "Application version embedded in the installer") orelse "0.2.0";
 
     // Pure Zig core tests (runs on host without Win32/D3D12 dependencies).
     const core_test_module = b.createModule(.{
