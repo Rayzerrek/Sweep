@@ -72,7 +72,7 @@ pub fn currentChromeStruct(app: *const App) platform.ChromePalette {
 
 pub fn saveThemeChoice(app: *App, choice: theme.Choice) void {
     app.settings.theme = choice;
-    if (!platform.c.sweep_set_theme_preference(@intFromEnum(choice))) {
+    if (!platform.c.sweep_set_theme_preference(@backingInt(choice))) {
         showToast(app, platform.c.SWEEP_NOTICE_WARNING, "Theme preference not saved", "The theme may revert when Sweep restarts.");
     }
 }

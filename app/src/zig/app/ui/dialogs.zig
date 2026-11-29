@@ -34,7 +34,7 @@ pub fn makeUserSettingsStruct(app: *const App) platform.UserSettings {
     us.show_line_numbers = app.settings.show_line_numbers;
     us.highlight_active_line = app.settings.highlight_active_line;
     us.cursor_blink = app.settings.cursor_blink;
-    us.theme_mode = @intFromEnum(app.settings.theme);
+    us.theme_mode = @backingInt(app.settings.theme);
     us.transparent_background = app.settings.transparent_background;
     @memcpy(&us.font_family, &app.settings.font_family);
     return us;
