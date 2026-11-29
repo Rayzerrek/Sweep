@@ -16,9 +16,27 @@ pub const LineContext = struct {
     escaped: bool = false,
 };
 
+const NoopVisitor = struct {
+    pub inline fn onCode(_: *@This(), _: usize, _: u8) void {}
+    pub inline fn onNonCommentEnd(_: *@This(), _: usize) void {}
+};
+
 pub fn scanContextBefore(lang: Language, start_state: LexState, before: []const u8) LineContext {
+    var noop: NoopVisitor = .{};
+    return scanLine(lang, start_state, before, &noop);
+}
+
+pub fn scanLine(lang: Language, start_state: LexState, before: []const u8, visitor: anytype) LineContext {
     var ctx = LineContext{};
-    if (lang == .plain) return ctx;
+    if (lang == .plain) {
+        if (@TypeOf(visitor.*) != NoopVisitor) {
+            for (before, 0..) |ch, idx| {
+                visitor.onCode(idx, ch);
+                if (ch != ' ' and ch != '\t') visitor.onNonCommentEnd(idx + 1);
+            }
+        }
+        return ctx;
+    }
 
     var i: usize = 0;
     var in_block_comment = (start_state == .block_comment);
@@ -96,14 +114,17 @@ pub fn scanContextBefore(lang: Language, start_state: LexState, before: []const 
             if (lang == .lua and ch == ']' and i + 1 < before.len and before[i + 1] == ']') {
                 in_multiline_str = false;
                 i += 2;
+                visitor.onNonCommentEnd(i);
                 continue;
             }
             if (lang == .java and ch == '"' and i + 2 < before.len and before[i + 1] == '"' and before[i + 2] == '"') {
                 in_multiline_str = false;
                 i += 3;
+                visitor.onNonCommentEnd(i);
                 continue;
             }
             i += 1;
+            visitor.onNonCommentEnd(i);
             continue;
         }
 
@@ -112,8 +133,10 @@ pub fn scanContextBefore(lang: Language, start_state: LexState, before: []const 
             if (!str_raw and ch == '\\') {
                 if (i + 1 < before.len) {
                     i += 2;
+                    visitor.onNonCommentEnd(i);
                     continue;
                 }
+                visitor.onNonCommentEnd(i + 1);
                 ctx.in_string = true;
                 ctx.string_quote = str_quote;
                 ctx.is_triple_quote = str_triple;
@@ -130,6 +153,7 @@ pub fn scanContextBefore(lang: Language, start_state: LexState, before: []const 
                     str_raw = false;
                     rust_hashes = 0;
                     i += 1 + k;
+                    visitor.onNonCommentEnd(i);
                     continue;
                 }
             }
@@ -140,35 +164,44 @@ pub fn scanContextBefore(lang: Language, start_state: LexState, before: []const 
                     str_raw = false;
                     str_interp = false;
                     i += 3;
+                    visitor.onNonCommentEnd(i);
                     continue;
                 }
             } else if (ch == str_quote and !(lang == .rust and str_raw)) {
                 if (lang == .c_cpp and str_raw and i + 1 < before.len and before[i + 1] == '"') {
                     i += 2;
+                    visitor.onNonCommentEnd(i);
                     continue;
                 }
                 str_quote = 0;
                 str_raw = false;
                 str_interp = false;
                 i += 1;
+                visitor.onNonCommentEnd(i);
                 continue;
             }
 
             if (lang == .ts_js and str_quote == '`' and ch == '$' and i + 1 < before.len and before[i + 1] == '{') {
                 ts_expr_depth = 1;
+                visitor.onCode(i + 1, '{');
                 i += 2;
+                visitor.onNonCommentEnd(i);
                 continue;
             }
             if (str_interp and (lang == .python or lang == .c_cpp) and ch == '{') {
                 if (i + 1 < before.len and before[i + 1] == '{') {
                     i += 2;
+                    visitor.onNonCommentEnd(i);
                     continue;
                 }
                 py_f_brace_depth = 1;
+                visitor.onCode(i, '{');
                 i += 1;
+                visitor.onNonCommentEnd(i);
                 continue;
             }
             i += 1;
+            visitor.onNonCommentEnd(i);
             continue;
         }
 
@@ -176,22 +209,30 @@ pub fn scanContextBefore(lang: Language, start_state: LexState, before: []const 
         if (ts_expr_depth > 0) {
             if (ch == '{') {
                 ts_expr_depth += 1;
+                visitor.onCode(i, ch);
                 i += 1;
+                visitor.onNonCommentEnd(i);
                 continue;
             } else if (ch == '}') {
                 ts_expr_depth -= 1;
+                visitor.onCode(i, ch);
                 i += 1;
+                visitor.onNonCommentEnd(i);
                 continue;
             }
         }
         if (py_f_brace_depth > 0) {
             if (ch == '{') {
                 py_f_brace_depth += 1;
+                visitor.onCode(i, ch);
                 i += 1;
+                visitor.onNonCommentEnd(i);
                 continue;
             } else if (ch == '}') {
                 py_f_brace_depth -= 1;
+                visitor.onCode(i, ch);
                 i += 1;
+                visitor.onNonCommentEnd(i);
                 continue;
             }
         }
@@ -316,9 +357,12 @@ pub fn scanContextBefore(lang: Language, start_state: LexState, before: []const 
             str_raw = (lang == .shell and ch == '\'') or (lang == .go and ch == '`');
             str_interp = (lang == .ts_js and ch == '`');
             i += 1;
+            visitor.onNonCommentEnd(i);
             continue;
         }
 
+        visitor.onCode(i, ch);
+        if (ch != ' ' and ch != '\t') visitor.onNonCommentEnd(i + 1);
         i += 1;
     }
 

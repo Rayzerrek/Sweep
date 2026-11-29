@@ -166,57 +166,16 @@ fn trimOneIndentUnit(indent: []const u8, unit_len: usize) []const u8 {
 }
 
 fn stripTrailingCommentAndWs(lang: Language, before: []const u8) []const u8 {
-    var end = before.len;
-    var in_str: u8 = 0;
-    var i: usize = 0;
-    var last_block_start: ?usize = null;
-    while (i < before.len) {
-        const c = before[i];
-        if (in_str != 0) {
-            if (c == '\\' and i + 1 < before.len) {
-                i += 2;
-                continue;
-            }
-            if (c == in_str) in_str = 0;
-            i += 1;
-            continue;
+    const Trimmer = struct {
+        last_end: usize = 0,
+        pub inline fn onCode(_: *@This(), _: usize, _: u8) void {}
+        pub inline fn onNonCommentEnd(self: *@This(), end_idx: usize) void {
+            self.last_end = end_idx;
         }
-        if (c == '"' or c == '\'' or ((lang == .ts_js or lang == .go) and c == '`')) {
-            in_str = c;
-            i += 1;
-            continue;
-        }
-        if (lang.hasSlashLineComment() and c == '/' and i + 1 < before.len and before[i + 1] == '/') {
-            end = i;
-            break;
-        }
-        if ((lang == .python or lang == .shell) and c == '#') {
-            end = i;
-            break;
-        }
-        if (lang == .lua and c == '-' and i + 1 < before.len and before[i + 1] == '-') {
-            end = i;
-            break;
-        }
-        if (lang.hasSlashBlockComment() and c == '/' and i + 1 < before.len and before[i + 1] == '*') {
-            last_block_start = i;
-            if (std.mem.indexOfPos(u8, before, i + 2, "*/")) |close| {
-                i = close + 2;
-                continue;
-            } else {
-                end = i;
-                break;
-            }
-        }
-        i += 1;
-    }
-    var trimmed = std.mem.trimEnd(u8, before[0..end], " \t");
-    if (last_block_start != null and std.mem.endsWith(u8, trimmed, "*/")) {
-        if (std.mem.lastIndexOf(u8, trimmed, "/*")) |open_c| {
-            trimmed = std.mem.trimEnd(u8, trimmed[0..open_c], " \t");
-        }
-    }
-    return trimmed;
+    };
+    var trimmer: Trimmer = .{};
+    _ = context.scanLine(lang, .normal, before, &trimmer);
+    return before[0..trimmer.last_end];
 }
 
 fn shouldIncreaseIndent(lang: Language, code_before: []const u8) bool {

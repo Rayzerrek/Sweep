@@ -82,82 +82,20 @@ pub fn shouldSkipClosing(
         else => return false,
     };
 
-    var open_count: usize = 0;
-    var close_count: usize = 0;
-    countLineBrackets(lang, start_state, line, open_ch, ch, &open_count, &close_count);
-    return open_count <= close_count;
-}
+    const Counter = struct {
+        open_ch: u8,
+        close_ch: u8,
+        open: usize = 0,
+        close: usize = 0,
 
-fn countLineBrackets(
-    lang: Language,
-    start_state: LexState,
-    line: []const u8,
-    open_ch: u8,
-    close_ch: u8,
-    out_open: *usize,
-    out_close: *usize,
-) void {
-    var open_c: usize = 0;
-    var close_c: usize = 0;
-    var in_str: u8 = switch (start_state) {
-        .ts_template, .go_raw_string => '`',
-        .rust_raw_0, .rust_raw_1 => '"',
-        else => 0,
+        pub inline fn onCode(self: *@This(), _: usize, b: u8) void {
+            if (b == self.open_ch) self.open += 1 else if (b == self.close_ch) self.close += 1;
+        }
+        pub inline fn onNonCommentEnd(_: *@This(), _: usize) void {}
     };
-    var in_block = (start_state == .block_comment);
-    var ts_depth: u8 = switch (start_state) {
-        .ts_template_expr_1 => 1,
-        .ts_template_expr_2 => 2,
-        else => 0,
-    };
-
-    var i: usize = 0;
-    while (i < line.len) {
-        const c = line[i];
-        if (in_block) {
-            if (c == '*' and i + 1 < line.len and line[i + 1] == '/') {
-                in_block = false;
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if (in_str != 0 and ts_depth == 0) {
-            if (c == '\\' and i + 1 < line.len) {
-                i += 2;
-                continue;
-            }
-            if (lang == .ts_js and in_str == '`' and c == '$' and i + 1 < line.len and line[i + 1] == '{') {
-                ts_depth = 1;
-                if (open_ch == '{') open_c += 1;
-                i += 2;
-                continue;
-            }
-            if (c == in_str) in_str = 0;
-            i += 1;
-            continue;
-        }
-        if (ts_depth > 0) {
-            if (c == '{') ts_depth += 1 else if (c == '}') ts_depth -= 1;
-        }
-        if (lang.hasSlashLineComment() and c == '/' and i + 1 < line.len and line[i + 1] == '/') break;
-        if ((lang == .python or lang == .shell) and c == '#') break;
-        if (lang.hasSlashBlockComment() and c == '/' and i + 1 < line.len and line[i + 1] == '*') {
-            in_block = true;
-            i += 2;
-            continue;
-        }
-        if (c == '"' or c == '\'' or ((lang == .ts_js or lang == .go) and c == '`')) {
-            in_str = c;
-            i += 1;
-            continue;
-        }
-        if (c == open_ch) open_c += 1 else if (c == close_ch) close_c += 1;
-        i += 1;
-    }
-    out_open.* = open_c;
-    out_close.* = close_c;
+    var counter: Counter = .{ .open_ch = open_ch, .close_ch = ch };
+    _ = context.scanLine(lang, start_state, line, &counter);
+    return counter.open <= counter.close;
 }
 
 pub fn classifyAutoClose(
