@@ -160,7 +160,19 @@ pub const FileTree = struct {
         }
     }
 
-    fn isNodeVisible(self: *const FileTree, node: TreeNode) bool {
+    pub fn visibleSelection(self: *const FileTree, selection: ?usize) ?usize {
+        var visible = selection orelse return null;
+        if (visible >= self.nodes.items.len) return null;
+        var cur = self.nodes.items[visible].parent;
+        while (cur) |idx| {
+            const parent = self.nodes.items[idx];
+            if (!parent.expanded) visible = idx;
+            cur = parent.parent;
+        }
+        return visible;
+    }
+
+    pub fn isNodeVisible(self: *const FileTree, node: TreeNode) bool {
         var cur = node.parent;
         while (cur) |p_idx| {
             if (p_idx >= self.nodes.items.len) break;
@@ -257,11 +269,16 @@ pub const FileTree = struct {
             if (!node.is_dir) continue;
             node.expanded = dirs.get(node.rel_path) orelse node.expanded;
             if (extra_expand_rel) |rel| {
-                if (std.mem.eql(u8, rel, node.rel_path)) node.expanded = true;
+                if (std.mem.eql(u8, rel, node.rel_path) or
+                    (rel.len > node.rel_path.len and std.mem.startsWith(u8, rel, node.rel_path) and
+                        (rel[node.rel_path.len] == '\\' or rel[node.rel_path.len] == '/')))
+                {
+                    node.expanded = true;
+                }
             }
         }
         try self.rebuildVisible(gpa);
-        return next_selection;
+        return self.visibleSelection(next_selection);
     }
 
     pub fn shouldSkipDir(name: []const u8) bool {
@@ -288,21 +305,28 @@ pub const FileTree = struct {
     }
 };
 
-/// Validates user-entered sidebar names so joining onto a workspace folder
-/// cannot escape via absolute paths, drive prefixes, or traversal segments.
+/// Reject names that Win32 would normalize or interpret as something other than a file.
 pub fn isSafeRelativeName(name: []const u8, allow_subpaths: bool) bool {
-    if (name.len == 0) return false;
-    if (std.fs.path.isAbsolute(name)) return false;
-    if (name[0] == '/' or name[0] == '\\') return false;
-    if (name.len >= 2 and name[1] == ':') return false;
-    if (std.mem.indexOfScalar(u8, name, 0) != null) return false;
-    if (!allow_subpaths) {
-        if (std.mem.indexOfAny(u8, name, "/\\") != null) return false;
-        return !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..");
-    }
+    if (!std.unicode.utf8ValidateSlice(name)) return false;
+    if (!allow_subpaths and std.mem.indexOfAny(u8, name, "/\\") != null) return false;
     var it = std.mem.splitAny(u8, name, "/\\");
     while (it.next()) |seg| {
-        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+        if (seg.len == 0 or seg[seg.len - 1] == '.' or seg[seg.len - 1] == ' ') return false;
+        if (std.mem.indexOfAny(u8, seg, "<>:\"|?*") != null) return false;
+        for (seg) |ch| if (ch < 32) return false;
+
+        const dot = std.mem.indexOfScalar(u8, seg, '.') orelse seg.len;
+        const stem = std.mem.trimEnd(u8, seg[0..dot], " ");
+        for ([_][]const u8{ "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$" }) |device| {
+            if (std.ascii.eqlIgnoreCase(stem, device)) return false;
+        }
+        if (stem.len > 3 and (std.ascii.eqlIgnoreCase(stem[0..3], "COM") or std.ascii.eqlIgnoreCase(stem[0..3], "LPT"))) {
+            const suffix = stem[3..];
+            if (suffix.len == 1 and suffix[0] >= '1' and suffix[0] <= '9') return false;
+            for ([_][]const u8{ "¹", "²", "³" }) |digit| {
+                if (std.mem.eql(u8, suffix, digit)) return false;
+            }
+        }
     }
     return true;
 }
@@ -420,7 +444,9 @@ test "refreshed file tree inherits live view state by path" {
     try std.testing.expect(!next.nodes.items[next_src].expanded);
     try std.testing.expect(next.nodes.items[next_nested].expanded);
     try std.testing.expectEqualSlices(usize, &.{ added, next_src, next_selected }, next.visible_indices.items);
-    try std.testing.expectEqual(@as(?usize, null), try next.inheritView(gpa, &previous, removed, "src"));
+    try std.testing.expectEqual(@as(?usize, next_src), next.visibleSelection(child));
+    try std.testing.expectEqual(@as(?usize, null), try next.inheritView(gpa, &previous, removed, "src\\nested"));
+    try std.testing.expectEqual(@as(?usize, child), next.visibleSelection(child));
     try std.testing.expectEqualSlices(usize, &.{ added, next_src, next_nested, child, next_selected }, next.visible_indices.items);
 }
 
@@ -449,6 +475,15 @@ test "isSafeRelativeName blocks workspace-escaping paths" {
     try std.testing.expect(!isSafeRelativeName("C:\\evil.txt", true));
     try std.testing.expect(!isSafeRelativeName("C:rel.txt", true));
     try std.testing.expect(!isSafeRelativeName("sub//file.zig", true));
+}
+
+test "sidebar names reject Win32 aliases and invalid components" {
+    for ([_][]const u8{ "sub/file.txt:stream", "sub/file.", "sub /file", "sub/.. /file", "a?b", "a\nb", "nul.txt", "sub/COM¹.log", "Lpt9" }) |name| {
+        try std.testing.expect(!isSafeRelativeName(name, true));
+    }
+    for ([_][]const u8{ ".gitignore", "not NUL.txt", "COM10.log", "nowy folder/żółć.txt" }) |name| {
+        try std.testing.expect(isSafeRelativeName(name, true));
+    }
 }
 
 test "inlineInsertVisibleIndex places new files after subfolders and new folders at top" {

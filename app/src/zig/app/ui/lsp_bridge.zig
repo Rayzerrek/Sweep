@@ -138,7 +138,7 @@ pub fn focusedEditorDocument(app: *const App) ?*Document {
 }
 
 pub fn completionEditor(app: *const App) ?*Document {
-    if (app.sidebar_focused or (app.active_dialog != .none and app.active_dialog != .find_replace) or app.context_menu.is_open) return null;
+    if (app.sidebar_focused or app.sidebar_inline_kind != .none or (app.active_dialog != .none and app.active_dialog != .find_replace) or app.context_menu.is_open) return null;
     return focusedEditorDocument(app);
 }
 

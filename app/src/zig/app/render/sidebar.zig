@@ -90,7 +90,8 @@ pub fn render(app: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette, m: se
         return;
     }
 
-    const active_doc = app.activeEditorDoc();
+    const show_tree_selection = app.sidebar_focused and app.sidebar_inline_kind == .none;
+    const active_doc = if (show_tree_selection) null else app.activeEditorDoc();
     const active_path = if (active_doc) |d| d.path else null;
 
     const row_h: f32 = 24;
@@ -119,8 +120,12 @@ pub fn render(app: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette, m: se
             continue;
         }
 
-        const is_active_doc = if (active_path) |ap| std.ascii.eqlIgnoreCase(ap, node.full_path) else false;
-        const is_selected = is_active_doc or (app.selected_sidebar_node == node_idx);
+        const is_selected = if (show_tree_selection)
+            app.selected_sidebar_node == node_idx
+        else if (active_path) |path|
+            std.ascii.eqlIgnoreCase(path, node.full_path)
+        else
+            false;
         const is_row_hover = app.hovered_sidebar_row == vis_i;
 
         if (is_selected) {

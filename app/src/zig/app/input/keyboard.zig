@@ -427,11 +427,11 @@ fn handleSidebarKey(app: *App, vk: u32) bool {
     const vis = app.tree.visible_indices.items;
     if (vis.len == 0) return false;
     if (vk == 0x26 or vk == 0x28) { // Up / Down
-        const cur_vis = if (app.selected_sidebar_node) |sel|
-            std.mem.indexOfScalar(usize, vis, sel) orelse 0
+        const cur_vis = if (app.selected_sidebar_node) |sel| std.mem.indexOfScalar(usize, vis, sel) else null;
+        const next_vis = if (cur_vis) |row|
+            (if (vk == 0x26) row -| 1 else @min(row + 1, vis.len - 1))
         else
-            0;
-        const next_vis = if (vk == 0x26) cur_vis -| 1 else @min(cur_vis + 1, vis.len - 1);
+            (if (vk == 0x26) vis.len - 1 else 0);
         app.selected_sidebar_node = vis[next_vis];
         ui_sidebar.ensureSidebarVisRowVisible(app, next_vis);
         platform.c.sweep_window_invalidate();
@@ -446,6 +446,7 @@ fn handleSidebarKey(app: *App, vk: u32) bool {
                 toggleSidebarDir(app, sel);
             } else if (node.parent) |par| {
                 app.selected_sidebar_node = par;
+                if (std.mem.indexOfScalar(usize, vis, par)) |row| ui_sidebar.ensureSidebarVisRowVisible(app, row);
             }
         },
         0x27 => { // Right
@@ -633,13 +634,11 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
         if (vk == 0x1B) return true;
     }
 
+    if (app.sidebar_inline_kind != .none) return ui_sidebar.handleSidebarInlineKey(app, vk, ctrl, shift, alt);
+
     if (!ctrl and !alt and (vk == 0x5D or (shift and vk == 0x79))) {
         pointer.openFocusedContextMenu(app);
         return true;
-    }
-
-    if (app.sidebar_inline_kind != .none) {
-        if (ui_sidebar.handleSidebarInlineKey(app, vk, ctrl, shift, alt)) return true;
     }
     if (ui_lsp.completionEditor(app)) |doc| {
         if (handleEditorShortcut(app, doc, vk, ctrl, shift, alt)) return true;
@@ -651,9 +650,7 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
 
     if (handleGlobalShortcut(app, vk, ctrl, shift, alt)) return true;
 
-    if (!ctrl and !shift and !alt and app.sidebar_focused) {
-        if (handleSidebarKey(app, vk)) return true;
-    }
+    if (app.sidebar_focused) return !ctrl and !shift and !alt and handleSidebarKey(app, vk);
 
     // Route to focused terminal pane if active
     if (app.panes.focusedLeaf()) |leaf| {
@@ -689,7 +686,7 @@ pub fn onText(ctx: ?*anyopaque, utf8: [*c]const u8, len: usize) callconv(.c) voi
         ui_sidebar.inlineInsertText(app, slice);
         return;
     }
-    if (sendToFocusedTerminal(app, slice)) return;
+    if (app.sidebar_focused or sendToFocusedTerminal(app, slice)) return;
 
     const doc = app.activeEditorDoc() orelse return;
     const prev_rev = doc.table.revision;
@@ -710,7 +707,7 @@ pub fn onText(ctx: ?*anyopaque, utf8: [*c]const u8, len: usize) callconv(.c) voi
 
 pub fn onPaste(ctx: ?*anyopaque, utf8: [*c]const u8, len: usize) callconv(.c) void {
     const app: *App = @ptrCast(@alignCast(ctx.?));
-    if (utf8 == null or len == 0) return;
+    if (app.context_menu.is_open or utf8 == null or len == 0) return;
     const slice = utf8[0..len];
     ui_lsp.dismissCompletion(app);
     app.lsp.dismissSignatureHelp();
@@ -720,7 +717,7 @@ pub fn onPaste(ctx: ?*anyopaque, utf8: [*c]const u8, len: usize) callconv(.c) vo
         ui_sidebar.inlineInsertText(app, slice);
         return;
     }
-    if (sendToFocusedTerminal(app, slice)) return;
+    if (app.sidebar_focused or sendToFocusedTerminal(app, slice)) return;
 
     const doc = app.activeEditorDoc() orelse return;
     doc.pasteText(app.gpa, slice, platform.tickMs()) catch return;

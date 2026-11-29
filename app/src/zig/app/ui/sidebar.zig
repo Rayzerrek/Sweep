@@ -23,6 +23,15 @@ pub fn findNodeByPath(app: *const App, path: []const u8) ?usize {
     return null;
 }
 
+pub fn activeSidebarNode(app: *const App) ?usize {
+    const doc = app.activeEditorDoc() orelse return null;
+    return findNodeByPath(app, doc.path orelse return null);
+}
+
+pub fn sidebarCreateTarget(app: *const App) file_tree.CreateTarget {
+    return .{ .selection = if (app.sidebar_focused) app.selected_sidebar_node else activeSidebarNode(app) };
+}
+
 fn relativeToRoot(root: []const u8, path: []const u8) ?[]const u8 {
     var trimmed = root;
     while (trimmed.len > 0 and (trimmed[trimmed.len - 1] == '\\' or trimmed[trimmed.len - 1] == '/')) {
@@ -41,9 +50,6 @@ pub fn beginSidebarInlineNew(app: *App, kind: SidebarInlineKind, target: file_tr
     }
     if (!app.settings.show_sidebar) ui_layout.startSidebarToggle(app, true);
 
-    if (target == .root) {
-        app.selected_sidebar_node = null;
-    }
     const parent_node = app.tree.resolveParentDir(target);
     if (parent_node) |pid| {
         app.tree.expandAncestors(app.gpa, pid) catch {};
@@ -60,7 +66,6 @@ pub fn beginSidebarInlineNew(app: *App, kind: SidebarInlineKind, target: file_tr
     app.sidebar_inline_buf.clearRetainingCapacity();
     app.sidebar_inline_cursor = 0;
     app.sidebar_inline_anchor = 0;
-    app.sidebar_focused = true;
     ensureSidebarVisRowVisible(app, insert_vis);
     ui_layout.resetCursorBlink(app);
     platform.c.sweep_window_invalidate();
@@ -71,12 +76,14 @@ pub fn beginSidebarInlineRename(app: *App, node_idx: usize) void {
     if (!app.settings.show_sidebar) ui_layout.startSidebarToggle(app, true);
 
     const node = app.tree.nodes.items[node_idx];
+    if (!app.tree.isNodeVisible(node)) return;
+    app.sidebar_inline_buf.ensureTotalCapacity(app.gpa, node.name.len) catch return;
     app.sidebar_inline_kind = .rename;
     app.sidebar_inline_parent_node = node.parent;
     app.sidebar_inline_target_node = node_idx;
     app.sidebar_inline_depth = node.depth;
     app.sidebar_inline_buf.clearRetainingCapacity();
-    app.sidebar_inline_buf.appendSlice(app.gpa, node.name) catch return;
+    app.sidebar_inline_buf.appendSliceAssumeCapacity(node.name);
 
     // Pre-select the filename stem while keeping extension after caret.
     var end_sel = node.name.len;
@@ -87,7 +94,6 @@ pub fn beginSidebarInlineRename(app: *App, node_idx: usize) void {
     }
     app.sidebar_inline_anchor = 0;
     app.sidebar_inline_cursor = end_sel;
-    app.sidebar_focused = true;
 
     for (app.tree.visible_indices.items, 0..) |nidx, vi| {
         if (nidx == node_idx) {
@@ -112,17 +118,27 @@ pub fn ensureSidebarVisRowVisible(app: *App, vis_idx: usize) void {
 }
 
 pub fn cancelSidebarInline(app: *App) void {
+    const kind = app.sidebar_inline_kind;
+    if (kind == .none) return;
     app.sidebar_inline_kind = .none;
     app.sidebar_inline_parent_node = null;
     app.sidebar_inline_target_node = null;
+    if (kind == .new_file or kind == .new_folder) {
+        const max_scroll = ui_layout.sidebarScrollMetrics(app, 0).max_scroll;
+        app.sidebar_scroll = @min(app.sidebar_scroll, max_scroll);
+        app.target_sidebar_scroll = @min(app.target_sidebar_scroll, max_scroll);
+    }
     platform.c.sweep_window_invalidate();
 }
 
-pub fn renamePath(app: *App, old_path: []const u8, raw_name: []const u8, is_dir: bool, select_node: bool) void {
+pub fn renamePath(app: *App, old_path: []const u8, raw_name: []const u8, is_dir: bool) void {
     const new_name = std.mem.trim(u8, raw_name, " \t\r\n");
-    if (new_name.len == 0 or old_path.len == 0 or std.mem.eql(u8, new_name, app_mod.baseName(old_path))) return;
+    if (new_name.len == 0 or old_path.len == 0 or std.mem.eql(u8, new_name, app_mod.baseName(old_path))) {
+        cancelSidebarInline(app);
+        return;
+    }
     if (!file_tree.isSafeRelativeName(new_name, false)) {
-        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Invalid Name", "Name cannot contain path separators or traversal segments.");
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Invalid Name", "Enter a valid Windows file or folder name.");
         return;
     }
 
@@ -137,6 +153,7 @@ pub fn renamePath(app: *App, old_path: []const u8, raw_name: []const u8, is_dir:
         ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Rename Failed", new_name);
         return;
     }
+    cancelSidebarInline(app);
 
     for (app.docs.items) |d| {
         if (d.path) |dp| {
@@ -150,9 +167,10 @@ pub fn renamePath(app: *App, old_path: []const u8, raw_name: []const u8, is_dir:
             }
         }
     }
+    const was_selected = app.selected_sidebar_node != null and app.selected_sidebar_node == findNodeByPath(app, old_path);
     ui_layout.updateWindowTitle(app);
     lifecycle_workspace.refreshFileTree(app, null) catch {};
-    if (select_node) app.selected_sidebar_node = findNodeByPath(app, new_path);
+    if (was_selected) app.selected_sidebar_node = findNodeByPath(app, new_path);
     ui_layout.showToast(app, platform.c.SWEEP_NOTICE_SUCCESS, "Renamed", app_mod.baseName(new_path));
 }
 
@@ -160,48 +178,54 @@ pub fn commitSidebarInline(app: *App) void {
     const kind = app.sidebar_inline_kind;
     if (kind == .none) return;
     const raw_text = std.mem.trim(u8, app.sidebar_inline_buf.items, " \t\r\n");
-    const target_node_opt = app.sidebar_inline_target_node;
-    const parent_node_opt = app.sidebar_inline_parent_node;
-    app.sidebar_inline_kind = .none;
-
     if (raw_text.len == 0) {
-        platform.c.sweep_window_invalidate();
+        cancelSidebarInline(app);
         return;
     }
 
     if (kind == .rename) {
-        if (target_node_opt) |tidx| {
-            if (tidx < app.tree.nodes.items.len) {
-                const node = app.tree.nodes.items[tidx];
-                renamePath(app, node.full_path, raw_text, node.is_dir, true);
+        if (app.sidebar_inline_target_node) |idx| {
+            if (idx < app.tree.nodes.items.len) {
+                const node = app.tree.nodes.items[idx];
+                renamePath(app, node.full_path, raw_text, node.is_dir);
+                return;
             }
         }
-        platform.c.sweep_window_invalidate();
+        cancelSidebarInline(app);
         return;
     }
 
     if (!file_tree.isSafeRelativeName(raw_text, true)) {
-        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Invalid Path", "Path must stay inside the workspace.");
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Invalid Path", "Enter a valid relative Windows path.");
         platform.c.sweep_window_invalidate();
         return;
     }
 
-    const base_dir = if (parent_node_opt) |pid| blk: {
+    const base_dir = if (app.sidebar_inline_parent_node) |pid| blk: {
         if (pid < app.tree.nodes.items.len) break :blk app.tree.nodes.items[pid].full_path;
-        break :blk app.tree.root_path orelse return;
-    } else app.tree.root_path orelse return;
+        cancelSidebarInline(app);
+        return;
+    } else app.tree.root_path orelse {
+        cancelSidebarInline(app);
+        return;
+    };
 
     const full_path = std.fs.path.join(app.gpa, &.{ base_dir, raw_text }) catch return;
     defer app.gpa.free(full_path);
+    std.mem.replaceScalar(u8, full_path, '/', '\\');
 
     if (kind == .new_file) {
         if (std.fs.path.dirname(full_path)) |pdir| {
-            _ = platform.c.sweep_create_dir(pdir.ptr, pdir.len);
+            if (!platform.c.sweep_create_dir(pdir.ptr, pdir.len, false)) {
+                ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Create Failed", "Could not create the parent folder.");
+                return;
+            }
         }
-        platform.writeFile(full_path, "") catch |err| {
-            ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Create Failed", @errorName(err));
+        if (!platform.c.sweep_create_file(full_path.ptr, full_path.len)) {
+            ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Create Failed", "The file could not be created or the name is already in use.");
             return;
-        };
+        }
+        cancelSidebarInline(app);
         var expand_rel: ?[]const u8 = null;
         if (app.tree.root_path) |root| {
             if (relativeToRoot(root, full_path)) |rel| {
@@ -213,7 +237,8 @@ pub fn commitSidebarInline(app: *App) void {
         lifecycle_workspace.openFile(app, full_path) catch {};
         ui_layout.showToast(app, platform.c.SWEEP_NOTICE_SUCCESS, "Created File", app_mod.baseName(full_path));
     } else if (kind == .new_folder) {
-        if (platform.c.sweep_create_dir(full_path.ptr, full_path.len)) {
+        if (platform.c.sweep_create_dir(full_path.ptr, full_path.len, true)) {
+            cancelSidebarInline(app);
             const expand_rel: ?[]const u8 = if (app.tree.root_path) |root| relativeToRoot(root, full_path) else null;
             lifecycle_workspace.refreshFileTree(app, expand_rel) catch {};
             app.selected_sidebar_node = findNodeByPath(app, full_path);
@@ -262,20 +287,18 @@ fn prevWordBoundary(buf: []const u8, start: usize) usize {
 }
 
 pub fn inlineInsertText(app: *App, text: []const u8) void {
-    // Strip newlines from pasted or typed filenames in a single slice insert.
-    var stack: [512]u8 = undefined;
-    var filtered_len: usize = 0;
+    const filtered_len = text.len - std.mem.countScalar(u8, text, '\r') - std.mem.countScalar(u8, text, '\n');
+    if (filtered_len == 0) return;
+    app.sidebar_inline_buf.ensureUnusedCapacity(app.gpa, filtered_len) catch return;
+    inlineDeleteSelection(app);
+    const c = app.sidebar_inline_cursor;
+    const insert = app.sidebar_inline_buf.addManyAtAssumeCapacity(c, filtered_len);
+    var i: usize = 0;
     for (text) |ch| {
         if (ch == '\r' or ch == '\n') continue;
-        if (filtered_len < stack.len) {
-            stack[filtered_len] = ch;
-            filtered_len += 1;
-        }
+        insert[i] = ch;
+        i += 1;
     }
-    if (filtered_len == 0) return;
-    inlineDeleteSelection(app);
-    const c = std.math.clamp(app.sidebar_inline_cursor, 0, app.sidebar_inline_buf.items.len);
-    app.sidebar_inline_buf.insertSlice(app.gpa, c, stack[0..filtered_len]) catch return;
     app.sidebar_inline_cursor = c + filtered_len;
     app.sidebar_inline_anchor = app.sidebar_inline_cursor;
     ui_layout.resetCursorBlink(app);
@@ -404,8 +427,10 @@ pub fn beginSidebarNewFolder(app: *App, target: file_tree.CreateTarget) void {
 
 pub fn beginSidebarRename(app: *App, path: []const u8, is_dir: bool) void {
     if (findNodeByPath(app, path)) |nidx| {
-        beginSidebarInlineRename(app, nidx);
-        return;
+        if (app.tree.isNodeVisible(app.tree.nodes.items[nidx])) {
+            beginSidebarInlineRename(app, nidx);
+            return;
+        }
     }
     setSidebarTarget(app, path, is_dir);
     ui_dialogs.openQuickInput(app, .sidebar_rename, "Rename", "Enter new name", app_mod.baseName(path));
@@ -413,7 +438,6 @@ pub fn beginSidebarRename(app: *App, path: []const u8, is_dir: bool) void {
 
 pub fn beginSidebarDelete(app: *App, path: []const u8, is_dir: bool) void {
     setSidebarTarget(app, path, is_dir);
-    app.sidebar_focused = true;
     var msg_buf: [512]u8 = undefined;
     const name = app_mod.baseName(path);
     const title = if (is_dir) "Delete Folder" else "Delete File";
@@ -443,8 +467,7 @@ pub fn recordDeletedPath(app: *App, path: []const u8) void {
 }
 
 pub fn undoDelete(app: *App) void {
-    const path = app.deleted_paths.pop() orelse return;
-    defer app.gpa.free(path);
+    const path = app.deleted_paths.getLastOrNull() orelse return;
     const name = app_mod.baseName(path);
 
     if (platform.c.sweep_path_exists(path.ptr, path.len)) {
@@ -453,6 +476,8 @@ pub fn undoDelete(app: *App) void {
         return;
     }
 
+    _ = app.deleted_paths.pop();
+    defer app.gpa.free(path);
     if (platform.c.sweep_restore_deleted_path(path.ptr, path.len)) {
         var expand_rel: ?[]const u8 = null;
         if (app.tree.root_path) |root| {
@@ -478,10 +503,15 @@ pub fn undoDelete(app: *App) void {
 }
 
 pub fn collapseAllFolders(app: *App) void {
+    cancelSidebarInline(app);
     for (app.tree.nodes.items) |*n| {
         if (n.is_dir) n.expanded = false;
     }
     app.tree.rebuildVisible(app.gpa) catch {};
+    app.last_toggled_dir_idx = null;
+    app.hovered_sidebar_row = null;
+    app.hovered_sidebar_action = null;
+    app.selected_sidebar_node = app.tree.visibleSelection(app.selected_sidebar_node);
     app.sidebar_scroll = 0;
     app.target_sidebar_scroll = 0;
     platform.c.sweep_window_invalidate();
@@ -491,21 +521,11 @@ pub const SelectedTarget = struct { path: []const u8, is_dir: bool };
 
 pub fn currentSelectedOrActiveTarget(app: *const App) ?SelectedTarget {
     if (app.sidebar_focused) {
-        if (app.selected_sidebar_node) |idx| {
-            if (idx < app.tree.nodes.items.len) {
-                const n = app.tree.nodes.items[idx];
-                return .{ .path = n.full_path, .is_dir = n.is_dir };
-            }
-        }
+        const idx = app.selected_sidebar_node orelse return null;
+        if (app.tree.visibleSelection(idx) != idx) return null;
+        const n = app.tree.nodes.items[idx];
+        return .{ .path = n.full_path, .is_dir = n.is_dir };
     }
-    if (app.activeEditorDoc()) |d| {
-        if (d.path) |p| return .{ .path = p, .is_dir = false };
-    }
-    if (app.selected_sidebar_node) |idx| {
-        if (idx < app.tree.nodes.items.len) {
-            const n = app.tree.nodes.items[idx];
-            return .{ .path = n.full_path, .is_dir = n.is_dir };
-        }
-    }
-    return null;
+    const doc = @import("lsp_bridge.zig").focusedEditorDocument(app) orelse return null;
+    return .{ .path = doc.path orelse return null, .is_dir = false };
 }

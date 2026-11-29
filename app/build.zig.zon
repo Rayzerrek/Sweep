@@ -1,6 +1,6 @@
 .{
     .name = .sweep,
-    .version = "0.2.0",
+    .version = "0.2.1",
     .fingerprint = 0x882b1232ea63ad67,
     .paths = .{ "build.zig", "build.zig.zon", "assets", "src", "tools", "vendor" },
 }

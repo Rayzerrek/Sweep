@@ -152,8 +152,8 @@ pub fn executeCommand(app: *App, cmd: CommandId) void {
             app.settings.editor_font_size = 14;
             ui_layout.applyFontSettings(app);
         },
-        .new_file_in_workspace => ui_sidebar.beginSidebarNewFile(app, .{ .selection = app.selected_sidebar_node }),
-        .new_folder_in_workspace => ui_sidebar.beginSidebarNewFolder(app, .{ .selection = app.selected_sidebar_node }),
+        .new_file_in_workspace => ui_sidebar.beginSidebarNewFile(app, ui_sidebar.sidebarCreateTarget(app)),
+        .new_folder_in_workspace => ui_sidebar.beginSidebarNewFolder(app, ui_sidebar.sidebarCreateTarget(app)),
         .rename_file => {
             if (ui_sidebar.currentSelectedOrActiveTarget(app)) |tgt| {
                 ui_sidebar.beginSidebarRename(app, tgt.path, tgt.is_dir);
@@ -378,8 +378,14 @@ pub fn cycleRegionFocus(app: *App, reverse: bool) void {
     const next_slot = if (reverse) (if (current_slot == 0) total - 1 else current_slot - 1) else ((current_slot + 1) % total);
     if (has_sidebar and next_slot == 0) {
         app.sidebar_focused = true;
+        app.selected_sidebar_node = app.tree.visibleSelection(ui_sidebar.activeSidebarNode(app));
         if (app.selected_sidebar_node == null and app.tree.visible_indices.items.len > 0) {
             app.selected_sidebar_node = app.tree.visible_indices.items[0];
+        }
+        if (app.selected_sidebar_node) |idx| {
+            if (std.mem.indexOfScalar(usize, app.tree.visible_indices.items, idx)) |row| {
+                ui_sidebar.ensureSidebarVisRowVisible(app, row);
+            }
         }
     } else {
         app.sidebar_focused = false;

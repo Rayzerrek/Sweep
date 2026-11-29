@@ -129,6 +129,10 @@ pub fn effectiveSidebarWidth(app: *const App) f32 {
 
 pub fn startSidebarToggle(app: *App, show: bool) void {
     app.settings.show_sidebar = show;
+    if (!show) {
+        @import("sidebar.zig").cancelSidebarInline(app);
+        app.sidebar_focused = false;
+    }
     const target: f32 = if (show) app.settings.sidebar_width else 0.0;
     const cur = effectiveSidebarWidth(app);
     if (platform.c.sweep_animations_enabled() and !std.math.approxEqAbs(f32, cur, target, 0.5)) {

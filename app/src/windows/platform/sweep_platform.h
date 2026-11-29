@@ -275,7 +275,8 @@ typedef enum {
 SweepPathKind sweep_path_kind(const uint8_t* path_utf8, size_t path_len);
 bool sweep_path_is_dir(const uint8_t* path_utf8, size_t path_len);
 bool sweep_path_exists(const uint8_t* path_utf8, size_t path_len);
-bool sweep_create_dir(const uint8_t* path_utf8, size_t path_len);
+bool sweep_create_file(const uint8_t* path_utf8, size_t path_len);
+bool sweep_create_dir(const uint8_t* path_utf8, size_t path_len, bool exclusive);
 bool sweep_rename_path(const uint8_t* old_utf8, size_t old_len, const uint8_t* new_utf8, size_t new_len);
 bool sweep_delete_path(const uint8_t* path_utf8, size_t path_len);
 bool sweep_restore_deleted_path(const uint8_t* path_utf8, size_t path_len);

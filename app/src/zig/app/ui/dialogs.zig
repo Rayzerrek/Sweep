@@ -297,7 +297,7 @@ pub fn onDialogEvent(
                         }
                     }
                 },
-                .sidebar_rename => ui_sidebar.renamePath(app, app.sidebar_target_path.items, t1, app.sidebar_target_is_dir, false),
+                .sidebar_rename => ui_sidebar.renamePath(app, app.sidebar_target_path.items, t1, app.sidebar_target_is_dir),
                 else => {},
             }
             platform.c.sweep_window_invalidate();

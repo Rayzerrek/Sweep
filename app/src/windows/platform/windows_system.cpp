@@ -548,7 +548,17 @@ static bool deleteRecursiveFallback(const wchar_t* path) {
     return RemoveDirectoryW(path) != FALSE;
 }
 
-extern "C" bool sweep_create_dir(const uint8_t* path_utf8, size_t path_len) {
+extern "C" bool sweep_create_file(const uint8_t* path_utf8, size_t path_len) {
+    if (!path_utf8 || path_len == 0) return false;
+    wchar_t wpath[4096];
+    if (!utf8ToWide(path_utf8, path_len, wpath, ARRAYSIZE(wpath))) return false;
+    HANDLE file = CreateFileW(wpath, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(file);
+    return true;
+}
+
+extern "C" bool sweep_create_dir(const uint8_t* path_utf8, size_t path_len, bool exclusive) {
     if (!path_utf8 || path_len == 0) return false;
     wchar_t wpath[4096];
     if (!utf8ToWide(path_utf8, path_len, wpath, ARRAYSIZE(wpath))) return false;
@@ -562,7 +572,9 @@ extern "C" bool sweep_create_dir(const uint8_t* path_utf8, size_t path_len) {
         }
     }
     if (CreateDirectoryW(wpath, nullptr)) return true;
-    return GetLastError() == ERROR_ALREADY_EXISTS;
+    if (exclusive) return false;
+    const DWORD attr = GetFileAttributesW(wpath);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
 extern "C" bool sweep_rename_path(const uint8_t* old_utf8, size_t old_len, const uint8_t* new_utf8, size_t new_len) {

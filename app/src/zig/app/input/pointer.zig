@@ -173,8 +173,8 @@ fn finishSidebarClick(app: *App, x: f32, y: f32) void {
     if (!std.meta.eql(hit, pressed)) return;
     switch (hit.kind) {
         .open_folder => ui_commands.executeCommand(app, .open_folder),
-        .header_new_file => ui_sidebar.beginSidebarNewFile(app, .{ .selection = app.selected_sidebar_node }),
-        .header_new_folder => ui_sidebar.beginSidebarNewFolder(app, .{ .selection = app.selected_sidebar_node }),
+        .header_new_file => ui_sidebar.beginSidebarNewFile(app, ui_sidebar.sidebarCreateTarget(app)),
+        .header_new_folder => ui_sidebar.beginSidebarNewFolder(app, ui_sidebar.sidebarCreateTarget(app)),
         .header_refresh => lifecycle_workspace.requestWorkspaceRefresh(app, true),
         .header_close_folder => lifecycle_workspace.closeFolder(app),
         .row_delete => if (hit.node_idx) |idx| {
@@ -309,6 +309,7 @@ fn finishTitlebarClick(app: *App, x: f32, y: f32) void {
 fn openPointerContextMenu(app: *App, x: f32, y: f32) void {
     const m = app.settings.metrics();
     if (y < m.titlebar_height) {
+        ui_sidebar.cancelSidebarInline(app);
         ui_layout.updateTabLayout(app);
         switch (app.tab_bar.hitTest(x, y)) {
             .tab, .close => |idx| ui_menus.openTabContextMenu(app, x, y, app.docs.items[idx].id),
@@ -318,20 +319,17 @@ fn openPointerContextMenu(app: *App, x: f32, y: f32) void {
     }
     if (ui_layout.effectiveSidebarWidth(app) > 10 and ui_layout.sidebarRect(app).contains(x, y) and app.tree.root_path != null) {
         const vis_row_opt = if (y >= m.titlebar_height + 34) sidebarVisibleRowAt(app, y) else null;
-        if (app.sidebar_inline_kind != .none) ui_sidebar.cancelSidebarInline(app);
-        app.sidebar_focused = true;
+        ui_sidebar.cancelSidebarInline(app);
         if (vis_row_opt) |row| {
             if (row < app.tree.visible_indices.items.len) {
-                const idx = app.tree.visible_indices.items[row];
-                app.selected_sidebar_node = idx;
-                ui_menus.openSidebarContextMenu(app, x, y, idx);
+                ui_menus.openSidebarContextMenu(app, x, y, app.tree.visible_indices.items[row]);
                 return;
             }
         }
-        app.selected_sidebar_node = null;
         ui_menus.openSidebarContextMenu(app, x, y, null);
         return;
     }
+    ui_sidebar.cancelSidebarInline(app);
     const id = app.panes.hitTestPane(x, y) orelse return;
     const leaf = app.panes.findLeaf(id) orelse return;
     app.sidebar_focused = false;
@@ -446,14 +444,13 @@ fn isInsideActiveSidebarInline(app: *const App, x: f32, y: f32) bool {
 }
 
 fn handleSidebarMouseDown(app: *App, x: f32, y: f32) void {
-    app.sidebar_focused = true;
     if (hitSidebarAction(app, x, y)) |hit| {
         app.pressed_sidebar_btn = hit;
-        if (hit.node_idx) |idx| app.selected_sidebar_node = idx;
         platform.c.sweep_window_invalidate();
         return;
     }
     if (app.tree.root_path == null) return;
+    app.sidebar_focused = true;
 
     const vis_i = sidebarVisibleRowAt(app, y) orelse {
         app.selected_sidebar_node = null;
@@ -544,6 +541,7 @@ pub fn onMouseButton(ctx: ?*anyopaque, btn: u32, down: bool, clicks: u32, x: f32
 
     // Middle-click tab closes on release
     if (btn == 2 and y < m.titlebar_height) {
+        ui_sidebar.cancelSidebarInline(app);
         ui_layout.updateTabLayout(app);
         switch (app.tab_bar.hitTest(x, y)) {
             .tab, .close => |idx| app.middle_pressed_tab_doc = app.docs.items[idx].id,
@@ -553,10 +551,18 @@ pub fn onMouseButton(ctx: ?*anyopaque, btn: u32, down: bool, clicks: u32, x: f32
     }
     if (btn != 0) return;
 
-    // Clicking outside an active inline input box commits non-empty input or cancels empty input
     if (app.sidebar_inline_kind != .none) {
+        if (ui_layout.scrollbarHitAt(app, x, y)) |sb| {
+            if (sb.target == .sidebar_v) {
+                ui_layout.beginScrollbarInteraction(app, sb);
+                return;
+            }
+        }
         if (isInsideActiveSidebarInline(app, x, y)) return;
-        ui_sidebar.commitSidebarInline(app);
+        const inserting = app.sidebar_inline_kind != .rename;
+        ui_sidebar.cancelSidebarInline(app);
+        // The inserted row changes hit-testing when it disappears.
+        if (inserting and y >= m.titlebar_height + 34.0 and ui_layout.sidebarRect(app).contains(x, y)) return;
     }
 
     // Titlebar hits
