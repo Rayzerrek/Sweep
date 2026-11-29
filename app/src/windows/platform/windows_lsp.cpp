@@ -21,6 +21,7 @@ constexpr size_t kQueuedBytes = 2 * kMaxFrame;
 constexpr size_t kQueuedFrames = 128;
 constexpr size_t kHeaderSpace = 32;
 constexpr size_t kCommandChars = sweep_win::kCommandChars;
+constexpr size_t kPathChars = 4096;
 constexpr size_t kSearchPathBytes = 4096;
 
 struct Frame {
@@ -554,8 +555,8 @@ struct LaunchEnvironment {
     }
 };
 
-wchar_t* joinDirectory(wchar_t* out, const wchar_t* base, size_t len, const wchar_t* relative) {
-    if (!absolutePath(base, len) || len + wcslen(relative) + 2 >= kCommandChars) return nullptr;
+wchar_t* joinDirectory(wchar_t* out, const wchar_t* base, size_t len, const wchar_t* relative, size_t cap = kCommandChars) {
+    if (!absolutePath(base, len) || len + wcslen(relative) + 2 >= cap) return nullptr;
     wchar_t* end = copyPath(out, base, len);
     if (*relative) {
         if (!separator(end[-1])) *end++ = L'\\';
@@ -583,20 +584,17 @@ bool findLauncher(const wchar_t* base, size_t len, const wchar_t* relative, cons
     return false;
 }
 
-bool findPixiLauncher(const wchar_t* prefix, const wchar_t* binary, wchar_t* image, bool* cmd) {
-    const size_t len = wcslen(prefix);
-    if (!joinDirectory(image, prefix, len, L"conda-meta\\pixi") || !fileExists(image)) return false;
-    for (const wchar_t* suffix : prefixBins) {
-        if (findLauncher(prefix, len, *suffix ? suffix + 1 : suffix, binary, image, cmd)) return true;
-    }
-    return false;
-}
-
 bool findInPixiEnvDir(const wchar_t* envDir, size_t len, const wchar_t* binary, wchar_t* image, bool* cmd) {
     for (const wchar_t* suffix : prefixBins) {
         if (findLauncher(envDir, len, *suffix ? suffix + 1 : suffix, binary, image, cmd)) return true;
     }
     return false;
+}
+
+bool findPixiLauncher(const wchar_t* prefix, const wchar_t* binary, wchar_t* image, bool* cmd) {
+    const size_t len = wcslen(prefix);
+    if (!joinDirectory(image, prefix, len, L"conda-meta\\pixi") || !fileExists(image)) return false;
+    return findInPixiEnvDir(prefix, len, binary, image, cmd);
 }
 
 bool containsDirectory(const wchar_t* base, const wchar_t* path, size_t len) {
@@ -636,7 +634,7 @@ bool resolveFromPathString(const wchar_t* pathList, const wchar_t* binary, wchar
 bool searchSubdirsDepth(const wchar_t* dir, const wchar_t* subRel, const wchar_t* namePrefix,
     const wchar_t* binary, wchar_t* image, bool* cmd, int depth) {
     if (!dirExists(dir)) return false;
-    wchar_t pattern[kCommandChars];
+    wchar_t pattern[kPathChars];
     const size_t dlen = wcslen(dir);
     const size_t nlen = namePrefix ? wcslen(namePrefix) : 0;
     if (dlen + nlen + 4 >= ARRAYSIZE(pattern)) return false;
@@ -656,8 +654,8 @@ bool searchSubdirsDepth(const wchar_t* dir, const wchar_t* subRel, const wchar_t
         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
         if (++visited > 128) break;
-        wchar_t child[kCommandChars];
-        if (!joinDirectory(child, dir, dlen, fd.cFileName)) continue;
+        wchar_t child[kPathChars];
+        if (!joinDirectory(child, dir, dlen, fd.cFileName, ARRAYSIZE(child))) continue;
         if (depth <= 1) {
             if (findLauncher(child, wcslen(child), subRel, binary, image, cmd)) {
                 found = true;
@@ -793,10 +791,10 @@ bool resolveInstalledCandidate(const LaunchEnvironment& env, uint32_t kind, cons
     auto checkPixiEnvs = [&](const wchar_t* envKey, const wchar_t* rel) -> bool {
         const wchar_t* base = env.get(envKey);
         if (!base) return false;
-        wchar_t envsDir[kCommandChars];
-        if (!joinDirectory(envsDir, base, wcslen(base), rel) || !dirExists(envsDir)) return false;
-        wchar_t pattern[kCommandChars];
-        if (!joinDirectory(pattern, envsDir, wcslen(envsDir), L"*")) return false;
+        wchar_t envsDir[kPathChars];
+        if (!joinDirectory(envsDir, base, wcslen(base), rel, ARRAYSIZE(envsDir)) || !dirExists(envsDir)) return false;
+        wchar_t pattern[kPathChars];
+        if (!joinDirectory(pattern, envsDir, wcslen(envsDir), L"*", ARRAYSIZE(pattern))) return false;
         WIN32_FIND_DATAW fd = {};
         HANDLE h = FindFirstFileExW(pattern, FindExInfoBasic, &fd, FindExSearchLimitToDirectories, nullptr, FIND_FIRST_EX_LARGE_FETCH);
         if (h == INVALID_HANDLE_VALUE) return false;
@@ -806,8 +804,8 @@ bool resolveInstalledCandidate(const LaunchEnvironment& env, uint32_t kind, cons
             if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
             if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
             if (++visited > 64) break;
-            wchar_t child[kCommandChars];
-            if (!joinDirectory(child, envsDir, wcslen(envsDir), fd.cFileName)) continue;
+            wchar_t child[kPathChars];
+            if (!joinDirectory(child, envsDir, wcslen(envsDir), fd.cFileName, ARRAYSIZE(child))) continue;
             if (findInPixiEnvDir(child, wcslen(child), binary, image, cmd)) {
                 *copyPath(prefix, child, wcslen(child)) = L'\0';
                 found = true;
@@ -819,106 +817,60 @@ bool resolveInstalledCandidate(const LaunchEnvironment& env, uint32_t kind, cons
     };
     if (checkPixiEnvs(L"PIXI_HOME", L"envs") || checkPixiEnvs(L"USERPROFILE", L".pixi\\envs")) return true;
 
-    // Language-specific & editor-managed directories.
-    if (kind == 1) {
-        if (const wchar_t* appData = env.get(L"APPDATA")) {
-            wchar_t uvTools[kCommandChars];
-            if (joinDirectory(uvTools, appData, wcslen(appData), L"uv\\tools") &&
-                searchSubdirsDepth(uvTools, L"Scripts", nullptr, binary, image, cmd, 1)) return true;
-        }
-        if (checkEnvLoc(L"USERPROFILE", L"miniforge3\\Scripts") || checkEnvLoc(L"USERPROFILE", L"miniconda3\\Scripts")) return true;
-        if (const wchar_t* local = env.get(L"LOCALAPPDATA")) {
-            wchar_t pyDir[kCommandChars];
-            if (joinDirectory(pyDir, local, wcslen(local), L"Programs\\Python") &&
-                searchSubdirsDepth(pyDir, L"Scripts", L"Python", binary, image, cmd, 1)) return true;
-        }
+    // Language-specific direct install locations (envKey == nullptr => absolute path in rel).
+    static constexpr struct { uint32_t kind; const wchar_t* envKey; const wchar_t* rel; } kKindDirect[] = {
+        { 1, L"USERPROFILE", L"miniforge3\\Scripts" },
+        { 1, L"USERPROFILE", L"miniconda3\\Scripts" },
+        { 3, L"APPDATA", L"Code\\User\\globalStorage\\ziglang.vscode-zig\\zls_install" },
+        { 3, L"APPDATA", L"VSCodium\\User\\globalStorage\\ziglang.vscode-zig\\zls_install" },
+        { 4, L"ProgramFiles", L"LLVM\\bin" },
+        { 4, L"VCINSTALLDIR", L"Tools\\Llvm\\x64\\bin" },
+        { 4, L"VCINSTALLDIR", L"Tools\\Llvm\\bin" },
+        { 4, nullptr, L"C:\\msys64\\clang64\\bin" },
+        { 4, nullptr, L"C:\\msys64\\ucrt64\\bin" },
+        { 4, nullptr, L"C:\\msys64\\mingw64\\bin" },
+        { 5, L"APPDATA", L"Code\\User\\globalStorage\\rust-lang.rust-analyzer\\server" },
+        { 5, L"APPDATA", L"VSCodium\\User\\globalStorage\\rust-lang.rust-analyzer\\server" },
+    };
+    for (const auto& loc : kKindDirect) {
+        if (loc.kind != kind) continue;
+        if (loc.envKey ? checkEnvLoc(loc.envKey, loc.rel) : checkAbsLoc(loc.rel, L"")) return true;
     }
 
-    if (kind == 4) {
-        if (checkEnvLoc(L"ProgramFiles", L"LLVM\\bin") ||
-            checkEnvLoc(L"VCINSTALLDIR", L"Tools\\Llvm\\x64\\bin") ||
-            checkEnvLoc(L"VCINSTALLDIR", L"Tools\\Llvm\\bin") ||
-            checkAbsLoc(L"C:\\msys64\\clang64\\bin", L"") ||
-            checkAbsLoc(L"C:\\msys64\\ucrt64\\bin", L"") ||
-            checkAbsLoc(L"C:\\msys64\\mingw64\\bin", L"")) {
+    // Language-specific & editor-managed subdirectory probes (kind == 0xFFFFFFFF => any language).
+    constexpr uint32_t kAnyKind = 0xFFFFFFFFu;
+    static constexpr struct {
+        uint32_t kind;
+        const wchar_t* envKey;
+        const wchar_t* relDir;
+        const wchar_t* subRel;
+        const wchar_t* namePrefix;
+        int depth;
+    } kSubdirProbes[] = {
+        { 1, L"APPDATA", L"uv\\tools", L"Scripts", nullptr, 1 },
+        { 1, L"LOCALAPPDATA", L"Programs\\Python", L"Scripts", L"Python", 1 },
+        { 4, L"ProgramFiles", L"Microsoft Visual Studio", L"VC\\Tools\\Llvm\\x64\\bin", nullptr, 2 },
+        { 4, L"APPDATA", L"Code\\User\\globalStorage\\llvm-vs-code-extensions.vscode-clangd\\install", L"bin", nullptr, 2 },
+        { 4, L"APPDATA", L"VSCodium\\User\\globalStorage\\llvm-vs-code-extensions.vscode-clangd\\install", L"bin", nullptr, 2 },
+        { 5, L"RUSTUP_HOME", L"toolchains", L"bin", nullptr, 1 },
+        { 5, L"USERPROFILE", L".rustup\\toolchains", L"bin", nullptr, 1 },
+        { 7, L"USERPROFILE", L".vscode\\extensions", L"server\\bin", L"sumneko.lua-", 1 },
+        { 7, L"USERPROFILE", L".vscode-insiders\\extensions", L"server\\bin", L"sumneko.lua-", 1 },
+        { kAnyKind, L"LOCALAPPDATA", L"Microsoft\\WinGet\\Packages", L"", nullptr, 1 },
+        { kAnyKind, L"LOCALAPPDATA", L"Microsoft\\WinGet\\Packages", L"bin", nullptr, 1 },
+        { kAnyKind, L"LOCALAPPDATA", L"Sublime Text\\Package Storage", L"node_modules\\.bin", L"LSP-", 2 },
+        { kAnyKind, L"LOCALAPPDATA", L"Sublime Text\\Package Storage", L"bin", L"LSP-", 1 },
+        { kAnyKind, L"LOCALAPPDATA", L"Zed\\languages", L"", nullptr, 2 },
+    };
+    wchar_t probeDir[kPathChars];
+    for (const auto& probe : kSubdirProbes) {
+        if (probe.kind != kAnyKind && probe.kind != kind) continue;
+        const wchar_t* base = env.get(probe.envKey);
+        if (!base) continue;
+        if (joinDirectory(probeDir, base, wcslen(base), probe.relDir, ARRAYSIZE(probeDir)) &&
+            searchSubdirsDepth(probeDir, probe.subRel, probe.namePrefix, binary, image, cmd, probe.depth)) {
             return true;
         }
-        if (const wchar_t* pf = env.get(L"ProgramFiles")) {
-            wchar_t vsDir[kCommandChars];
-            if (joinDirectory(vsDir, pf, wcslen(pf), L"Microsoft Visual Studio") &&
-                searchSubdirsDepth(vsDir, L"VC\\Tools\\Llvm\\x64\\bin", nullptr, binary, image, cmd, 2)) {
-                return true;
-            }
-        }
-        static constexpr const wchar_t* const kClangdGs[] = {
-            L"Code\\User\\globalStorage\\llvm-vs-code-extensions.vscode-clangd\\install",
-            L"VSCodium\\User\\globalStorage\\llvm-vs-code-extensions.vscode-clangd\\install",
-        };
-        for (const wchar_t* codeRel : kClangdGs) {
-            if (const wchar_t* appData = env.get(L"APPDATA")) {
-                wchar_t gsDir[kCommandChars];
-                if (joinDirectory(gsDir, appData, wcslen(appData), codeRel) &&
-                    searchSubdirsDepth(gsDir, L"bin", nullptr, binary, image, cmd, 2)) {
-                    return true;
-                }
-            }
-        }
-    }
-
-    if (kind == 3) {
-        static constexpr const wchar_t* const kZlsGs[] = {
-            L"Code\\User\\globalStorage\\ziglang.vscode-zig\\zls_install",
-            L"VSCodium\\User\\globalStorage\\ziglang.vscode-zig\\zls_install",
-        };
-        for (const wchar_t* codeRel : kZlsGs) {
-            if (checkEnvLoc(L"APPDATA", codeRel)) return true;
-        }
-    }
-
-    if (kind == 5) {
-        if (const wchar_t* rustupHome = env.get(L"RUSTUP_HOME")) {
-            wchar_t tcDir[kCommandChars];
-            if (joinDirectory(tcDir, rustupHome, wcslen(rustupHome), L"toolchains") &&
-                searchSubdirsDepth(tcDir, L"bin", nullptr, binary, image, cmd, 1)) return true;
-        }
-        if (const wchar_t* userProfile = env.get(L"USERPROFILE")) {
-            wchar_t tcDir[kCommandChars];
-            if (joinDirectory(tcDir, userProfile, wcslen(userProfile), L".rustup\\toolchains") &&
-                searchSubdirsDepth(tcDir, L"bin", nullptr, binary, image, cmd, 1)) return true;
-        }
-        static constexpr const wchar_t* const kRaGs[] = {
-            L"Code\\User\\globalStorage\\rust-lang.rust-analyzer\\server",
-            L"VSCodium\\User\\globalStorage\\rust-lang.rust-analyzer\\server",
-        };
-        for (const wchar_t* codeRel : kRaGs) {
-            if (checkEnvLoc(L"APPDATA", codeRel)) return true;
-        }
-    }
-
-    if (kind == 7) {
-        if (const wchar_t* userProfile = env.get(L"USERPROFILE")) {
-            static constexpr const wchar_t* const kExtRoots[] = {
-                L".vscode\\extensions",
-                L".vscode-insiders\\extensions",
-            };
-            for (const wchar_t* extRel : kExtRoots) {
-                wchar_t extDir[kCommandChars];
-                if (joinDirectory(extDir, userProfile, wcslen(userProfile), extRel) &&
-                    searchSubdirsDepth(extDir, L"server\\bin", L"sumneko.lua-", binary, image, cmd, 1)) return true;
-            }
-        }
-    }
-
-    if (const wchar_t* local = env.get(L"LOCALAPPDATA")) {
-        wchar_t dir[kCommandChars];
-        if (joinDirectory(dir, local, wcslen(local), L"Microsoft\\WinGet\\Packages") &&
-            (searchSubdirsDepth(dir, L"", nullptr, binary, image, cmd, 1) ||
-             searchSubdirsDepth(dir, L"bin", nullptr, binary, image, cmd, 1))) return true;
-        if (joinDirectory(dir, local, wcslen(local), L"Sublime Text\\Package Storage") &&
-            (searchSubdirsDepth(dir, L"node_modules\\.bin", L"LSP-", binary, image, cmd, 2) ||
-             searchSubdirsDepth(dir, L"bin", L"LSP-", binary, image, cmd, 1))) return true;
-        if (joinDirectory(dir, local, wcslen(local), L"Zed\\languages") &&
-            searchSubdirsDepth(dir, L"", nullptr, binary, image, cmd, 2)) return true;
     }
     return false;
 }
