@@ -226,6 +226,18 @@ pub const PaneTree = struct {
         try collectIn(self.root, gpa, out);
     }
 
+    pub fn countKind(self: *const PaneTree, kind: PaneKind) usize {
+        return countKindIn(self.root, kind);
+    }
+
+    fn countKindIn(node_opt: ?*const SplitNode, kind: PaneKind) usize {
+        const node = node_opt orelse return 0;
+        return switch (node.kind) {
+            .leaf => |leaf| @intFromBool(leaf.kind == kind),
+            .branch => |b| countKindIn(b.first, kind) + countKindIn(b.second, kind),
+        };
+    }
+
     fn collectIn(node_opt: ?*SplitNode, gpa: std.mem.Allocator, out: *std.ArrayList(*PaneSlot)) !void {
         const node = node_opt orelse return;
         switch (node.kind) {
@@ -568,4 +580,26 @@ test "editor layout rejects malformed trees, out-of-range ratios, and invalid fo
     var fallback = try PaneTree.initEditorLayout(gpa, .{}, 9);
     defer fallback.deinit(gpa);
     try std.testing.expectEqual(@as(?u32, 9), fallback.focusedLeaf().?.active_doc_id);
+}
+
+test "pane tree counts leaves by kind" {
+    const gpa = std.testing.allocator;
+    var tree = try PaneTree.initEditor(gpa, 1);
+    defer tree.deinit(gpa);
+
+    try std.testing.expectEqual(@as(usize, 1), tree.countKind(.editor));
+    try std.testing.expectEqual(@as(usize, 0), tree.countKind(.terminal));
+
+    const term_pane = try tree.splitPane(gpa, 1, .vertical, 0.7, .terminal, null, 1);
+    try std.testing.expectEqual(@as(usize, 1), tree.countKind(.editor));
+    try std.testing.expectEqual(@as(usize, 1), tree.countKind(.terminal));
+
+    const second_editor = try tree.splitPane(gpa, 1, .horizontal, 0.5, .editor, 2, null);
+    try std.testing.expectEqual(@as(usize, 2), tree.countKind(.editor));
+    try std.testing.expectEqual(@as(usize, 1), tree.countKind(.terminal));
+
+    try std.testing.expect(tree.closePane(gpa, second_editor));
+    try std.testing.expect(tree.closePane(gpa, term_pane));
+    try std.testing.expectEqual(@as(usize, 1), tree.countKind(.editor));
+    try std.testing.expectEqual(@as(usize, 0), tree.countKind(.terminal));
 }

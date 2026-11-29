@@ -181,8 +181,7 @@ pub fn docForLeaf(app: *const App, leaf: *const PaneSlot) ?*Document {
 }
 
 pub fn editorViewportRect(app: *const App, pane: *const PaneSlot) Rect {
-    const m = app.settings.metrics();
-    const header_h: f32 = if (multiplePanesVisible(app)) m.pane_header_height else 0;
+    const header_h = editorHeaderHeight(app);
     return .{
         .x = pane.bounds.x,
         .y = pane.bounds.y + header_h,
@@ -423,6 +422,15 @@ pub fn multiplePanesVisible(app: *const App) bool {
     if (app.panes.zoomed_pane_id != null) return false;
     if (app.panes.root) |r| return r.kind == .branch;
     return false;
+}
+
+pub fn multipleEditorPanesVisible(app: *const App) bool {
+    if (app.panes.zoomed_pane_id != null) return false;
+    return app.panes.countKind(.editor) > 1;
+}
+
+pub fn editorHeaderHeight(app: *const App) f32 {
+    return if (multipleEditorPanesVisible(app)) app.settings.metrics().pane_header_height else 0;
 }
 
 pub fn dismissTabPath(app: *App) void {

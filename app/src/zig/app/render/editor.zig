@@ -17,7 +17,7 @@ pub fn render(
     app: *App,
     pane: *const PaneSlot,
     focused: bool,
-    multi: bool,
+    show_header: bool,
     cp: theme.ChromePalette,
     sp: theme.SyntaxPalette,
     m: settings_mod.UiMetrics,
@@ -27,8 +27,8 @@ pub fn render(
     platform.drawRoundedRect(b.x, b.y, b.width, b.height, pane_rad, 0, cp.pane_bg, 255);
 
     const doc = (if (pane.active_doc_id) |id| app.findDoc(id) else null) orelse app.activeEditorDoc() orelse return;
-    const header_h: f32 = if (multi) m.pane_header_height else 0;
-    if (multi) {
+    const header_h: f32 = if (show_header) m.pane_header_height else 0;
+    if (show_header) {
         if (pane_rad > 0) {
             platform.pushClip(b.x, b.y, b.width, header_h);
             platform.drawRoundedRect(b.x, b.y, b.width, header_h + pane_rad, pane_rad, 0, cp.pane_header_bg, 255);

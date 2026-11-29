@@ -41,6 +41,7 @@ pub fn render(app: *App) void {
     app.panes.collectLeaves(app.gpa, &app.render_leaves) catch return;
 
     const multi = ui_layout.multiplePanesVisible(app);
+    const show_editor_header = ui_layout.multipleEditorPanesVisible(app);
     var focused_vp: ?Rect = null;
     for (app.render_leaves.items) |leaf| {
         if (app.panes.zoomed_pane_id) |zid| {
@@ -53,7 +54,7 @@ pub fn render(app: *App) void {
                 app.session_editor_focus = leaf.id;
                 focused_vp = ui_layout.editorViewportRect(app, leaf);
             }
-            render_editor.render(app, leaf, focused, multi, cp, sp, m);
+            render_editor.render(app, leaf, focused, show_editor_header, cp, sp, m);
         } else {
             render_terminal.render(app, leaf, focused, multi, cp, m);
         }
