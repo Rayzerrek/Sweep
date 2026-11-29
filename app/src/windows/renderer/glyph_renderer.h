@@ -12,7 +12,7 @@ public:
     static constexpr UINT atlasSize = 2048;
     static constexpr UINT frameCount = 2;
 
-    HRESULT initialize(ID3D12Device* device, ID2D1Factory* d2dFactory, IDWriteFactory* dwriteFactory, const GlyphRenderer* sharedPipeline = nullptr);
+    HRESULT initialize(ID3D12Device* device, ID2D1Factory* d2dFactory, IDWriteFactory* dwriteFactory);
     void shutdown();
 
     HRESULT beginFrame(UINT index);
@@ -109,7 +109,7 @@ private:
 
     HRESULT initTextRendering(IDWriteFactory* dwriteFactory);
     HRESULT createPipelineState();
-    HRESULT createPipeline(const GlyphRenderer* sharedPipeline);
+    HRESULT createPipeline();
     HRESULT allocateUpload(UINT bytes, UINT alignment, UINT& page, UINT& offset);
     HRESULT appendQuad(const Quad& quad);
     void flushQuads();

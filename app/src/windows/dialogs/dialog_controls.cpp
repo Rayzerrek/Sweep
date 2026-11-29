@@ -178,7 +178,7 @@ static float approach(float value, float target, float dt, float timeConstant, f
 }
 
 static void ensureListItemVisible(HWND list, int index) {
-    if (index < 0 || static_cast<size_t>(index) >= state.visibleCount) return;
+    if (index < 0 || static_cast<size_t>(index) >= state.itemCount) return;
     float vw = 0.0f, vh = 0.0f;
     listViewportDip(list, vw, vh);
     if (vh <= 0.0f) return;
@@ -199,14 +199,14 @@ static void ensureListItemVisible(HWND list, int index) {
 }
 
 static int listItemAtDip(HWND list, float xDip, float yDip) {
-    if (xDip < 0.0f || yDip < 0.0f || state.visibleCount == 0) return -1;
+    if (xDip < 0.0f || yDip < 0.0f || state.itemCount == 0) return -1;
     float vw = 0.0f, vh = 0.0f;
     listViewportDip(list, vw, vh);
     if (xDip >= vw || yDip >= vh) return -1;
     const ListScrollMetrics m = computeListScrollMetrics(vw, vh, state.listScrollY, state.listScrollHoverT);
     if (m.scrollable && xDip >= m.hitX) return -1;
     const int idx = listRowAtPixel(px(yDip) + px(state.listScrollY));
-    if (idx < 0 || static_cast<size_t>(idx) >= state.visibleCount) return -1;
+    if (idx < 0 || static_cast<size_t>(idx) >= state.itemCount) return -1;
     return idx;
 }
 
@@ -473,14 +473,6 @@ static HWND makeButton(int id, const wchar_t* text) {
     return withSubclass(h, buttonSubclassProc);
 }
 
-static HWND makeSettingsCheckBox(const SettingsCheckBox& check) {
-    HWND h = CreateWindowExW(0, L"BUTTON", check.label,
-                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                             0, 0, 10, 10, state.window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(check.id)),
-                             GetModuleHandleW(nullptr), nullptr);
-    return withSubclass(h, buttonSubclassProc);
-}
-
 static HWND makeLabel(int id, const wchar_t* text) {
     HWND h = CreateWindowExW(0, L"STATIC", text ? text : L"", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
                              0, 0, 10, 10, state.window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
@@ -567,7 +559,7 @@ bool createDialogControls() {
 
         swprintf(numBuf, ARRAYSIZE(numBuf), L"%u", state.settings.tab_size);
         complete = complete && makeEdit(idSetTabSize, numBuf, L"2", true);
-        for (const auto& check : settingsCheckBoxes) complete = complete && makeSettingsCheckBox(check);
+        for (const auto& check : settingsCheckBoxes) complete = complete && makeButton(check.id, check.label);
 
         swprintf(numBuf, ARRAYSIZE(numBuf), L"%u", state.settings.terminal_font_size);
         complete = complete && makeEdit(idSetTermFontSize, numBuf, L"13", true) &&
@@ -750,14 +742,14 @@ void populateDialogList(uint32_t selectedVal) {
     HWND list = GetDlgItem(state.window, idList);
     if (!list) return;
     int selIdx = 0;
-    for (size_t i = 0; i < state.visibleCount; ++i) {
-        const auto& item = state.items[state.visibleIndices[i]];
+    for (size_t i = 0; i < state.itemCount; ++i) {
+        const auto& item = state.items[i];
         if (item.value == selectedVal) {
             selIdx = static_cast<int>(i);
             break;
         }
     }
-    state.selectedListIndex = state.visibleCount > 0 ? selIdx : -1;
+    state.selectedListIndex = state.itemCount > 0 ? selIdx : -1;
     state.hoveredListIndex = -1;
     state.pressedListIndex = -1;
     state.listScrollY = 0.0f;
@@ -765,7 +757,7 @@ void populateDialogList(uint32_t selectedVal) {
     if (state.selectedListIndex >= 0) {
         ensureListItemVisible(list, state.selectedListIndex);
     }
-    ShowWindow(list, state.visibleCount ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(list, state.itemCount ? SW_SHOWNA : SW_HIDE);
     RECT rows = {};
     GetWindowRect(list, &rows);
     MapWindowPoints(nullptr, state.window, reinterpret_cast<POINT*>(&rows), 2);
@@ -775,7 +767,7 @@ void populateDialogList(uint32_t selectedVal) {
 
 bool navigateListFromEdit(HWND list, WPARAM key) {
     if (key != VK_UP && key != VK_DOWN && key != VK_PRIOR && key != VK_NEXT) return false;
-    const int count = static_cast<int>(state.visibleCount);
+    const int count = static_cast<int>(state.itemCount);
     if (count <= 0) return true;
     int sel = state.selectedListIndex;
     if (sel < 0 || sel >= count) sel = 0;

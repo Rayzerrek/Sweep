@@ -115,8 +115,6 @@ struct DialogState {
 
     ItemData items[maxItems] = {};
     size_t itemCount = 0;
-    size_t visibleIndices[maxItems] = {};
-    size_t visibleCount = 0;
 
     int settingsPage = 0; // 0=Editor, 1=Terminal
     int themeSelectionOnOpen = -1;

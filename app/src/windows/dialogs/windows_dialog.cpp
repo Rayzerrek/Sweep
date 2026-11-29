@@ -49,13 +49,11 @@ static bool isBlockingModal() {
 
 static void copyItemList(const SweepDialogItem* inItems, size_t count) {
     state.itemCount = count < maxItems ? count : maxItems;
-    state.visibleCount = 0;
     for (size_t i = 0; i < state.itemCount; ++i) {
         ItemData& dst = state.items[i];
         dst.value = inItems[i].value;
         decodeUtf8(inItems[i].label, dst.label, ARRAYSIZE(dst.label));
         decodeUtf8(inItems[i].detail, dst.detail, ARRAYSIZE(dst.detail));
-        state.visibleIndices[state.visibleCount++] = i;
     }
 }
 
@@ -265,9 +263,9 @@ void acceptCurrentDialog() {
     }
     if (GetDlgItem(state.window, idList)) {
         int sel = state.selectedListIndex;
-        if (sel < 0 && state.visibleCount > 0) sel = 0;
-        if (sel >= 0 && static_cast<size_t>(sel) < state.visibleCount) {
-            const uint32_t val = state.items[state.visibleIndices[sel]].value;
+        if (sel < 0 && state.itemCount > 0) sel = 0;
+        if (sel >= 0 && static_cast<size_t>(sel) < state.itemCount) {
+            const uint32_t val = state.items[sel].value;
             wchar_t q[512] = {};
             if (HWND qh = GetDlgItem(state.window, idQuery)) GetWindowTextW(qh, q, ARRAYSIZE(q));
             closeDialogWindow(true);
@@ -558,47 +556,36 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     InvalidateRect(reinterpret_cast<HWND>(lp), nullptr, FALSE);
                     break;
                 }
-            } else if (id == idSetTheme) {
+            } else if (id == idSetTheme || id == idSetFontFamily) {
                 const HWND combo = reinterpret_cast<HWND>(lp);
+                int& savedSel = (id == idSetTheme) ? state.themeSelectionOnOpen : state.fontSelectionOnOpen;
                 const int selection = static_cast<int>(SendMessageW(combo, CB_GETCURSEL, 0, 0));
                 if (code == CBN_DROPDOWN) {
-                    state.themeSelectionOnOpen = selection;
+                    savedSel = selection;
                     InvalidateRect(combo, nullptr, FALSE);
-                } else if (code == CBN_SELENDCANCEL && state.themeSelectionOnOpen >= 0) {
-                    SendMessageW(combo, CB_SETCURSEL, state.themeSelectionOnOpen, 0);
+                } else if (code == CBN_SELENDCANCEL && savedSel >= 0) {
+                    SendMessageW(combo, CB_SETCURSEL, savedSel, 0);
                 } else if (code == CBN_CLOSEUP) {
-                    state.themeSelectionOnOpen = -1;
+                    savedSel = -1;
                     InvalidateRect(combo, nullptr, FALSE);
                 } else if (selection >= 0 && (code == CBN_SELENDOK ||
                            (code == CBN_SELCHANGE && !SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0)))) {
-                    const uint32_t wantMode = (selection == 0) ? 2u : (selection == 1 ? 0u : 1u);
-                    if (state.settings.theme_mode != wantMode) {
-                        state.settings.theme_mode = wantMode;
-                        changed = true;
-                    }
-                    InvalidateRect(combo, nullptr, FALSE);
-                }
-            } else if (id == idSetFontFamily) {
-                const HWND combo = reinterpret_cast<HWND>(lp);
-                const int selection = static_cast<int>(SendMessageW(combo, CB_GETCURSEL, 0, 0));
-                if (code == CBN_DROPDOWN) {
-                    state.fontSelectionOnOpen = selection;
-                    InvalidateRect(combo, nullptr, FALSE);
-                } else if (code == CBN_SELENDCANCEL && state.fontSelectionOnOpen >= 0) {
-                    SendMessageW(combo, CB_SETCURSEL, state.fontSelectionOnOpen, 0);
-                } else if (code == CBN_CLOSEUP) {
-                    state.fontSelectionOnOpen = -1;
-                    InvalidateRect(combo, nullptr, FALSE);
-                } else if (selection >= 0 && (code == CBN_SELENDOK ||
-                           (code == CBN_SELCHANGE && !SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0)))) {
-                    wchar_t name[128] = {};
-                    if (SendMessageW(combo, CB_GETLBTEXT, selection, reinterpret_cast<LPARAM>(name)) != CB_ERR) {
-                        uint8_t family[sizeof(state.settings.font_family)] = {};
-                        encodeUtf8(name, family, sizeof(family), nullptr);
-                        if (strcmp(reinterpret_cast<const char*>(state.settings.font_family),
-                                   reinterpret_cast<const char*>(family)) != 0) {
-                            memcpy(state.settings.font_family, family, sizeof(family));
+                    if (id == idSetTheme) {
+                        const uint32_t wantMode = (selection == 0) ? 2u : (selection == 1 ? 0u : 1u);
+                        if (state.settings.theme_mode != wantMode) {
+                            state.settings.theme_mode = wantMode;
                             changed = true;
+                        }
+                    } else {
+                        wchar_t name[128] = {};
+                        if (SendMessageW(combo, CB_GETLBTEXT, selection, reinterpret_cast<LPARAM>(name)) != CB_ERR) {
+                            uint8_t family[sizeof(state.settings.font_family)] = {};
+                            encodeUtf8(name, family, sizeof(family), nullptr);
+                            if (strcmp(reinterpret_cast<const char*>(state.settings.font_family),
+                                       reinterpret_cast<const char*>(family)) != 0) {
+                                memcpy(state.settings.font_family, family, sizeof(family));
+                                changed = true;
+                            }
                         }
                     }
                     InvalidateRect(combo, nullptr, FALSE);

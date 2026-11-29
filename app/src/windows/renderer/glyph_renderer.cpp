@@ -58,7 +58,7 @@ HRESULT GlyphRenderer::initTextRendering(IDWriteFactory* factory) {
     return S_OK;
 }
 
-HRESULT GlyphRenderer::initialize(ID3D12Device* device, ID2D1Factory* d2dFactory, IDWriteFactory* dwriteFactory, const GlyphRenderer* sharedPipeline) {
+HRESULT GlyphRenderer::initialize(ID3D12Device* device, ID2D1Factory* d2dFactory, IDWriteFactory* dwriteFactory) {
     if (!device || !d2dFactory || !dwriteFactory || deviceOwner) return E_INVALIDARG;
     HRESULT hr = device->QueryInterface(IID_PPV_ARGS(&deviceOwner));
     if (FAILED(hr)) return hr;
@@ -77,7 +77,7 @@ HRESULT GlyphRenderer::initialize(ID3D12Device* device, ID2D1Factory* d2dFactory
     if (FAILED(hr)) return hr;
     hr = rasterTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &rasterBrush);
     if (FAILED(hr)) return hr;
-    return createPipeline(sharedPipeline);
+    return createPipeline();
 }
 
 HRESULT GlyphRenderer::createPipelineState() {
@@ -155,14 +155,8 @@ HRESULT GlyphRenderer::createPipelineState() {
     return deviceOwner->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline));
 }
 
-HRESULT GlyphRenderer::createPipeline(const GlyphRenderer* sharedPipeline) {
-    HRESULT hr = S_OK;
-    if (sharedPipeline) {
-        hr = sharedPipeline->root.As(root);
-        if (SUCCEEDED(hr)) hr = sharedPipeline->pipeline.As(pipeline);
-    } else {
-        hr = createPipelineState();
-    }
+HRESULT GlyphRenderer::createPipeline() {
+    HRESULT hr = createPipelineState();
     if (FAILED(hr)) return hr;
 
     D3D12_DESCRIPTOR_HEAP_DESC heap = {};
