@@ -15,7 +15,6 @@ pub fn render(
     app: *App,
     pane: *const PaneSlot,
     focused: bool,
-    _: bool,
     cp: theme.ChromePalette,
     m: settings_mod.UiMetrics,
 ) void {
@@ -102,16 +101,12 @@ pub fn render(
                 var run_end = c_idx;
                 while (run_end < row_cells.len) {
                     const rc = &row_cells[run_end];
-                    if (rc.wide != 0 or rc.fg != cell.fg or rc.bold != cell.bold or rc.italic != cell.italic or
-                        rc.underline != cell.underline or rc.hyperlink != cell.hyperlink) break;
+                    if (rc.wide != 0 or !sameRunStyle(rc, cell)) break;
                     if (rc.text_len == 0) {
                         if (run_end + 1 < row_cells.len) {
                             const nxt = &row_cells[run_end + 1];
                             const nxt_txt = if (nxt.text_len > 0) term.cellText(nxt) else "";
-                            if (nxt.wide == 0 and nxt_txt.len == 1 and nxt_txt[0] < 0x80 and
-                                nxt.hyperlink == cell.hyperlink and
-                                nxt.fg == cell.fg and nxt.bold == cell.bold and nxt.italic == cell.italic and nxt.underline == cell.underline)
-                            {
+                            if (nxt.wide == 0 and nxt_txt.len == 1 and nxt_txt[0] < 0x80 and sameRunStyle(nxt, cell)) {
                                 app.line_buf.appendAssumeCapacity(' ');
                                 run_end += 1;
                                 continue;
@@ -158,6 +153,11 @@ pub fn render(
             platform.drawRect(cx, cy + 1, 2.0, app.term_cell_h - 2, cp.accent, 255);
         }
     }
+}
+
+inline fn sameRunStyle(a: anytype, b: anytype) bool {
+    return a.fg == b.fg and a.bold == b.bold and a.italic == b.italic and
+        a.underline == b.underline and a.hyperlink == b.hyperlink;
 }
 
 fn drawTerminalButton(app: *const App, pane_id: u32, button: TerminalButton, r: Rect, cp: theme.ChromePalette) void {

@@ -56,7 +56,7 @@ pub fn render(app: *App) void {
             }
             render_editor.render(app, leaf, focused, show_editor_header, cp, sp, m);
         } else {
-            render_terminal.render(app, leaf, focused, multi, cp, m);
+            render_terminal.render(app, leaf, focused, cp, m);
         }
         const pane_rad: f32 = if (m.pane_gap > 1) 6 else 0;
         if (multi and !focused and app.settings.inactive_pane_dim) {
