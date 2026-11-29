@@ -1,10 +1,10 @@
 const std = @import("std");
 const syntax = @import("../editor/syntax.zig");
 
-pub const Choice = enum {
-    auto,
-    dark,
-    light,
+pub const Choice = enum(u8) {
+    dark = 0,
+    light = 1,
+    auto = 2,
 
     pub fn resolvesDark(self: Choice, system_is_dark: bool) bool {
         return switch (self) {

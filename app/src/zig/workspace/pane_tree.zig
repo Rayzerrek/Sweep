@@ -203,18 +203,8 @@ pub const PaneTree = struct {
     }
 
     pub fn findLeaf(self: *const PaneTree, pane_id: u32) ?*PaneSlot {
-        return findLeafIn(self.root, pane_id);
-    }
-
-    fn findLeafIn(node_opt: ?*SplitNode, pane_id: u32) ?*PaneSlot {
-        const node = node_opt orelse return null;
-        switch (node.kind) {
-            .leaf => |*leaf| return if (leaf.id == pane_id) leaf else null,
-            .branch => |b| {
-                if (findLeafIn(b.first, pane_id)) |found| return found;
-                return findLeafIn(b.second, pane_id);
-            },
-        }
+        const node = findNodeWithLeaf(self.root, pane_id) orelse return null;
+        return &node.kind.leaf;
     }
 
     pub fn focusedLeaf(self: *const PaneTree) ?*PaneSlot {
@@ -224,6 +214,18 @@ pub const PaneTree = struct {
     pub fn collectLeaves(self: *const PaneTree, gpa: std.mem.Allocator, out: *std.ArrayList(*PaneSlot)) !void {
         out.clearRetainingCapacity();
         try collectIn(self.root, gpa, out);
+    }
+
+    pub fn countKind(self: *const PaneTree, kind: PaneKind) usize {
+        return countKindIn(self.root, kind);
+    }
+
+    fn countKindIn(node_opt: ?*const SplitNode, kind: PaneKind) usize {
+        const node = node_opt orelse return 0;
+        return switch (node.kind) {
+            .leaf => |leaf| @intFromBool(leaf.kind == kind),
+            .branch => |b| countKindIn(b.first, kind) + countKindIn(b.second, kind),
+        };
     }
 
     fn collectIn(node_opt: ?*SplitNode, gpa: std.mem.Allocator, out: *std.ArrayList(*PaneSlot)) !void {
@@ -568,4 +570,26 @@ test "editor layout rejects malformed trees, out-of-range ratios, and invalid fo
     var fallback = try PaneTree.initEditorLayout(gpa, .{}, 9);
     defer fallback.deinit(gpa);
     try std.testing.expectEqual(@as(?u32, 9), fallback.focusedLeaf().?.active_doc_id);
+}
+
+test "pane tree counts leaves by kind" {
+    const gpa = std.testing.allocator;
+    var tree = try PaneTree.initEditor(gpa, 1);
+    defer tree.deinit(gpa);
+
+    try std.testing.expectEqual(@as(usize, 1), tree.countKind(.editor));
+    try std.testing.expectEqual(@as(usize, 0), tree.countKind(.terminal));
+
+    const term_pane = try tree.splitPane(gpa, 1, .vertical, 0.7, .terminal, null, 1);
+    try std.testing.expectEqual(@as(usize, 1), tree.countKind(.editor));
+    try std.testing.expectEqual(@as(usize, 1), tree.countKind(.terminal));
+
+    const second_editor = try tree.splitPane(gpa, 1, .horizontal, 0.5, .editor, 2, null);
+    try std.testing.expectEqual(@as(usize, 2), tree.countKind(.editor));
+    try std.testing.expectEqual(@as(usize, 1), tree.countKind(.terminal));
+
+    try std.testing.expect(tree.closePane(gpa, second_editor));
+    try std.testing.expect(tree.closePane(gpa, term_pane));
+    try std.testing.expectEqual(@as(usize, 1), tree.countKind(.editor));
+    try std.testing.expectEqual(@as(usize, 0), tree.countKind(.terminal));
 }

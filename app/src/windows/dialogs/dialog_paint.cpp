@@ -146,7 +146,7 @@ void paintDialogBackground(HDC dc, RECT client) {
 
     if (isPickerDialog()) {
         drawEditFrame(dc, idQuery);
-        if (state.visibleCount == 0) {
+        if (state.itemCount == 0) {
             RECT emptyRc = { px(20), px(64), client.right - px(20), px(110) };
             HGDIOBJ old = SelectObject(dc, state.font);
             SetTextColor(dc, muted);
@@ -255,7 +255,7 @@ void paintDialogBackground(HDC dc, RECT client) {
         return;
     }
 
-    if (state.kind == SWEEP_DIALOG_CONFIRM_CLOSE) {
+    if (isConfirmationDialog()) {
         RECT titleRc = { px(24), px(20), client.right - px(24), px(50) };
         HGDIOBJ old = SelectObject(dc, state.headingFont);
         SetTextColor(dc, ink);
@@ -269,8 +269,8 @@ void paintDialogBackground(HDC dc, RECT client) {
 }
 
 static void drawListItemRow(HDC dc, int idx, const RECT& itemRect) {
-    if (idx < 0 || static_cast<size_t>(idx) >= state.visibleCount) return;
-    const ItemData& item = state.items[state.visibleIndices[idx]];
+    if (idx < 0 || static_cast<size_t>(idx) >= state.itemCount) return;
+    const ItemData& item = state.items[idx];
     const bool selected = (idx == state.selectedListIndex);
     const bool hovered = (!selected && idx == state.hoveredListIndex);
 
@@ -320,7 +320,7 @@ ListScrollMetrics computeListScrollMetrics(float viewportW, float viewportH, flo
     constexpr float topPad = 4.0f;
     constexpr float bottomPad = 4.0f;
 
-    const float contentLen = static_cast<float>(state.visibleCount) * listRowHeightDip;
+    const float contentLen = static_cast<float>(state.itemCount) * listRowHeightDip;
     const float maxScroll = fmaxf(contentLen - viewportH, 0.0f);
     const bool scrollable = contentLen > viewportH + 1.0f && viewportH > 48.0f;
     const float trackX = viewportW - trackThickness - 1.0f;
@@ -420,12 +420,12 @@ void paintDialogList(HDC dc, HWND list) {
     const ListScrollMetrics m = computeListScrollMetrics(viewportW, viewportH, state.listScrollY, state.listScrollHoverT);
     const LONG rowRight = m.scrollable ? (rc.right - px(12.0f)) : rc.right;
 
-    if (state.visibleCount > 0) {
+    if (state.itemCount > 0) {
         // Round the translation once so rows keep their height at fractional DPI.
         const int scrollPx = px(state.listScrollY);
         const int first = listRowAtPixel(scrollPx);
         int last = listRowAtPixel(scrollPx + rc.bottom - 1);
-        const int maxIdx = static_cast<int>(state.visibleCount) - 1;
+        const int maxIdx = static_cast<int>(state.itemCount) - 1;
         if (last > maxIdx) last = maxIdx;
         for (int i = first; i <= last; ++i) {
             const int top = px(static_cast<float>(i) * listRowHeightDip) - scrollPx;

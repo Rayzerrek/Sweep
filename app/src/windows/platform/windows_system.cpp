@@ -592,6 +592,110 @@ extern "C" bool sweep_delete_path(const uint8_t* path_utf8, size_t path_len) {
     return deleteRecursiveFallback(wpath);
 }
 
+static void normalizeDirPath(wchar_t* path) {
+    for (wchar_t* p = path; *p; ++p) {
+        if (*p == L'/') *p = L'\\';
+    }
+    size_t len = wcslen(path);
+    while (len > 3 && path[len - 1] == L'\\') {
+        path[--len] = 0;
+    }
+}
+
+extern "C" bool sweep_restore_deleted_path(const uint8_t* path_utf8, size_t path_len) {
+    if (!path_utf8 || path_len == 0) return false;
+    wchar_t target[4096] = {};
+    if (!utf8ToWide(path_utf8, path_len, target, ARRAYSIZE(target))) return false;
+    normalizeDirPath(target);
+    if (GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES) return false;
+
+    const wchar_t* sep = wcsrchr(target, L'\\');
+    if (!sep || !sep[1]) return false;
+    wchar_t target_dir[4096] = {};
+    const size_t dir_len = (sep == target + 2 && target[1] == L':') ? 3 : static_cast<size_t>(sep - target);
+    if (dir_len >= ARRAYSIZE(target_dir)) return false;
+    wmemcpy(target_dir, target, dir_len);
+    target_dir[dir_len] = 0;
+    const wchar_t* target_name = sep + 1;
+
+    PIDLIST_ABSOLUTE bin_pidl = nullptr;
+    if (FAILED(SHGetFolderLocation(nullptr, CSIDL_BITBUCKET, nullptr, 0, &bin_pidl)) || !bin_pidl) return false;
+    SweepComPtr<IShellFolder> desktop;
+    SweepComPtr<IShellFolder> bin;
+    const bool bound = SUCCEEDED(SHGetDesktopFolder(&desktop)) && desktop &&
+        SUCCEEDED(desktop->BindToObject(bin_pidl, nullptr, IID_PPV_ARGS(&bin))) && bin;
+    ILFree(bin_pidl);
+    if (!bound) return false;
+
+    SweepComPtr<IEnumIDList> enumerator;
+    if (FAILED(bin->EnumObjects(nullptr, SHCONTF_FOLDERS | SHCONTF_NONFOLDERS | SHCONTF_INCLUDEHIDDEN, &enumerator)) || !enumerator) {
+        return false;
+    }
+
+    // System.FileName preserves the original extension even when Explorer hides it.
+    static constexpr PROPERTYKEY kPropFileName = {
+        { 0x41CF5AE0, 0xF75A, 0x4806, { 0xBD, 0x87, 0x59, 0xC7, 0xD9, 0x24, 0x8E, 0xB9 } }, 100
+    };
+    // PSGUID_DISPLACED {9B174B33-40FF-11D2-A27E-00C04FC30871}: pid 2 = original dir, pid 3 = deletion time.
+    static constexpr PROPERTYKEY kPropOrigLoc = {
+        { 0x9B174B33, 0x40FF, 0x11D2, { 0xA2, 0x7E, 0x00, 0xC0, 0x4F, 0xC3, 0x08, 0x71 } }, 2
+    };
+    static constexpr PROPERTYKEY kPropDateDeleted = {
+        { 0x9B174B33, 0x40FF, 0x11D2, { 0xA2, 0x7E, 0x00, 0xC0, 0x4F, 0xC3, 0x08, 0x71 } }, 3
+    };
+
+    PITEMID_CHILD best_pidl = nullptr;
+    uint64_t best_time = 0;
+    PITEMID_CHILD item_pidl = nullptr;
+    ULONG fetched = 0;
+    while (enumerator->Next(1, &item_pidl, &fetched) == S_OK && fetched == 1 && item_pidl) {
+        bool matched = false;
+        uint64_t del_time = 0;
+        SweepComPtr<IShellItem2> item;
+        if (SUCCEEDED(SHCreateItemWithParent(nullptr, bin.Get(), item_pidl, IID_PPV_ARGS(&item))) && item) {
+            PWSTR item_name = nullptr;
+            const bool same_name = SUCCEEDED(item->GetString(kPropFileName, &item_name)) &&
+                item_name && _wcsicmp(item_name, target_name) == 0;
+            CoTaskMemFree(item_name);
+            if (same_name) {
+                PWSTR orig_dir = nullptr;
+                if (SUCCEEDED(item->GetString(kPropOrigLoc, &orig_dir)) && orig_dir) {
+                    normalizeDirPath(orig_dir);
+                    matched = _wcsicmp(orig_dir, target_dir) == 0;
+                }
+                CoTaskMemFree(orig_dir);
+                FILETIME ft = {};
+                if (matched && SUCCEEDED(item->GetFileTime(kPropDateDeleted, &ft))) {
+                    del_time = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+                }
+            }
+        }
+        if (matched && (!best_pidl || del_time >= best_time)) {
+            if (best_pidl) ILFree(best_pidl);
+            best_pidl = item_pidl;
+            best_time = del_time;
+        } else {
+            ILFree(item_pidl);
+        }
+    }
+
+    if (!best_pidl) return false;
+    PCUITEMID_CHILD child = best_pidl;
+    SweepComPtr<IContextMenu> cm;
+    bool restored = false;
+    if (SUCCEEDED(bin->GetUIObjectOf(sweep_native_window(), 1, &child, IID_IContextMenu, nullptr, reinterpret_cast<void**>(&cm))) && cm) {
+        CMINVOKECOMMANDINFO ici = {};
+        ici.cbSize = sizeof(ici);
+        ici.fMask = CMIC_MASK_FLAG_NO_UI;
+        ici.hwnd = sweep_native_window();
+        ici.lpVerb = "undelete";
+        ici.nShow = SW_HIDE;
+        restored = SUCCEEDED(cm->InvokeCommand(&ici)) && GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES;
+    }
+    ILFree(best_pidl);
+    return restored;
+}
+
 extern "C" bool sweep_reveal_in_explorer(const uint8_t* path_utf8, size_t path_len) {
     if (!path_utf8 || path_len == 0) return false;
     wchar_t wpath[4096] = {};
@@ -743,49 +847,21 @@ extern "C" bool sweep_get_arg(size_t index, uint8_t* out_utf8, size_t cap, size_
     return wideToUtf8(gCachedArgv[index], out_utf8, cap, out_len);
 }
 
-extern "C" bool sweep_open_file_dialog(uint8_t* out_utf8, size_t capacity, size_t* out_len) {
+static bool runFileDialog(
+    REFCLSID clsid,
+    DWORD extraFlags,
+    const uint8_t* default_name,
+    size_t default_len,
+    uint8_t* out_utf8,
+    size_t capacity,
+    size_t* out_len
+) {
     if (!out_utf8 || !out_len) return false;
-    SweepComPtr<IFileOpenDialog> dlg;
-    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return false;
+    SweepComPtr<IFileDialog> dlg;
+    if (FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return false;
     DWORD opts = 0;
     dlg->GetOptions(&opts);
-    dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
-    if (HWND owner = sweep_native_window()) SendMessageW(owner, WM_CANCELMODE, 0, 0);
-    if (FAILED(dlg->Show(sweep_native_window()))) return false;
-    SweepComPtr<IShellItem> item;
-    if (FAILED(dlg->GetResult(&item))) return false;
-    PWSTR path = nullptr;
-    if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) || !path) return false;
-    bool ok = wideToUtf8(path, out_utf8, capacity, out_len);
-    CoTaskMemFree(path);
-    return ok;
-}
-
-extern "C" bool sweep_open_folder_dialog(uint8_t* out_utf8, size_t capacity, size_t* out_len) {
-    if (!out_utf8 || !out_len) return false;
-    SweepComPtr<IFileOpenDialog> dlg;
-    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return false;
-    DWORD opts = 0;
-    dlg->GetOptions(&opts);
-    dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST);
-    if (HWND owner = sweep_native_window()) SendMessageW(owner, WM_CANCELMODE, 0, 0);
-    if (FAILED(dlg->Show(sweep_native_window()))) return false;
-    SweepComPtr<IShellItem> item;
-    if (FAILED(dlg->GetResult(&item))) return false;
-    PWSTR path = nullptr;
-    if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) || !path) return false;
-    bool ok = wideToUtf8(path, out_utf8, capacity, out_len);
-    CoTaskMemFree(path);
-    return ok;
-}
-
-extern "C" bool sweep_save_file_dialog(const uint8_t* default_name, size_t default_len, uint8_t* out_utf8, size_t capacity, size_t* out_len) {
-    if (!out_utf8 || !out_len) return false;
-    SweepComPtr<IFileSaveDialog> dlg;
-    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return false;
-    DWORD opts = 0;
-    dlg->GetOptions(&opts);
-    dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT);
+    dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | extraFlags);
     if (default_name && default_len > 0) {
         wchar_t wdef[512];
         if (utf8ToWide(default_name, default_len, wdef, ARRAYSIZE(wdef))) {
@@ -801,6 +877,18 @@ extern "C" bool sweep_save_file_dialog(const uint8_t* default_name, size_t defau
     bool ok = wideToUtf8(path, out_utf8, capacity, out_len);
     CoTaskMemFree(path);
     return ok;
+}
+
+extern "C" bool sweep_open_file_dialog(uint8_t* out_utf8, size_t capacity, size_t* out_len) {
+    return runFileDialog(CLSID_FileOpenDialog, FOS_FILEMUSTEXIST, nullptr, 0, out_utf8, capacity, out_len);
+}
+
+extern "C" bool sweep_open_folder_dialog(uint8_t* out_utf8, size_t capacity, size_t* out_len) {
+    return runFileDialog(CLSID_FileOpenDialog, FOS_PICKFOLDERS | FOS_PATHMUSTEXIST, nullptr, 0, out_utf8, capacity, out_len);
+}
+
+extern "C" bool sweep_save_file_dialog(const uint8_t* default_name, size_t default_len, uint8_t* out_utf8, size_t capacity, size_t* out_len) {
+    return runFileDialog(CLSID_FileSaveDialog, FOS_OVERWRITEPROMPT, default_name, default_len, out_utf8, capacity, out_len);
 }
 
 extern "C" int sweep_theme_preference(void) {

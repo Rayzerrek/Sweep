@@ -41,21 +41,27 @@ pub const Catalog = struct {
     installed: u32,
     preferred: Profile,
 
-    pub fn load(custom_profiles: []const *const custom.Profile) Catalog {
+    fn readPreferred(custom_profiles: []const *const custom.Profile) Profile {
         comptime std.debug.assert(custom.max_name_bytes == c.SWEEP_SHELL_NAME_BYTES);
         var name: [custom.max_name_bytes]u8 = undefined;
         var len: usize = 0;
         const builtin = std.enums.fromInt(Builtin, c.sweep_shell_default(&name, &len)) orelse .auto;
-        var catalog: Catalog = .{ .installed = c.sweep_shell_profiles(), .preferred = .{ .builtin = .auto } };
         if (len != 0) {
             for (custom_profiles) |profile| {
-                if (std.mem.eql(u8, profile.name, name[0..len])) {
-                    catalog.preferred = .{ .custom = profile };
-                    break;
-                }
+                if (std.mem.eql(u8, profile.name, name[0..len])) return .{ .custom = profile };
             }
-        } else if (catalog.has(builtin)) {
-            catalog.preferred = .{ .builtin = builtin };
+            return .{ .builtin = .auto };
+        }
+        return .{ .builtin = builtin };
+    }
+
+    pub fn load(custom_profiles: []const *const custom.Profile) Catalog {
+        var catalog: Catalog = .{ .installed = c.sweep_shell_profiles(), .preferred = .{ .builtin = .auto } };
+        switch (readPreferred(custom_profiles)) {
+            .custom => |profile| catalog.preferred = .{ .custom = profile },
+            .builtin => |builtin| if (catalog.has(builtin)) {
+                catalog.preferred = .{ .builtin = builtin };
+            },
         }
         return catalog;
     }
@@ -64,28 +70,12 @@ pub const Catalog = struct {
         return self.installed & (@as(u32, 1) << @intCast(@backingInt(profile))) != 0;
     }
 
-    pub fn default(self: Catalog) ?Profile {
-        switch (self.preferred) {
-            .custom => return self.preferred,
-            .builtin => |builtin| if (builtin != .auto) return self.preferred,
-        }
-        for (builtins) |builtin| {
-            if (self.has(builtin)) return .{ .builtin = builtin };
-        }
-        return null;
-    }
-
     pub fn resolveDefault(custom_profiles: []const *const custom.Profile) ?Profile {
-        comptime std.debug.assert(custom.max_name_bytes == c.SWEEP_SHELL_NAME_BYTES);
-        var name: [custom.max_name_bytes]u8 = undefined;
-        var len: usize = 0;
-        const preferred = std.enums.fromInt(Builtin, c.sweep_shell_default(&name, &len)) orelse .auto;
-        if (len != 0) {
-            for (custom_profiles) |profile| {
-                if (std.mem.eql(u8, profile.name, name[0..len])) return .{ .custom = profile };
-            }
-        } else if (preferred != .auto and c.sweep_shell_available(@backingInt(preferred))) {
-            return .{ .builtin = preferred };
+        switch (readPreferred(custom_profiles)) {
+            .custom => |profile| return .{ .custom = profile },
+            .builtin => |preferred| if (preferred != .auto and c.sweep_shell_available(@backingInt(preferred))) {
+                return .{ .builtin = preferred };
+            },
         }
         for (builtins) |builtin| {
             if (builtin != .auto and c.sweep_shell_available(@backingInt(builtin))) return .{ .builtin = builtin };

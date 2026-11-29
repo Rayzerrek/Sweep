@@ -115,8 +115,6 @@ struct DialogState {
 
     ItemData items[maxItems] = {};
     size_t itemCount = 0;
-    size_t visibleIndices[maxItems] = {};
-    size_t visibleCount = 0;
 
     int settingsPage = 0; // 0=Editor, 1=Terminal
     int themeSelectionOnOpen = -1;
@@ -166,6 +164,10 @@ inline int settingsFooterTop(int height) {
 
 inline bool isPickerDialog() {
     return state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN;
+}
+
+inline bool isConfirmationDialog() {
+    return state.kind == SWEEP_DIALOG_CONFIRM_CLOSE || state.kind == SWEEP_DIALOG_CONFIRM_DELETE;
 }
 
 inline RECT pickerQueryFrame(LONG width) {

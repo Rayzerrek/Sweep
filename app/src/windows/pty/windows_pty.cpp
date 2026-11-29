@@ -294,13 +294,18 @@ static BOOL CALLBACK loadConpty(PINIT_ONCE, void*, void**) {
 }
 
 static SweepPty* sessions = nullptr;
-static SRWLOCK closingLock = SRWLOCK_INIT;
-static CONDITION_VARIABLE closingChanged = CONDITION_VARIABLE_INIT;
-static SweepPty* closingHead = nullptr;
-static SweepPty* closingTail = nullptr;
-static constexpr size_t maxReapers = 2;
-static size_t closingRunning = 0;
-static size_t closingCount = 0;
+static PTP_CLEANUP_GROUP closingGroup = nullptr;
+static TP_CALLBACK_ENVIRON closingEnv = {};
+static INIT_ONCE closingInit = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK initClosingGroup(PINIT_ONCE, void*, void**) {
+    closingGroup = CreateThreadpoolCleanupGroup();
+    if (closingGroup) {
+        InitializeThreadpoolEnvironment(&closingEnv);
+        SetThreadpoolCallbackCleanupGroup(&closingEnv, closingGroup, nullptr);
+    }
+    return TRUE;
+}
 
 static SweepPty* findSession(uint32_t token) {
     for (SweepPty* s = sessions; s; s = s->next) {
@@ -419,31 +424,8 @@ static void destroyDetachedPty(SweepPty* s) {
     free(s);
 }
 
-static void reapDetachedQueue() {
-    for (;;) {
-        AcquireSRWLockExclusive(&closingLock);
-        if (!closingHead) {
-            closingRunning--;
-            WakeAllConditionVariable(&closingChanged);
-            ReleaseSRWLockExclusive(&closingLock);
-            return;
-        }
-        SweepPty* s = closingHead;
-        closingHead = s->next;
-        if (!closingHead) closingTail = nullptr;
-        ReleaseSRWLockExclusive(&closingLock);
-
-        destroyDetachedPty(s);
-
-        AcquireSRWLockExclusive(&closingLock);
-        closingCount--;
-        WakeAllConditionVariable(&closingChanged);
-        ReleaseSRWLockExclusive(&closingLock);
-    }
-}
-
-static VOID CALLBACK reaperCallback(PTP_CALLBACK_INSTANCE, void*) {
-    reapDetachedQueue();
+static VOID CALLBACK reaperCallback(PTP_CALLBACK_INSTANCE, void* ctx) {
+    destroyDetachedPty(static_cast<SweepPty*>(ctx));
 }
 
 static DWORD prepareLaunch(PtyLaunch& request, uint32_t profile, SweepText custom_executable,
@@ -652,31 +634,16 @@ extern "C" void sweep_pty_close(SweepPty* pty) {
     }
     pty->next = nullptr;
 
-    AcquireSRWLockExclusive(&closingLock);
-    if (closingTail) closingTail->next = pty;
-    else closingHead = pty;
-    closingTail = pty;
-    closingCount++;
-
-    bool reapHere = false;
-    if (closingRunning < maxReapers) {
-        if (TrySubmitThreadpoolCallback(reaperCallback, nullptr, nullptr)) {
-            ++closingRunning;
-        } else if (closingRunning == 0) {
-            ++closingRunning;
-            reapHere = true;
-        }
+    InitOnceExecuteOnce(&closingInit, initClosingGroup, nullptr, nullptr);
+    if (!closingGroup || !TrySubmitThreadpoolCallback(reaperCallback, pty, &closingEnv)) {
+        destroyDetachedPty(pty);
     }
-    ReleaseSRWLockExclusive(&closingLock);
-    if (reapHere) reapDetachedQueue();
 }
 
 extern "C" void sweep_pty_drain_closed(void) {
-    AcquireSRWLockExclusive(&closingLock);
-    while (closingCount > 0 || closingRunning > 0) {
-        SleepConditionVariableSRW(&closingChanged, &closingLock, INFINITE, 0);
+    if (closingGroup) {
+        CloseThreadpoolCleanupGroupMembers(closingGroup, FALSE, nullptr);
     }
-    ReleaseSRWLockExclusive(&closingLock);
 }
 
 bool sweep_pty_finish_start_internal(uint32_t token) {

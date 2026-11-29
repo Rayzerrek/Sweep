@@ -1,9 +1,15 @@
 #include "sweep_platform.h"
+#include "windows_process_internal.h"
 #include <windows.h>
 #include <stdlib.h>
 #include <wchar.h>
 
 namespace {
+
+using sweep_win::CommandLine;
+using sweep_win::Handle;
+using sweep_win::StdioAttributeList;
+using sweep_win::kCommandChars;
 
 constexpr int kSuccess = 0;
 constexpr int kFailure = 1;
@@ -12,22 +18,6 @@ constexpr int kOutputTooLarge = 3;
 constexpr DWORD kTimeoutMs = 3000;
 constexpr DWORD kPipeChunk = 64 * 1024;
 constexpr size_t kMaxOutput = 8 * 1024 * 1024;
-constexpr int kCommandChars = 32767;
-
-struct Handle {
-    HANDLE value = nullptr;
-
-    Handle() = default;
-    Handle(const Handle&) = delete;
-    Handle& operator=(const Handle&) = delete;
-    ~Handle() { close(); }
-
-    explicit operator bool() const { return value && value != INVALID_HANDLE_VALUE; }
-    void close() {
-        if (*this) CloseHandle(value);
-        value = nullptr;
-    }
-};
 
 bool separator(wchar_t c) { return c == L'\\' || c == L'/'; }
 
@@ -56,44 +46,6 @@ bool absolutePath(const wchar_t* path) {
 bool toWide(const char* text, wchar_t (&wide)[kCommandChars]) {
     return text && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, wide, kCommandChars) != 0;
 }
-
-struct CommandLine {
-    wchar_t text[kCommandChars];
-    size_t size = 0;
-
-    bool put(wchar_t c) {
-        if (size == ARRAYSIZE(text) - 1) return false;
-        text[size++] = c;
-        return true;
-    }
-
-    bool image(const wchar_t* path) {
-        // The CRT treats argv[0] specially: quotes group the path, and backslashes are literal.
-        if (!put(L'"')) return false;
-        for (; *path; ++path) {
-            if (*path == L'"' || !put(*path)) return false;
-        }
-        return put(L'"');
-    }
-
-    bool arg(const wchar_t* word) {
-        if (!put(L' ') || !put(L'"')) return false;
-        for (;;) {
-            size_t slashes = 0;
-            while (*word == L'\\') { ++word; ++slashes; }
-            if (!*word || *word == L'"') slashes *= 2;
-            if (*word == L'"') ++slashes;
-            for (size_t i = 0; i < slashes; ++i) if (!put(L'\\')) return false;
-            if (!*word) return put(L'"');
-            if (!put(*word++)) return false;
-        }
-    }
-
-    wchar_t* finish() {
-        text[size] = L'\0';
-        return text;
-    }
-};
 
 struct Pipe {
     Handle handle;
@@ -140,44 +92,12 @@ struct Pipe {
 LONG pipeNumber = 0;
 
 bool makePipe(Pipe& parent, Handle& child, bool parentReads, SECURITY_ATTRIBUTES& inherit) {
-    wchar_t name[96];
-    const DWORD pid = GetCurrentProcessId();
-    const LONG id = InterlockedIncrement(&pipeNumber);
-    swprintf(name, ARRAYSIZE(name), L"\\\\.\\pipe\\SweepFormatter-%lu-%ld", pid, id);
-    parent.handle.value = CreateNamedPipeW(name,
-        (parentReads ? PIPE_ACCESS_INBOUND : PIPE_ACCESS_OUTBOUND) | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, kPipeChunk, kPipeChunk, 0, nullptr);
-    if (!parent.handle) return false;
-    child.value = CreateFileW(name, parentReads ? GENERIC_WRITE : GENERIC_READ, 0,
-        &inherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    ULONG clientPid = 0;
-    if (!child || !GetNamedPipeClientProcessId(parent.handle.value, &clientPid) || clientPid != pid) return false;
+    if (!sweep_win::makeOverlappedPipe(parent.handle, child, parentReads, L"SweepFormatter", kPipeChunk, inherit, pipeNumber)) {
+        return false;
+    }
     parent.event.value = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     return static_cast<bool>(parent.event);
 }
-
-struct AttributeList {
-    LPPROC_THREAD_ATTRIBUTE_LIST list = nullptr;
-    bool initialized = false;
-
-    ~AttributeList() {
-        if (initialized) DeleteProcThreadAttributeList(list);
-        free(list);
-    }
-
-    bool prepare(HANDLE (&stdioHandles)[3], HANDLE& job) {
-        SIZE_T bytes = 0;
-        InitializeProcThreadAttributeList(nullptr, 2, 0, &bytes);
-        if (!bytes) return false;
-        list = static_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(malloc(bytes));
-        if (!list || !InitializeProcThreadAttributeList(list, 2, 0, &bytes)) return false;
-        initialized = true;
-        // Assign the job atomically at launch so the process cannot escape teardown.
-        return UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            stdioHandles, sizeof(stdioHandles), nullptr, nullptr) &&
-            UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job, sizeof(job), nullptr, nullptr);
-    }
-};
 
 bool launch(const char* const* argv, size_t argc, const char* cwd, Pipe& input, Pipe& output, Handle& process, Handle& job,
             SweepFormatterAuthorize authorize, void* context) {
@@ -195,18 +115,11 @@ bool launch(const char* const* argv, size_t argc, const char* cwd, Pipe& input, 
     Handle childError;
     SECURITY_ATTRIBUTES inherit = { sizeof(inherit), nullptr, TRUE };
     if (!makePipe(input, childInput, false, inherit) || !makePipe(output, childOutput, true, inherit)) return false;
-    childError.value = CreateFileW(L"\\\\.\\NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-        &inherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (!childError) return false;
-
-    job.value = CreateJobObjectW(nullptr, nullptr);
-    if (!job) return false;
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    if (!SetInformationJobObject(job.value, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) return false;
+    if (!sweep_win::openNullStdError(childError, inherit)) return false;
+    if (!sweep_win::createKillOnCloseJob(job)) return false;
 
     HANDLE inherited[] = { childInput.value, childOutput.value, childError.value };
-    AttributeList attributes;
+    StdioAttributeList attributes;
     if (!attributes.prepare(inherited, job.value)) return false;
     STARTUPINFOEXW startup = {};
     startup.StartupInfo.cb = sizeof(startup);

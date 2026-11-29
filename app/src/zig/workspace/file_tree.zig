@@ -205,6 +205,35 @@ pub const FileTree = struct {
         }
     }
 
+    /// Places new folders at the top of `parent_node`'s children and new files
+    /// right after all subfolders (and their expanded descendants), matching VS Code.
+    pub fn inlineInsertVisibleIndex(self: *const FileTree, parent_node: ?usize, is_dir: bool) usize {
+        var start_vis: usize = 0;
+        var target_depth: u16 = 0;
+        if (parent_node) |pid| {
+            if (pid >= self.nodes.items.len) return 0;
+            target_depth = self.nodes.items[pid].depth + 1;
+            var found = false;
+            for (self.visible_indices.items, 0..) |nidx, vi| {
+                if (nidx == pid) {
+                    start_vis = vi + 1;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return 0;
+        }
+        if (is_dir) return start_vis;
+
+        var pos = start_vis;
+        while (pos < self.visible_indices.items.len) : (pos += 1) {
+            const node = self.nodes.items[self.visible_indices.items[pos]];
+            if (node.depth < target_depth) break;
+            if (node.depth == target_depth and !node.is_dir) break;
+        }
+        return pos;
+    }
+
     pub fn sameStructure(self: *const FileTree, other: *const FileTree) bool {
         if (self.nodes.items.len != other.nodes.items.len) return false;
         for (self.nodes.items, other.nodes.items) |a, b| {
@@ -258,6 +287,25 @@ pub const FileTree = struct {
         return true;
     }
 };
+
+/// Validates user-entered sidebar names so joining onto a workspace folder
+/// cannot escape via absolute paths, drive prefixes, or traversal segments.
+pub fn isSafeRelativeName(name: []const u8, allow_subpaths: bool) bool {
+    if (name.len == 0) return false;
+    if (std.fs.path.isAbsolute(name)) return false;
+    if (name[0] == '/' or name[0] == '\\') return false;
+    if (name.len >= 2 and name[1] == ':') return false;
+    if (std.mem.indexOfScalar(u8, name, 0) != null) return false;
+    if (!allow_subpaths) {
+        if (std.mem.indexOfAny(u8, name, "/\\") != null) return false;
+        return !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..");
+    }
+    var it = std.mem.splitAny(u8, name, "/\\");
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
 
 test "file ranking matches stable full sort at and beyond the result cap" {
     const gpa = std.testing.allocator;
@@ -384,4 +432,42 @@ test "workspace notifications filter ignored ancestors and out-of-depth entries"
     try std.testing.expect(!FileTree.changeAffectsIndex(wide(".git\\objects\\pack")));
     try std.testing.expect(FileTree.changeAffectsIndex(wide("1\\2\\3\\4\\5\\6\\7\\8\\file")));
     try std.testing.expect(!FileTree.changeAffectsIndex(wide("1\\2\\3\\4\\5\\6\\7\\8\\9\\file")));
+}
+
+test "isSafeRelativeName blocks workspace-escaping paths" {
+    try std.testing.expect(isSafeRelativeName("main.zig", false));
+    try std.testing.expect(isSafeRelativeName("sub/main.zig", true));
+    try std.testing.expect(isSafeRelativeName("sub\\nested\\main.zig", true));
+    try std.testing.expect(!isSafeRelativeName("sub/main.zig", false));
+    try std.testing.expect(!isSafeRelativeName("", true));
+    try std.testing.expect(!isSafeRelativeName(".", true));
+    try std.testing.expect(!isSafeRelativeName("..", true));
+    try std.testing.expect(!isSafeRelativeName("..\\outside.txt", true));
+    try std.testing.expect(!isSafeRelativeName("sub/../../outside.txt", true));
+    try std.testing.expect(!isSafeRelativeName("/etc/passwd", true));
+    try std.testing.expect(!isSafeRelativeName("\\Windows\\win.ini", true));
+    try std.testing.expect(!isSafeRelativeName("C:\\evil.txt", true));
+    try std.testing.expect(!isSafeRelativeName("C:rel.txt", true));
+    try std.testing.expect(!isSafeRelativeName("sub//file.zig", true));
+}
+
+test "inlineInsertVisibleIndex places new files after subfolders and new folders at top" {
+    const gpa = std.testing.allocator;
+    var tree = FileTree.init();
+    defer tree.deinit(gpa);
+
+    const app_dir = try tree.addNode(gpa, "app", "C:\\p\\app", "app", true, 0, null);
+    const src_dir = try tree.addNode(gpa, "src", "C:\\p\\app\\src", "app\\src", true, 1, app_dir);
+    _ = try tree.addNode(gpa, "main.zig", "C:\\p\\app\\src\\main.zig", "app\\src\\main.zig", false, 2, src_dir);
+    _ = try tree.addNode(gpa, "build.zig", "C:\\p\\app\\build.zig", "app\\build.zig", false, 1, app_dir);
+    const docs_dir = try tree.addNode(gpa, "docs", "C:\\p\\docs", "docs", true, 0, null);
+    _ = try tree.addNode(gpa, "README.md", "C:\\p\\README.md", "README.md", false, 0, null);
+
+    try tree.expandAncestors(gpa, src_dir);
+    // visible: [0: app, 1: src, 2: main.zig, 3: build.zig, 4: docs, 5: README.md]
+    try std.testing.expectEqual(@as(usize, 0), tree.inlineInsertVisibleIndex(null, true));
+    try std.testing.expectEqual(@as(usize, 5), tree.inlineInsertVisibleIndex(null, false));
+    try std.testing.expectEqual(@as(usize, 1), tree.inlineInsertVisibleIndex(app_dir, true));
+    try std.testing.expectEqual(@as(usize, 3), tree.inlineInsertVisibleIndex(app_dir, false));
+    try std.testing.expectEqual(@as(usize, 5), tree.inlineInsertVisibleIndex(docs_dir, false));
 }

@@ -67,9 +67,7 @@ fn nativeExecutable(search: *Search, directory: []const u8, comptime kind: FileK
         .java => "google-java-format.exe",
         else => unreachable,
     };
-    if (try search.projectPixi(directory, name)) |exe| return exe;
-    if (try search.activePixi(name)) |exe| return exe;
-    if (try search.pathExe(name, if (kind == .rust) directory else null)) |exe| return exe;
+    if (try search.resolveExe(directory, name, if (kind == .rust) directory else null)) |exe| return exe;
     if (kind == .java) return search.pathExe("google-java-format_windows-x86-64.exe", null);
     return null;
 }
@@ -187,6 +185,12 @@ const Search = struct {
         if (!self.regularFile(path)) return null;
         if (!builtin.is_test and !workspace_trust.containsFile(self.ceiling, path)) return null;
         return try self.gpa.dupeSentinel(u8, path, 0);
+    }
+
+    fn resolveExe(self: *Search, directory: []const u8, comptime name: []const u8, extra_dir: ?[]const u8) !?[:0]const u8 {
+        if (try self.projectPixi(directory, name)) |exe| return exe;
+        if (try self.activePixi(name)) |exe| return exe;
+        return self.pathExe(name, extra_dir);
     }
 
     fn read(self: *Search, root: []const u8, child: []const u8) !?[]const u8 {
@@ -331,19 +335,10 @@ fn resolveWeb(search: *Search, directory: []const u8, path: []const u8) !?Comman
     var project: ?[]const u8 = null;
     var prettier_ignore: ?[]const u8 = null;
     var git_ignore: ?[]const u8 = null;
-    var settled: ?WebTool = null;
     var current: ?[]const u8 = directory;
     while (current) |dir| : (current = search.withinRepo(dir)) {
-        if (settled != .biome and prettier_ignore == null and search.file(dir, ".prettierignore")) prettier_ignore = dir;
-        if (settled != .biome and settled != .oxfmt and git_ignore == null and search.file(dir, ".gitignore")) git_ignore = dir;
-        if (settled) |tool| {
-            switch (tool) {
-                .oxfmt => if (prettier_ignore != null) break,
-                .prettier => if (prettier_ignore != null and git_ignore != null) break,
-                .biome => unreachable,
-            }
-            continue;
-        }
+        if (prettier_ignore == null and search.file(dir, ".prettierignore")) prettier_ignore = dir;
+        if (git_ignore == null and search.file(dir, ".gitignore")) git_ignore = dir;
         const package = try search.json(dir, "package.json");
         if (package != null and project == null) project = dir;
         for (web_tools, &candidates) |tool, *candidate| {
@@ -363,23 +358,6 @@ fn resolveWeb(search: *Search, directory: []const u8, path: []const u8) !?Comman
                 }
             }
         }
-        // Ancestors cannot beat an unambiguous nearer declaration or config,
-        // but may still contain its hoisted binary or the ignore files.
-        var rank: usize = 0;
-        var unique: ?WebTool = null;
-        for (web_tools, candidates) |tool, candidate| {
-            const evidence = candidate.evidence(null);
-            if (evidence > rank) {
-                rank = evidence;
-                unique = tool;
-            } else if (evidence == rank) unique = null;
-        }
-        if (unique) |tool| {
-            if (candidates[@backingInt(tool)].script != null) {
-                if (tool == .biome or (prettier_ignore != null and (tool == .oxfmt or git_ignore != null))) break;
-                settled = tool;
-            }
-        }
     }
 
     var best: usize = 0;
@@ -394,8 +372,7 @@ fn resolveWeb(search: *Search, directory: []const u8, path: []const u8) !?Comman
         var script: ?[:0]const u8 = null;
         if (candidate.script) |bin| {
             if (!looked_for_node) {
-                node = (try search.projectPixi(directory, "node.exe")) orelse
-                    (try search.activePixi("node.exe")) orelse (try search.pathExe("node.exe", null));
+                node = try search.resolveExe(directory, "node.exe", null);
                 looked_for_node = true;
             }
             if (node) |exe| {

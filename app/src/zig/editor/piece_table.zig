@@ -172,7 +172,7 @@ pub const PieceTable = struct {
         return self.total_line_breaks + 1;
     }
 
-    fn pieceSlice(self: *const PieceTable, piece: Piece) []const u8 {
+    pub fn pieceSlice(self: *const PieceTable, piece: Piece) []const u8 {
         const buf = switch (piece.source) {
             .original => self.original,
             .add => self.add.items,
@@ -232,7 +232,7 @@ pub const PieceTable = struct {
             },
             .add => {
                 const slice = self.add.items[start .. start + len];
-                return @intCast(std.mem.count(u8, slice, "\n"));
+                return @intCast(std.mem.countScalar(u8, slice, '\n'));
             },
         }
     }
@@ -252,7 +252,7 @@ pub const PieceTable = struct {
 
         const add_start = self.add.items.len;
         try self.add.appendSlice(gpa, text);
-        const added_breaks = @as(u32, @intCast(std.mem.count(u8, text, "\n")));
+        const added_breaks = @as(u32, @intCast(std.mem.countScalar(u8, text, '\n')));
 
         // Coalesce sequential inserts at the exact end of the previous insert.
         if (self.last_insert_end) |last_end| {
@@ -326,6 +326,8 @@ pub const PieceTable = struct {
         var prefix: ?Piece = null;
         var suffix: ?Piece = null;
 
+        var replace_start = start_loc.piece_idx;
+        var replace_len: usize = 1;
         if (start_loc.piece_idx == end_loc.piece_idx) {
             const target = self.pieces.items[start_loc.piece_idx];
             if (start_loc.in_piece > 0) {
@@ -336,23 +338,7 @@ pub const PieceTable = struct {
             }
             const kept_breaks = (if (prefix) |p| p.line_breaks else 0) + (if (suffix) |s| s.line_breaks else 0);
             removed_breaks = target.line_breaks - kept_breaks;
-
-            var buf: [2]Piece = undefined;
-            var count: usize = 0;
-            if (prefix) |p| {
-                buf[count] = p;
-                count += 1;
-            }
-            if (suffix) |s| {
-                buf[count] = s;
-                count += 1;
-            }
-            // Replacing one piece by two is the only delete path that can grow the list.
-            if (self.change_observer != null and count == 2) try self.pieces.ensureUnusedCapacity(gpa, 1);
-            if (self.change_observer != null) self.notifyChange(start, end, "");
-            try self.pieces.replaceRange(gpa, start_loc.piece_idx, 1, buf[0..count]);
         } else {
-            var replace_start = start_loc.piece_idx;
             if (start_loc.in_piece > 0) {
                 const first = self.pieces.items[start_loc.piece_idx];
                 const left = self.makePiece(first.source, first.start, start_loc.in_piece);
@@ -378,20 +364,23 @@ pub const PieceTable = struct {
                 }
                 replace_end = end_loc.piece_idx + 1;
             }
-
-            var buf: [2]Piece = undefined;
-            var count: usize = 0;
-            if (prefix) |p| {
-                buf[count] = p;
-                count += 1;
-            }
-            if (suffix) |s| {
-                buf[count] = s;
-                count += 1;
-            }
-            if (self.change_observer != null) self.notifyChange(start, end, "");
-            try self.pieces.replaceRange(gpa, replace_start, replace_end - replace_start, buf[0..count]);
+            replace_len = replace_end - replace_start;
         }
+
+        var buf: [2]Piece = undefined;
+        var count: usize = 0;
+        if (prefix) |p| {
+            buf[count] = p;
+            count += 1;
+        }
+        if (suffix) |s| {
+            buf[count] = s;
+            count += 1;
+        }
+        // Replacing one piece by two is the only delete path that can grow the list.
+        if (self.change_observer != null and count > replace_len) try self.pieces.ensureUnusedCapacity(gpa, count - replace_len);
+        if (self.change_observer != null) self.notifyChange(start, end, "");
+        try self.pieces.replaceRange(gpa, replace_start, replace_len, buf[0..count]);
 
         self.recomputeOffsetsFrom(@min(start_loc.piece_idx, self.pieces.items.len));
         self.last_insert_piece = 0;

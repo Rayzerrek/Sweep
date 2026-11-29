@@ -408,13 +408,16 @@ pub const TerminalSession = struct {
             }
             self.row_wraps.items[row_idx] = wraps;
 
+            const default_style: ResolvedCellStyle = .{
+                .fg = default_fg_packed,
+                .bg = default_bg_packed,
+                .bold = false,
+                .italic = false,
+                .underline = false,
+                .invisible = false,
+            };
             var cached_style_id: u16 = 0;
-            var cached_fg: u32 = default_fg_packed;
-            var cached_bg: u32 = default_bg_packed;
-            var cached_bold = false;
-            var cached_italic = false;
-            var cached_underline = false;
-            var cached_invisible = false;
+            var cached_style = default_style;
             const dst_row = self.cells.items[row_idx * cols .. (row_idx + 1) * cols];
 
             for (0..cols) |col_idx| {
@@ -434,55 +437,32 @@ pub const TerminalSession = struct {
                 var cvals = [_]?*anyopaque{ &wide, &tag, &cp, &style_id, &hyperlink };
                 _ = self.api.cell_get_multi(raw, cfields.len - @as(usize, @intFromBool(!row_linked)), &cfields, &cvals, null);
 
-                var out_fg: u32 = default_fg_packed;
-                var out_bg: u32 = default_bg_packed;
-                var bold = false;
-                var italic = false;
-                var underline = false;
-                var invisible = false;
-
+                var style = default_style;
                 const is_bg_tag = tag == c.GHOSTTY_CELL_CONTENT_BG_COLOR_RGB or tag == c.GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE;
                 if (row_styled and !is_bg_tag and style_id != 0) {
                     if (style_id == cached_style_id) {
-                        out_fg = cached_fg;
-                        out_bg = cached_bg;
-                        bold = cached_bold;
-                        italic = cached_italic;
-                        underline = cached_underline;
-                        invisible = cached_invisible;
+                        style = cached_style;
                     } else if (self.resolveCellStyle(col_idx, fg, bg)) |resolved| {
-                        out_fg = resolved.fg;
-                        out_bg = resolved.bg;
-                        bold = resolved.bold;
-                        italic = resolved.italic;
-                        underline = resolved.underline;
-                        invisible = resolved.invisible;
+                        style = resolved;
                         cached_style_id = style_id;
-                        cached_fg = out_fg;
-                        cached_bg = out_bg;
-                        cached_bold = bold;
-                        cached_italic = italic;
-                        cached_underline = underline;
-                        cached_invisible = invisible;
+                        cached_style = resolved;
                     }
                 } else if (is_bg_tag) {
                     if (self.resolveCellStyle(col_idx, fg, bg)) |resolved| {
-                        out_fg = resolved.fg;
-                        out_bg = resolved.bg;
-                        bold = resolved.bold;
-                        italic = resolved.italic;
-                        underline = resolved.underline;
-                        invisible = resolved.invisible;
+                        style = resolved;
                     }
                 }
 
                 var inline_buf: [4]u8 = .{ 0, 0, 0, 0 };
                 var g_off: u32 = 0;
                 var t_len: u8 = 0;
-                if (invisible) {
+                if (style.invisible) {
                     // Preserve background while hiding SGR 8 invisible text.
                 } else if (tag == c.GHOSTTY_CELL_CONTENT_CODEPOINT and cp != 0) {
-                    if (std.math.cast(u21, cp)) |scalar| {
+                    if (cp < 0x80) {
+                        inline_buf[0] = @intCast(cp);
+                        t_len = 1;
+                    } else if (std.math.cast(u21, cp)) |scalar| {
                         if (std.unicode.utf8Encode(scalar, &inline_buf)) |ulen| {
                             t_len = @intCast(ulen);
                         } else |_| {}
@@ -506,16 +486,16 @@ pub const TerminalSession = struct {
                 }
 
                 dst_row[col_idx] = .{
-                    .fg = out_fg,
-                    .bg = out_bg,
+                    .fg = style.fg,
+                    .bg = style.bg,
                     .utf8_inline = inline_buf,
                     .grapheme_offset = g_off,
                     .text_len = t_len,
                     .wide = @intCast(wide),
-                    .bold = bold,
-                    .italic = italic,
-                    .underline = underline,
-                    .hyperlink = hyperlink and !invisible,
+                    .bold = style.bold,
+                    .italic = style.italic,
+                    .underline = style.underline,
+                    .hyperlink = hyperlink and !style.invisible,
                 };
             }
         }
