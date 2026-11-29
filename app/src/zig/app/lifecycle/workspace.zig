@@ -125,6 +125,7 @@ pub fn openFolder(app: *App, dir_path: []const u8, source: OpenFolderSource) !vo
     defer if (!prompt_was_pending) ui_commands.queueWorkspaceTrustPrompt(app);
     cancelWorkspaceIndex(app);
     if (app.sidebar_inline_kind != .none) ui_sidebar.cancelSidebarInline(app);
+    ui_sidebar.clearDeletedPaths(app);
     app.context_menu.close();
     app.pressed_sidebar_btn = null;
     app.last_toggled_dir_idx = null;
@@ -151,6 +152,7 @@ pub fn closeFolder(app: *App) void {
     _ = platform.c.sweep_window_watch_workspace(null, 0, null);
     cancelWorkspaceIndex(app);
     ui_sidebar.cancelSidebarInline(app);
+    ui_sidebar.clearDeletedPaths(app);
     app.context_menu.close();
     app.pressed_sidebar_btn = null;
     ui_commands.stopWorkspaceTools(app, null);

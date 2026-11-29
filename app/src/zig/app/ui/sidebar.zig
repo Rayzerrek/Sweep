@@ -389,6 +389,7 @@ pub fn beginSidebarRename(app: *App, path: []const u8, is_dir: bool) void {
 
 pub fn beginSidebarDelete(app: *App, path: []const u8, is_dir: bool) void {
     setSidebarTarget(app, path, is_dir);
+    app.sidebar_focused = true;
     var msg_buf: [512]u8 = undefined;
     const name = app_mod.baseName(path);
     const title = if (is_dir) "Delete Folder" else "Delete File";
@@ -399,6 +400,57 @@ pub fn beginSidebarDelete(app: *App, path: []const u8, is_dir: bool) void {
         title,
         desc,
     ));
+}
+
+pub fn clearDeletedPaths(app: *App) void {
+    for (app.deleted_paths.items) |p| app.gpa.free(p);
+    app.deleted_paths.clearRetainingCapacity();
+}
+
+pub fn recordDeletedPath(app: *App, path: []const u8) void {
+    if (path.len == 0) return;
+    if (app.deleted_paths.items.len >= 64) {
+        app.gpa.free(app.deleted_paths.orderedRemove(0));
+    }
+    const copy = app.gpa.dupe(u8, path) catch return;
+    app.deleted_paths.append(app.gpa, copy) catch {
+        app.gpa.free(copy);
+    };
+}
+
+pub fn undoDelete(app: *App) void {
+    const path = app.deleted_paths.pop() orelse return;
+    defer app.gpa.free(path);
+    const name = app_mod.baseName(path);
+
+    if (platform.c.sweep_path_exists(path.ptr, path.len)) {
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_WARNING, "Cannot Restore", "A file or folder already exists at that path.");
+        platform.c.sweep_window_invalidate();
+        return;
+    }
+
+    if (platform.c.sweep_restore_deleted_path(path.ptr, path.len)) {
+        var expand_rel: ?[]const u8 = null;
+        if (app.tree.root_path) |root| {
+            if (path.len > root.len + 1 and std.ascii.eqlIgnoreCase(path[0..root.len], root)) {
+                expand_rel = std.fs.path.dirname(path[root.len + 1 ..]);
+            }
+        }
+        lifecycle_workspace.refreshFileTree(app, expand_rel) catch {};
+        app.selected_sidebar_node = findNodeByPath(app, path);
+        if (app.selected_sidebar_node) |nidx| {
+            for (app.tree.visible_indices.items, 0..) |vid, vi| {
+                if (vid == nidx) {
+                    ensureSidebarVisRowVisible(app, vi);
+                    break;
+                }
+            }
+        }
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_SUCCESS, "Restored", name);
+    } else {
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Restore Failed", name);
+    }
+    platform.c.sweep_window_invalidate();
 }
 
 pub fn collapseAllFolders(app: *App) void {

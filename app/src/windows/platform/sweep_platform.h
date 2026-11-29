@@ -277,6 +277,7 @@ bool sweep_path_exists(const uint8_t* path_utf8, size_t path_len);
 bool sweep_create_dir(const uint8_t* path_utf8, size_t path_len);
 bool sweep_rename_path(const uint8_t* old_utf8, size_t old_len, const uint8_t* new_utf8, size_t new_len);
 bool sweep_delete_path(const uint8_t* path_utf8, size_t path_len);
+bool sweep_restore_deleted_path(const uint8_t* path_utf8, size_t path_len);
 bool sweep_reveal_in_explorer(const uint8_t* path_utf8, size_t path_len);
 bool sweep_open_web_url(const uint8_t* url_utf8, size_t len);
 bool sweep_list_dir(const uint8_t* dir_utf8, size_t dir_len, SweepDirEntry** out_entries, size_t* out_count);

@@ -592,6 +592,127 @@ extern "C" bool sweep_delete_path(const uint8_t* path_utf8, size_t path_len) {
     return deleteRecursiveFallback(wpath);
 }
 
+static bool strretToWide(const STRRET& sr, PCUITEMID_CHILD pidl, wchar_t* out, size_t cap) {
+    if (cap == 0) return false;
+    out[0] = 0;
+    if (sr.uType == STRRET_WSTR && sr.pOleStr) {
+        wcsncpy(out, sr.pOleStr, cap - 1);
+        out[cap - 1] = 0;
+        CoTaskMemFree(sr.pOleStr);
+        return true;
+    }
+    if (sr.uType == STRRET_OFFSET && pidl) {
+        const char* s = reinterpret_cast<const char*>(pidl) + sr.uOffset;
+        return MultiByteToWideChar(CP_ACP, 0, s, -1, out, static_cast<int>(cap)) > 0;
+    }
+    if (sr.uType == STRRET_CSTR) {
+        return MultiByteToWideChar(CP_ACP, 0, sr.cStr, -1, out, static_cast<int>(cap)) > 0;
+    }
+    return false;
+}
+
+static void normalizeDirPath(wchar_t* path) {
+    for (wchar_t* p = path; *p; ++p) {
+        if (*p == L'/') *p = L'\\';
+    }
+    size_t len = wcslen(path);
+    while (len > 3 && path[len - 1] == L'\\') {
+        path[--len] = 0;
+    }
+}
+
+extern "C" bool sweep_restore_deleted_path(const uint8_t* path_utf8, size_t path_len) {
+    if (!path_utf8 || path_len == 0) return false;
+    wchar_t target[4096] = {};
+    if (!utf8ToWide(path_utf8, path_len, target, ARRAYSIZE(target))) return false;
+    normalizeDirPath(target);
+    if (GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES) return false;
+
+    const wchar_t* sep = wcsrchr(target, L'\\');
+    if (!sep || !sep[1]) return false;
+    wchar_t target_dir[4096] = {};
+    const size_t dir_len = (sep == target + 2 && target[1] == L':') ? 3 : static_cast<size_t>(sep - target);
+    if (dir_len >= ARRAYSIZE(target_dir)) return false;
+    wmemcpy(target_dir, target, dir_len);
+    target_dir[dir_len] = 0;
+    const wchar_t* target_name = sep + 1;
+
+    PIDLIST_ABSOLUTE bin_pidl = nullptr;
+    if (FAILED(SHGetFolderLocation(nullptr, CSIDL_BITBUCKET, nullptr, 0, &bin_pidl)) || !bin_pidl) return false;
+    SweepComPtr<IShellFolder> desktop;
+    SweepComPtr<IShellFolder> bin;
+    const bool bound = SUCCEEDED(SHGetDesktopFolder(&desktop)) && desktop &&
+        SUCCEEDED(desktop->BindToObject(bin_pidl, nullptr, IID_PPV_ARGS(&bin))) && bin;
+    ILFree(bin_pidl);
+    if (!bound) return false;
+
+    SweepComPtr<IEnumIDList> enumerator;
+    if (FAILED(bin->EnumObjects(nullptr, SHCONTF_FOLDERS | SHCONTF_NONFOLDERS | SHCONTF_INCLUDEHIDDEN, &enumerator)) || !enumerator) {
+        return false;
+    }
+
+    // PSGUID_DISPLACED {9B174B33-40FF-11D2-A27E-00C04FC30871}: pid 2 = original dir, pid 3 = deletion time.
+    static constexpr PROPERTYKEY kPropOrigLoc = {
+        { 0x9B174B33, 0x40FF, 0x11D2, { 0xA2, 0x7E, 0x00, 0xC0, 0x4F, 0xC3, 0x08, 0x71 } }, 2
+    };
+    static constexpr PROPERTYKEY kPropDateDeleted = {
+        { 0x9B174B33, 0x40FF, 0x11D2, { 0xA2, 0x7E, 0x00, 0xC0, 0x4F, 0xC3, 0x08, 0x71 } }, 3
+    };
+
+    PITEMID_CHILD best_pidl = nullptr;
+    uint64_t best_time = 0;
+    PITEMID_CHILD item_pidl = nullptr;
+    ULONG fetched = 0;
+    while (enumerator->Next(1, &item_pidl, &fetched) == S_OK && fetched == 1 && item_pidl) {
+        bool matched = false;
+        uint64_t del_time = 0;
+        SweepComPtr<IShellItem2> item;
+        if (SUCCEEDED(SHCreateItemWithParent(nullptr, bin.Get(), item_pidl, IID_PPV_ARGS(&item))) && item) {
+            PWSTR orig_dir = nullptr;
+            if (SUCCEEDED(item->GetString(kPropOrigLoc, &orig_dir)) && orig_dir) {
+                normalizeDirPath(orig_dir);
+                if (_wcsicmp(orig_dir, target_dir) == 0) {
+                    STRRET sr = {};
+                    wchar_t item_name[1024] = {};
+                    if (SUCCEEDED(bin->GetDisplayNameOf(item_pidl, SHGDN_INFOLDER | SHGDN_FOREDITING, &sr)) &&
+                        strretToWide(sr, item_pidl, item_name, ARRAYSIZE(item_name)) &&
+                        _wcsicmp(item_name, target_name) == 0) {
+                        matched = true;
+                        FILETIME ft = {};
+                        if (SUCCEEDED(item->GetFileTime(kPropDateDeleted, &ft))) {
+                            del_time = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+                        }
+                    }
+                }
+                CoTaskMemFree(orig_dir);
+            }
+        }
+        if (matched && (!best_pidl || del_time >= best_time)) {
+            if (best_pidl) ILFree(best_pidl);
+            best_pidl = item_pidl;
+            best_time = del_time;
+        } else {
+            ILFree(item_pidl);
+        }
+    }
+
+    if (!best_pidl) return false;
+    PCUITEMID_CHILD child = best_pidl;
+    SweepComPtr<IContextMenu> cm;
+    bool restored = false;
+    if (SUCCEEDED(bin->GetUIObjectOf(sweep_native_window(), 1, &child, IID_IContextMenu, nullptr, reinterpret_cast<void**>(&cm))) && cm) {
+        CMINVOKECOMMANDINFO ici = {};
+        ici.cbSize = sizeof(ici);
+        ici.fMask = CMIC_MASK_FLAG_NO_UI;
+        ici.hwnd = sweep_native_window();
+        ici.lpVerb = "undelete";
+        ici.nShow = SW_HIDE;
+        restored = SUCCEEDED(cm->InvokeCommand(&ici)) && GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES;
+    }
+    ILFree(best_pidl);
+    return restored;
+}
+
 extern "C" bool sweep_reveal_in_explorer(const uint8_t* path_utf8, size_t path_len) {
     if (!path_utf8 || path_len == 0) return false;
     wchar_t wpath[4096] = {};

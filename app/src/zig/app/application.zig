@@ -65,6 +65,8 @@ pub fn deinit(app: *App) void {
     app.search_query.deinit(app.gpa);
     app.replace_query.deinit(app.gpa);
     app.sidebar_target_path.deinit(app.gpa);
+    for (app.deleted_paths.items) |p| app.gpa.free(p);
+    app.deleted_paths.deinit(app.gpa);
     app.sidebar_inline_buf.deinit(app.gpa);
 
     for (app.terminals.items) |t| {

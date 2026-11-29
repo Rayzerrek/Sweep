@@ -255,6 +255,7 @@ pub const App = struct {
     replace_query: std.ArrayList(u8) = .empty,
     sidebar_target_path: std.ArrayList(u8) = .empty,
     sidebar_target_is_dir: bool = false,
+    deleted_paths: std.ArrayList([]u8) = .empty,
 
     sidebar_inline_kind: SidebarInlineKind = .none,
     sidebar_inline_parent_node: ?usize = null,

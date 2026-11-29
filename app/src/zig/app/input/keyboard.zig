@@ -339,6 +339,10 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
     }
     if (ctrl and !shift and !alt) {
         switch (vk) {
+            'Z' => if (app.sidebar_focused and app.tree.root_path != null) {
+                ui_sidebar.undoDelete(app);
+                return true;
+            },
             'N' => {
                 if (app.sidebar_focused and app.tree.root_path != null) {
                     ui_sidebar.beginSidebarNewFile(app, .{ .selection = app.selected_sidebar_node });

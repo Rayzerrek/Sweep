@@ -416,6 +416,7 @@ pub fn onDialogEvent(
                 const target = app.sidebar_target_path.items;
                 if (target.len > 0) {
                     if (platform.c.sweep_delete_path(target.ptr, target.len)) {
+                        ui_sidebar.recordDeletedPath(app, target);
                         var i: usize = app.docs.items.len;
                         while (i > 0) {
                             i -= 1;
