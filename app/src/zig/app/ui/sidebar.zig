@@ -23,6 +23,17 @@ pub fn findNodeByPath(app: *const App, path: []const u8) ?usize {
     return null;
 }
 
+fn relativeToRoot(root: []const u8, path: []const u8) ?[]const u8 {
+    var trimmed = root;
+    while (trimmed.len > 0 and (trimmed[trimmed.len - 1] == '\\' or trimmed[trimmed.len - 1] == '/')) {
+        trimmed = trimmed[0 .. trimmed.len - 1];
+    }
+    if (trimmed.len == 0 or path.len <= trimmed.len + 1) return null;
+    if (!std.ascii.eqlIgnoreCase(path[0..trimmed.len], trimmed)) return null;
+    if (path[trimmed.len] != '\\' and path[trimmed.len] != '/') return null;
+    return path[trimmed.len + 1 ..];
+}
+
 pub fn beginSidebarInlineNew(app: *App, kind: SidebarInlineKind, target: file_tree.CreateTarget) void {
     if (app.tree.root_path == null) {
         if (kind == .new_file) _ = lifecycle_workspace.newScratchDoc(app) catch {} else ui_commands.executeCommand(app, .open_folder);
@@ -193,8 +204,8 @@ pub fn commitSidebarInline(app: *App) void {
         };
         var expand_rel: ?[]const u8 = null;
         if (app.tree.root_path) |root| {
-            if (full_path.len > root.len + 1) {
-                expand_rel = std.fs.path.dirname(full_path[root.len + 1 ..]);
+            if (relativeToRoot(root, full_path)) |rel| {
+                expand_rel = std.fs.path.dirname(rel);
             }
         }
         lifecycle_workspace.refreshFileTree(app, expand_rel) catch {};
@@ -203,12 +214,7 @@ pub fn commitSidebarInline(app: *App) void {
         ui_layout.showToast(app, platform.c.SWEEP_NOTICE_SUCCESS, "Created File", app_mod.baseName(full_path));
     } else if (kind == .new_folder) {
         if (platform.c.sweep_create_dir(full_path.ptr, full_path.len)) {
-            var expand_rel: ?[]const u8 = null;
-            if (app.tree.root_path) |root| {
-                if (full_path.len > root.len + 1) {
-                    expand_rel = full_path[root.len + 1 ..];
-                }
-            }
+            const expand_rel: ?[]const u8 = if (app.tree.root_path) |root| relativeToRoot(root, full_path) else null;
             lifecycle_workspace.refreshFileTree(app, expand_rel) catch {};
             app.selected_sidebar_node = findNodeByPath(app, full_path);
             ui_layout.showToast(app, platform.c.SWEEP_NOTICE_SUCCESS, "Created Folder", app_mod.baseName(full_path));
@@ -432,8 +438,8 @@ pub fn undoDelete(app: *App) void {
     if (platform.c.sweep_restore_deleted_path(path.ptr, path.len)) {
         var expand_rel: ?[]const u8 = null;
         if (app.tree.root_path) |root| {
-            if (path.len > root.len + 1 and std.ascii.eqlIgnoreCase(path[0..root.len], root)) {
-                expand_rel = std.fs.path.dirname(path[root.len + 1 ..]);
+            if (relativeToRoot(root, path)) |rel| {
+                expand_rel = std.fs.path.dirname(rel);
             }
         }
         lifecycle_workspace.refreshFileTree(app, expand_rel) catch {};
