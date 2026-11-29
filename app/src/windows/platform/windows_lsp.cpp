@@ -1,4 +1,5 @@
 #include "sweep_platform.h"
+#include "windows_process_internal.h"
 #include <windows.h>
 #include <shellapi.h>
 #include <stdio.h>
@@ -11,11 +12,15 @@ bool sweep_lsp_post_output_internal(HWND hwnd);
 
 namespace {
 
+using sweep_win::CommandLine;
+using sweep_win::Handle;
+using sweep_win::StdioAttributeList;
+
 constexpr size_t kMaxFrame = 8 * 1024 * 1024;
 constexpr size_t kQueuedBytes = 2 * kMaxFrame;
 constexpr size_t kQueuedFrames = 128;
 constexpr size_t kHeaderSpace = 32;
-constexpr size_t kCommandChars = 32767;
+constexpr size_t kCommandChars = sweep_win::kCommandChars;
 constexpr size_t kSearchPathBytes = 4096;
 
 struct Frame {
@@ -171,36 +176,11 @@ Frame* takeOutgoing(SweepLsp* server) {
     return frame;
 }
 
-struct Handle {
-    HANDLE value = nullptr;
-
-    Handle() = default;
-    Handle(const Handle&) = delete;
-    Handle& operator=(const Handle&) = delete;
-    ~Handle() { close(); }
-    explicit operator bool() const { return value && value != INVALID_HANDLE_VALUE; }
-    void close() {
-        if (*this) CloseHandle(value);
-        value = nullptr;
-    }
-};
-
 // With byte-mode named pipes, only the parent endpoints need overlapped IO.
 // The child endpoints behave like the blocking stdio pipes servers expect.
 bool makePipe(Handle& parent, Handle& child, bool parentReads) {
-    wchar_t name[96];
-    const DWORD pid = GetCurrentProcessId();
-    const LONG id = InterlockedIncrement(&pipeNumber);
-    swprintf(name, ARRAYSIZE(name), L"\\\\.\\pipe\\SweepLsp-%lu-%ld", pid, id);
-    parent.value = CreateNamedPipeW(name,
-        (parentReads ? PIPE_ACCESS_INBOUND : PIPE_ACCESS_OUTBOUND) | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 65536, 0, nullptr);
-    if (!parent) return false;
     SECURITY_ATTRIBUTES inherit = { sizeof(inherit), nullptr, TRUE };
-    child.value = CreateFileW(name, parentReads ? GENERIC_WRITE : GENERIC_READ, 0,
-        &inherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    ULONG clientPid = 0;
-    return child && GetNamedPipeClientProcessId(parent.value, &clientPid) && clientPid == pid;
+    return sweep_win::makeOverlappedPipe(parent, child, parentReads, L"SweepLsp", 65536, inherit, pipeNumber);
 }
 
 struct CandidateSpec {
@@ -943,58 +923,21 @@ bool resolveInstalledCandidate(const LaunchEnvironment& env, uint32_t kind, cons
     return false;
 }
 
-struct CommandLine {
-    wchar_t text[kCommandChars];
-    size_t size = 0;
-
-    bool put(wchar_t c) {
-        if (size == ARRAYSIZE(text) - 1) return false;
-        text[size++] = c;
-        return true;
+bool appendCommandArgs(CommandLine& command, const wchar_t* args, bool* hasData) {
+    // The first word is parsed as argv[0], with different quoting rules.
+    CommandLine parse;
+    if (!parse.append(L"sweep ") || !parse.append(args)) return false;
+    int count = 0;
+    LPWSTR* words = CommandLineToArgvW(parse.finish(), &count);
+    if (!words) return false;
+    bool ok = true;
+    for (int i = 1; ok && i < count; ++i) {
+        if (wcscmp(words[i], L"-data") == 0) *hasData = true;
+        ok = command.arg(words[i]);
     }
-
-    bool append(const wchar_t* s) {
-        const size_t len = wcslen(s);
-        if (len > ARRAYSIZE(text) - size - 1) return false;
-        memcpy(text + size, s, len * sizeof(wchar_t));
-        size += len;
-        return true;
-    }
-
-    bool quoteArg(const wchar_t* arg) {
-        if (!put(L'"')) return false;
-        for (;;) {
-            size_t slashes = 0;
-            while (*arg == L'\\') { ++arg; ++slashes; }
-            if (!*arg || *arg == L'"') slashes *= 2;
-            for (size_t i = 0; i < slashes; ++i) if (!put(L'\\')) return false;
-            if (!*arg) return put(L'"');
-            if (*arg == L'"' && !put(L'\\')) return false;
-            if (!put(*arg++)) return false;
-        }
-    }
-
-    bool appendArgs(const wchar_t* args, bool* hasData) {
-        // The first word is parsed as argv[0], with different quoting rules.
-        CommandLine parse;
-        if (!parse.append(L"sweep ") || !parse.append(args)) return false;
-        int count = 0;
-        LPWSTR* words = CommandLineToArgvW(parse.finish(), &count);
-        if (!words) return false;
-        bool ok = true;
-        for (int i = 1; ok && i < count; ++i) {
-            if (wcscmp(words[i], L"-data") == 0) *hasData = true;
-            ok = put(L' ') && quoteArg(words[i]);
-        }
-        LocalFree(words);
-        return ok;
-    }
-
-    wchar_t* finish() {
-        text[size] = L'\0';
-        return text;
-    }
-};
+    LocalFree(words);
+    return ok;
+}
 
 bool ensureDirectory(const wchar_t* path) {
     if (CreateDirectoryW(path, nullptr)) return true;
@@ -1043,30 +986,6 @@ bool appendJavaData(CommandLine& command, const LaunchEnvironment& env, SweepLsp
     *out = L'\0';
     return command.append(L" -data ") && command.quoteArg(path);
 }
-
-struct AttributeList {
-    LPPROC_THREAD_ATTRIBUTE_LIST list = nullptr;
-    bool initialized = false;
-
-    ~AttributeList() {
-        if (initialized) DeleteProcThreadAttributeList(list);
-        free(list);
-    }
-
-    bool prepare(HANDLE (&handles)[3], HANDLE& job) {
-        SIZE_T bytes = 0;
-        InitializeProcThreadAttributeList(nullptr, 2, 0, &bytes);
-        if (!bytes) return false;
-        list = static_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(malloc(bytes));
-        if (!list || !InitializeProcThreadAttributeList(list, 2, 0, &bytes)) return false;
-        initialized = true;
-        // Assign the kill-on-close job during creation, not afterward, so even
-        // application exit during launch cannot leave an orphan.
-        return UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            handles, sizeof(handles), nullptr, nullptr) &&
-            UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job, sizeof(job), nullptr, nullptr);
-    }
-};
 
 struct Child {
     Handle input;
@@ -1191,7 +1110,7 @@ struct Child {
                 !command.put(L'"')) return false;
         } else if (!command.quoteArg(image) ||
             (extraArgs && *extraArgs && (!command.put(L' ') || !command.append(extraArgs))) ||
-            (args && *args && !command.appendArgs(args, &hasData))) {
+            (args && *args && !appendCommandArgs(command, args, &hasData))) {
             return false;
         }
         if (kind == 2 && !hasData && _wcsicmp(basename, L"java.exe") == 0 &&
@@ -1213,18 +1132,11 @@ struct Child {
         Handle childError;
         if (!makePipe(input, childInput, false) || !makePipe(output, childOutput, true)) return false;
         SECURITY_ATTRIBUTES inherit = { sizeof(inherit), nullptr, TRUE };
-        childError.value = CreateFileW(L"\\\\.\\NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit,
-            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (!childError) return false;
-
-        job.value = CreateJobObjectW(nullptr, nullptr);
-        if (!job) return false;
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if (!SetInformationJobObject(job.value, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) return false;
+        if (!sweep_win::openNullStdError(childError, inherit)) return false;
+        if (!sweep_win::createKillOnCloseJob(job)) return false;
 
         HANDLE inherited[] = { childInput.value, childOutput.value, childError.value };
-        AttributeList attributes;
+        StdioAttributeList attributes;
         if (!attributes.prepare(inherited, job.value)) return false;
         STARTUPINFOEXW startup = {};
         startup.StartupInfo.cb = sizeof(startup);

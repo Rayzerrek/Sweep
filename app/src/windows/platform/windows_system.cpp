@@ -847,49 +847,21 @@ extern "C" bool sweep_get_arg(size_t index, uint8_t* out_utf8, size_t cap, size_
     return wideToUtf8(gCachedArgv[index], out_utf8, cap, out_len);
 }
 
-extern "C" bool sweep_open_file_dialog(uint8_t* out_utf8, size_t capacity, size_t* out_len) {
+static bool runFileDialog(
+    REFCLSID clsid,
+    DWORD extraFlags,
+    const uint8_t* default_name,
+    size_t default_len,
+    uint8_t* out_utf8,
+    size_t capacity,
+    size_t* out_len
+) {
     if (!out_utf8 || !out_len) return false;
-    SweepComPtr<IFileOpenDialog> dlg;
-    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return false;
+    SweepComPtr<IFileDialog> dlg;
+    if (FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return false;
     DWORD opts = 0;
     dlg->GetOptions(&opts);
-    dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
-    if (HWND owner = sweep_native_window()) SendMessageW(owner, WM_CANCELMODE, 0, 0);
-    if (FAILED(dlg->Show(sweep_native_window()))) return false;
-    SweepComPtr<IShellItem> item;
-    if (FAILED(dlg->GetResult(&item))) return false;
-    PWSTR path = nullptr;
-    if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) || !path) return false;
-    bool ok = wideToUtf8(path, out_utf8, capacity, out_len);
-    CoTaskMemFree(path);
-    return ok;
-}
-
-extern "C" bool sweep_open_folder_dialog(uint8_t* out_utf8, size_t capacity, size_t* out_len) {
-    if (!out_utf8 || !out_len) return false;
-    SweepComPtr<IFileOpenDialog> dlg;
-    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return false;
-    DWORD opts = 0;
-    dlg->GetOptions(&opts);
-    dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST);
-    if (HWND owner = sweep_native_window()) SendMessageW(owner, WM_CANCELMODE, 0, 0);
-    if (FAILED(dlg->Show(sweep_native_window()))) return false;
-    SweepComPtr<IShellItem> item;
-    if (FAILED(dlg->GetResult(&item))) return false;
-    PWSTR path = nullptr;
-    if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) || !path) return false;
-    bool ok = wideToUtf8(path, out_utf8, capacity, out_len);
-    CoTaskMemFree(path);
-    return ok;
-}
-
-extern "C" bool sweep_save_file_dialog(const uint8_t* default_name, size_t default_len, uint8_t* out_utf8, size_t capacity, size_t* out_len) {
-    if (!out_utf8 || !out_len) return false;
-    SweepComPtr<IFileSaveDialog> dlg;
-    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return false;
-    DWORD opts = 0;
-    dlg->GetOptions(&opts);
-    dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT);
+    dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | extraFlags);
     if (default_name && default_len > 0) {
         wchar_t wdef[512];
         if (utf8ToWide(default_name, default_len, wdef, ARRAYSIZE(wdef))) {
@@ -905,6 +877,18 @@ extern "C" bool sweep_save_file_dialog(const uint8_t* default_name, size_t defau
     bool ok = wideToUtf8(path, out_utf8, capacity, out_len);
     CoTaskMemFree(path);
     return ok;
+}
+
+extern "C" bool sweep_open_file_dialog(uint8_t* out_utf8, size_t capacity, size_t* out_len) {
+    return runFileDialog(CLSID_FileOpenDialog, FOS_FILEMUSTEXIST, nullptr, 0, out_utf8, capacity, out_len);
+}
+
+extern "C" bool sweep_open_folder_dialog(uint8_t* out_utf8, size_t capacity, size_t* out_len) {
+    return runFileDialog(CLSID_FileOpenDialog, FOS_PICKFOLDERS | FOS_PATHMUSTEXIST, nullptr, 0, out_utf8, capacity, out_len);
+}
+
+extern "C" bool sweep_save_file_dialog(const uint8_t* default_name, size_t default_len, uint8_t* out_utf8, size_t capacity, size_t* out_len) {
+    return runFileDialog(CLSID_FileSaveDialog, FOS_OVERWRITEPROMPT, default_name, default_len, out_utf8, capacity, out_len);
 }
 
 extern "C" int sweep_theme_preference(void) {
