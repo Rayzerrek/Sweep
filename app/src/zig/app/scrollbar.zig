@@ -50,69 +50,48 @@ fn alpha8(v: f32) u8 {
     return @intFromFloat(@round(@min(@max(v, 0.0), 255.0)));
 }
 
-pub fn computeVertical(viewport: Rect, content_len: f32, scroll: f32, hover_t: f32, has_h_bar: bool) Metrics {
-    const max_scroll = @max(content_len - viewport.height, 0.0);
-    const scrollable = content_len > viewport.height + 1.0 and viewport.height > 48.0;
-    const top_pad: f32 = 4.0;
-    const bottom_pad: f32 = if (has_h_bar) 12.0 else 4.0;
-    const right = viewport.x + viewport.width;
-    const track = Rect{
-        .x = right - track_thickness - 1.0,
-        .y = viewport.y + top_pad,
-        .width = track_thickness,
-        .height = @max(viewport.height - top_pad - bottom_pad, 1.0),
-    };
+pub fn compute(o: Orientation, viewport: Rect, content_len: f32, scroll: f32, hover_t: f32, has_other_bar: bool) Metrics {
+    const vp_len = if (o == .vertical) viewport.height else viewport.width;
+    const max_scroll = @max(content_len - vp_len, 0.0);
+    const scrollable = content_len > vp_len + 1.0 and vp_len > 48.0;
+    const start_pad: f32 = 4.0;
+    const end_pad: f32 = if (has_other_bar) 12.0 else 4.0;
+    const track_len = @max(vp_len - start_pad - end_pad, 1.0);
     const thickness = 4.0 + 3.0 * clamp01(hover_t);
-    const thumb_len = @min(@max(track.height * (viewport.height / @max(content_len, 1.0)), min_thumb), track.height);
+    const thumb_len = @min(@max(track_len * (vp_len / @max(content_len, 1.0)), min_thumb), track_len);
     const ratio = if (max_scroll > 0) clamp01(scroll / max_scroll) else 0.0;
+    const thumb_off = (track_len - thumb_len) * ratio;
+
+    if (o == .vertical) {
+        const right = viewport.x + viewport.width;
+        const track = Rect{ .x = right - track_thickness - 1.0, .y = viewport.y + start_pad, .width = track_thickness, .height = track_len };
+        return .{
+            .hit_rect = .{ .x = right - hit_thickness, .y = viewport.y, .width = hit_thickness, .height = viewport.height },
+            .track_rect = track,
+            .thumb_rect = .{ .x = track.x + track.width - thickness - 1.0, .y = track.y + thumb_off, .width = thickness, .height = thumb_len },
+            .max_scroll = max_scroll,
+            .viewport_len = vp_len,
+            .scrollable = scrollable,
+        };
+    }
+    const bottom = viewport.y + viewport.height;
+    const track = Rect{ .x = viewport.x + start_pad, .y = bottom - track_thickness - 1.0, .width = track_len, .height = track_thickness };
     return .{
-        .hit_rect = .{ .x = right - hit_thickness, .y = viewport.y, .width = hit_thickness, .height = viewport.height },
+        .hit_rect = .{ .x = viewport.x, .y = bottom - hit_thickness, .width = viewport.width - (if (has_other_bar) @as(f32, 10.0) else 0.0), .height = hit_thickness },
         .track_rect = track,
-        .thumb_rect = .{
-            .x = track.x + track.width - thickness - 1.0,
-            .y = track.y + (track.height - thumb_len) * ratio,
-            .width = thickness,
-            .height = thumb_len,
-        },
+        .thumb_rect = .{ .x = track.x + thumb_off, .y = track.y + track.height - thickness - 1.0, .width = thumb_len, .height = thickness },
         .max_scroll = max_scroll,
-        .viewport_len = viewport.height,
+        .viewport_len = vp_len,
         .scrollable = scrollable,
     };
 }
 
+pub fn computeVertical(viewport: Rect, content_len: f32, scroll: f32, hover_t: f32, has_h_bar: bool) Metrics {
+    return compute(.vertical, viewport, content_len, scroll, hover_t, has_h_bar);
+}
+
 pub fn computeHorizontal(viewport: Rect, content_len: f32, scroll: f32, hover_t: f32, has_v_bar: bool) Metrics {
-    const max_scroll = @max(content_len - viewport.width, 0.0);
-    const scrollable = content_len > viewport.width + 1.0 and viewport.width > 48.0;
-    const left_pad: f32 = 4.0;
-    const right_pad: f32 = if (has_v_bar) 12.0 else 4.0;
-    const bottom = viewport.y + viewport.height;
-    const track = Rect{
-        .x = viewport.x + left_pad,
-        .y = bottom - track_thickness - 1.0,
-        .width = @max(viewport.width - left_pad - right_pad, 1.0),
-        .height = track_thickness,
-    };
-    const thickness = 4.0 + 3.0 * clamp01(hover_t);
-    const thumb_len = @min(@max(track.width * (viewport.width / @max(content_len, 1.0)), min_thumb), track.width);
-    const ratio = if (max_scroll > 0) clamp01(scroll / max_scroll) else 0.0;
-    return .{
-        .hit_rect = .{
-            .x = viewport.x,
-            .y = bottom - hit_thickness,
-            .width = viewport.width - (if (has_v_bar) @as(f32, 10.0) else 0.0),
-            .height = hit_thickness,
-        },
-        .track_rect = track,
-        .thumb_rect = .{
-            .x = track.x + (track.width - thumb_len) * ratio,
-            .y = track.y + track.height - thickness - 1.0,
-            .width = thumb_len,
-            .height = thickness,
-        },
-        .max_scroll = max_scroll,
-        .viewport_len = viewport.width,
-        .scrollable = scrollable,
-    };
+    return compute(.horizontal, viewport, content_len, scroll, hover_t, has_v_bar);
 }
 
 pub fn hitTest(m: Metrics, o: Orientation, px: f32, py: f32) HitResult {

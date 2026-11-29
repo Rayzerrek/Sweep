@@ -237,16 +237,47 @@ fn inlineDeleteSelection(app: *App) void {
     }
 }
 
+fn prevCodepoint(buf: []const u8, pos: usize) usize {
+    var p = pos - 1;
+    while (p > 0 and (buf[p] & 0xC0) == 0x80) p -= 1;
+    return p;
+}
+
+fn nextCodepoint(buf: []const u8, pos: usize) usize {
+    var p = pos + 1;
+    while (p < buf.len and (buf[p] & 0xC0) == 0x80) p += 1;
+    return p;
+}
+
+fn isPathWordSep(ch: u8) bool {
+    return ch == ' ' or ch == '.' or ch == '/' or ch == '\\';
+}
+
+fn prevWordBoundary(buf: []const u8, start: usize) usize {
+    var pos = start;
+    while (pos > 0 and buf[pos - 1] == ' ') pos -= 1;
+    while (pos > 0 and !isPathWordSep(buf[pos - 1])) pos -= 1;
+    if (pos == start and pos > 0) pos -= 1;
+    return pos;
+}
+
 pub fn inlineInsertText(app: *App, text: []const u8) void {
-    // Strip newlines from pasted or typed filenames
+    // Strip newlines from pasted or typed filenames in a single slice insert.
+    var stack: [512]u8 = undefined;
+    var filtered_len: usize = 0;
     for (text) |ch| {
         if (ch == '\r' or ch == '\n') continue;
-        inlineDeleteSelection(app);
-        const c = std.math.clamp(app.sidebar_inline_cursor, 0, app.sidebar_inline_buf.items.len);
-        app.sidebar_inline_buf.insert(app.gpa, c, ch) catch return;
-        app.sidebar_inline_cursor = c + 1;
-        app.sidebar_inline_anchor = app.sidebar_inline_cursor;
+        if (filtered_len < stack.len) {
+            stack[filtered_len] = ch;
+            filtered_len += 1;
+        }
     }
+    if (filtered_len == 0) return;
+    inlineDeleteSelection(app);
+    const c = std.math.clamp(app.sidebar_inline_cursor, 0, app.sidebar_inline_buf.items.len);
+    app.sidebar_inline_buf.insertSlice(app.gpa, c, stack[0..filtered_len]) catch return;
+    app.sidebar_inline_cursor = c + filtered_len;
+    app.sidebar_inline_anchor = app.sidebar_inline_cursor;
     ui_layout.resetCursorBlink(app);
     platform.c.sweep_window_invalidate();
 }
@@ -255,7 +286,8 @@ pub fn handleSidebarInlineKey(app: *App, vk: u32, ctrl: bool, shift: bool, alt: 
     if (app.sidebar_inline_kind == .none) return false;
     if (alt) return true;
 
-    const len = app.sidebar_inline_buf.items.len;
+    const buf = app.sidebar_inline_buf.items;
+    const len = buf.len;
     app.sidebar_inline_cursor = @min(app.sidebar_inline_cursor, len);
     app.sidebar_inline_anchor = @min(app.sidebar_inline_anchor, len);
 
@@ -268,42 +300,34 @@ pub fn handleSidebarInlineKey(app: *App, vk: u32, ctrl: bool, shift: bool, alt: 
             'C' => {
                 const s = @min(app.sidebar_inline_anchor, app.sidebar_inline_cursor);
                 const e = @max(app.sidebar_inline_anchor, app.sidebar_inline_cursor);
-                if (e > s) platform.writeClipboard(app.sidebar_inline_buf.items[s..e]);
+                if (e > s) platform.writeClipboard(buf[s..e]);
             },
             'X' => {
                 const s = @min(app.sidebar_inline_anchor, app.sidebar_inline_cursor);
                 const e = @max(app.sidebar_inline_anchor, app.sidebar_inline_cursor);
                 if (e > s) {
-                    platform.writeClipboard(app.sidebar_inline_buf.items[s..e]);
+                    platform.writeClipboard(buf[s..e]);
                     inlineDeleteSelection(app);
                 }
             },
-            'V' => {
-                platform.c.sweep_window_paste_clipboard();
-            },
+            'V' => platform.c.sweep_window_paste_clipboard(),
             0x08 => { // Ctrl+Backspace
                 if (app.sidebar_inline_anchor != app.sidebar_inline_cursor) {
                     inlineDeleteSelection(app);
                 } else if (app.sidebar_inline_cursor > 0) {
-                    var pos = app.sidebar_inline_cursor;
-                    while (pos > 0 and app.sidebar_inline_buf.items[pos - 1] == ' ') pos -= 1;
-                    while (pos > 0 and app.sidebar_inline_buf.items[pos - 1] != ' ' and app.sidebar_inline_buf.items[pos - 1] != '.' and app.sidebar_inline_buf.items[pos - 1] != '/' and app.sidebar_inline_buf.items[pos - 1] != '\\') pos -= 1;
-                    if (pos == app.sidebar_inline_cursor and pos > 0) pos -= 1;
-                    app.sidebar_inline_anchor = pos;
+                    app.sidebar_inline_anchor = prevWordBoundary(buf, app.sidebar_inline_cursor);
                     inlineDeleteSelection(app);
                 }
             },
             0x25 => { // Ctrl+Left
-                var pos = app.sidebar_inline_cursor;
-                while (pos > 0 and app.sidebar_inline_buf.items[pos - 1] == ' ') pos -= 1;
-                while (pos > 0 and app.sidebar_inline_buf.items[pos - 1] != '.' and app.sidebar_inline_buf.items[pos - 1] != '/' and app.sidebar_inline_buf.items[pos - 1] != '\\') pos -= 1;
+                const pos = prevWordBoundary(buf, app.sidebar_inline_cursor);
                 app.sidebar_inline_cursor = pos;
                 if (!shift) app.sidebar_inline_anchor = pos;
             },
             0x27 => { // Ctrl+Right
                 var pos = app.sidebar_inline_cursor;
-                while (pos < len and (app.sidebar_inline_buf.items[pos] == '.' or app.sidebar_inline_buf.items[pos] == '/' or app.sidebar_inline_buf.items[pos] == '\\')) pos += 1;
-                while (pos < len and app.sidebar_inline_buf.items[pos] != '.' and app.sidebar_inline_buf.items[pos] != '/' and app.sidebar_inline_buf.items[pos] != '\\') pos += 1;
+                while (pos < len and isPathWordSep(buf[pos])) pos += 1;
+                while (pos < len and !isPathWordSep(buf[pos])) pos += 1;
                 app.sidebar_inline_cursor = pos;
                 if (!shift) app.sidebar_inline_anchor = pos;
             },
@@ -321,9 +345,7 @@ pub fn handleSidebarInlineKey(app: *App, vk: u32, ctrl: bool, shift: bool, alt: 
             if (app.sidebar_inline_anchor != app.sidebar_inline_cursor) {
                 inlineDeleteSelection(app);
             } else if (app.sidebar_inline_cursor > 0) {
-                var prev = app.sidebar_inline_cursor - 1;
-                while (prev > 0 and (app.sidebar_inline_buf.items[prev] & 0xC0) == 0x80) prev -= 1;
-                app.sidebar_inline_anchor = prev;
+                app.sidebar_inline_anchor = prevCodepoint(buf, app.sidebar_inline_cursor);
                 inlineDeleteSelection(app);
             }
         },
@@ -331,9 +353,7 @@ pub fn handleSidebarInlineKey(app: *App, vk: u32, ctrl: bool, shift: bool, alt: 
             if (app.sidebar_inline_anchor != app.sidebar_inline_cursor) {
                 inlineDeleteSelection(app);
             } else if (app.sidebar_inline_cursor < len) {
-                var next = app.sidebar_inline_cursor + 1;
-                while (next < len and (app.sidebar_inline_buf.items[next] & 0xC0) == 0x80) next += 1;
-                app.sidebar_inline_anchor = next;
+                app.sidebar_inline_anchor = nextCodepoint(buf, app.sidebar_inline_cursor);
                 inlineDeleteSelection(app);
             }
         },
@@ -343,8 +363,7 @@ pub fn handleSidebarInlineKey(app: *App, vk: u32, ctrl: bool, shift: bool, alt: 
                 app.sidebar_inline_cursor = s;
                 app.sidebar_inline_anchor = s;
             } else if (app.sidebar_inline_cursor > 0) {
-                var prev = app.sidebar_inline_cursor - 1;
-                while (prev > 0 and (app.sidebar_inline_buf.items[prev] & 0xC0) == 0x80) prev -= 1;
+                const prev = prevCodepoint(buf, app.sidebar_inline_cursor);
                 app.sidebar_inline_cursor = prev;
                 if (!shift) app.sidebar_inline_anchor = prev;
             }
@@ -355,8 +374,7 @@ pub fn handleSidebarInlineKey(app: *App, vk: u32, ctrl: bool, shift: bool, alt: 
                 app.sidebar_inline_cursor = e;
                 app.sidebar_inline_anchor = e;
             } else if (app.sidebar_inline_cursor < len) {
-                var next = app.sidebar_inline_cursor + 1;
-                while (next < len and (app.sidebar_inline_buf.items[next] & 0xC0) == 0x80) next += 1;
+                const next = nextCodepoint(buf, app.sidebar_inline_cursor);
                 app.sidebar_inline_cursor = next;
                 if (!shift) app.sidebar_inline_anchor = next;
             }

@@ -116,13 +116,8 @@ pub fn openFile(app: *App, path: []const u8) !void {
     }
 }
 
-pub fn openFolder(app: *App, dir_path: []const u8, source: OpenFolderSource) !void {
-    if (!app.initial_layout_pending) ui_commands.stopWorkspaceTools(app, null);
-    try app.tree.setRoot(app.gpa, dir_path);
+fn resetSidebarState(app: *App) void {
     ui_commands.dismissWorkspaceTrustPrompt(app);
-    const prompt_was_pending = app.trust_prompt_pending;
-    app.trust_prompt_pending = source == .explicit;
-    defer if (!prompt_was_pending) ui_commands.queueWorkspaceTrustPrompt(app);
     cancelWorkspaceIndex(app);
     if (app.sidebar_inline_kind != .none) ui_sidebar.cancelSidebarInline(app);
     ui_sidebar.clearDeletedPaths(app);
@@ -135,6 +130,15 @@ pub fn openFolder(app: *App, dir_path: []const u8, source: OpenFolderSource) !vo
     app.sidebar_scroll = 0;
     app.target_sidebar_scroll = 0;
     lifecycle_startup.scheduleSession(app);
+}
+
+pub fn openFolder(app: *App, dir_path: []const u8, source: OpenFolderSource) !void {
+    if (!app.initial_layout_pending) ui_commands.stopWorkspaceTools(app, null);
+    try app.tree.setRoot(app.gpa, dir_path);
+    const prompt_was_pending = app.trust_prompt_pending;
+    resetSidebarState(app);
+    app.trust_prompt_pending = source == .explicit;
+    defer if (!prompt_was_pending) ui_commands.queueWorkspaceTrustPrompt(app);
     app.workspace_index_initial = true;
     if (!app.initial_layout_pending) {
         ui_layout.startSidebarToggle(app, true);
@@ -148,22 +152,10 @@ pub fn openFolder(app: *App, dir_path: []const u8, source: OpenFolderSource) !vo
 pub fn closeFolder(app: *App) void {
     if (app.tree.root_path == null) return;
     app.trust_prompt_pending = false;
-    ui_commands.dismissWorkspaceTrustPrompt(app);
     _ = platform.c.sweep_window_watch_workspace(null, 0, null);
-    cancelWorkspaceIndex(app);
-    ui_sidebar.cancelSidebarInline(app);
-    ui_sidebar.clearDeletedPaths(app);
-    app.context_menu.close();
-    app.pressed_sidebar_btn = null;
     ui_commands.stopWorkspaceTools(app, null);
     app.tree.clear(app.gpa);
-    lifecycle_startup.scheduleSession(app);
-    app.selected_sidebar_node = null;
-    app.hovered_sidebar_row = null;
-    app.hovered_sidebar_action = null;
-    app.last_toggled_dir_idx = null;
-    app.sidebar_scroll = 0;
-    app.target_sidebar_scroll = 0;
+    resetSidebarState(app);
     app.sidebar_focused = false;
 }
 

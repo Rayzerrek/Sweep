@@ -127,12 +127,11 @@ fn sidebarVisibleRowAt(app: *const App, y: f32) ?usize {
 
 fn rowActionAt(x: f32, sb_w: f32, full_w: f32, is_dir: bool) ?SidebarActionKind {
     const slide_x = sb_w - full_w;
-    const rx_del = slide_x + full_w - 26.0;
-    const rx_ren = rx_del - 20.0;
-    const rx_new = rx_ren - 20.0;
-    if (x >= rx_del and x < rx_del + 18.0) return .row_delete;
-    if (x >= rx_ren and x < rx_ren + 18.0) return .row_rename;
-    if (is_dir and x >= rx_new and x < rx_new + 18.0) return .row_new_file;
+    for ([_]SidebarActionKind{ .row_delete, .row_rename, .row_new_file }) |kind| {
+        if (kind == .row_new_file and !is_dir) continue;
+        const rx = render_sidebar.rowActionX(slide_x, full_w, kind);
+        if (x >= rx and x < rx + 18.0) return kind;
+    }
     return null;
 }
 

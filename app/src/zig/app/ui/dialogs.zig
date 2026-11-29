@@ -34,11 +34,7 @@ pub fn makeUserSettingsStruct(app: *const App) platform.UserSettings {
     us.show_line_numbers = app.settings.show_line_numbers;
     us.highlight_active_line = app.settings.highlight_active_line;
     us.cursor_blink = app.settings.cursor_blink;
-    us.theme_mode = switch (app.settings.theme) {
-        .dark => 0,
-        .light => 1,
-        .auto => 2,
-    };
+    us.theme_mode = @intFromEnum(app.settings.theme);
     us.transparent_background = app.settings.transparent_background;
     @memcpy(&us.font_family, &app.settings.font_family);
     return us;
@@ -332,22 +328,13 @@ pub fn onDialogEvent(
                 platform.c.sweep_window_set_transparent_background(us.transparent_background);
             }
             app.settings.setFontFamily(new_fam);
-            const new_theme: theme.Choice = switch (us.theme_mode) {
-                0 => .dark,
-                1 => .light,
-                else => .auto,
-            };
+            const new_theme: theme.Choice = std.enums.fromInt(theme.Choice, us.theme_mode) orelse .auto;
             if (new_theme != app.settings.theme) {
                 if (new_theme == .auto) ui_layout.refreshSystemAppearance(app);
                 ui_layout.saveThemeChoice(app, new_theme);
             }
 
-            for (app.docs.items) |d| {
-                d.tab_size = lifecycle_workspace.effectiveTabSize(app, d.language);
-                d.insert_spaces = app.settings.insert_spaces;
-                d.auto_closing_brackets = app.settings.auto_closing_brackets;
-                d.auto_indent = app.settings.auto_indent;
-            }
+            for (app.docs.items) |d| lifecycle_workspace.applyDocSettings(app, d);
             ui_layout.syncPlatformThemeAndMetrics(app);
             if (font_changed) ui_layout.applyFontSettings(app) else ui_layout.layoutWorkspace(app);
             ui_layout.resetCursorBlink(app);

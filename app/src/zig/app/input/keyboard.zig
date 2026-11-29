@@ -26,14 +26,14 @@ fn isModifierVk(vk: u32) bool {
     return vk == 0x10 or vk == 0x11 or vk == 0x12;
 }
 
-fn copySelectionToClipboard(app: *App, doc: *Document) void {
+pub fn copySelectionToClipboard(app: *App, doc: *Document) void {
     if (doc.copyText(app.gpa)) |txt| {
         defer app.gpa.free(txt);
         platform.writeClipboard(txt);
     } else |_| {}
 }
 
-fn cutSelectionToClipboard(app: *App, doc: *Document, now: i64) void {
+pub fn cutSelectionToClipboard(app: *App, doc: *Document, now: i64) void {
     if (doc.cutText(app.gpa, now)) |txt| {
         defer app.gpa.free(txt);
         platform.writeClipboard(txt);
@@ -256,18 +256,8 @@ fn scrollEditorShortcut(app: *App, doc: *Document, down: bool, page: bool) void 
 }
 
 fn handleCompletionKey(app: *App, vk: u32, ctrl: bool, shift: bool, alt: bool) bool {
-    const explicit_completion = app.lsp_enabled and ctrl and !shift and !alt and vk == 0x20;
-    if (if (explicit_completion or app.lsp.items.items.len != 0) ui_lsp.completionEditor(app) else null) |doc| {
-        if (explicit_completion) {
-            if (doc.path) |path| {
-                if (lsp_mod.supports(path) and doc.cursors.items.items.len == 1 and doc.cursors.primarySelection().isEmpty()) {
-                    ui_lsp.dismissCompletion(app);
-                    app.lsp.requestExplicit(app.gpa, doc, app.tree.root_path) catch {};
-                    ui_lsp.reportLspFailure(app);
-                    return true;
-                }
-            }
-        }
+    if (app.lsp.items.items.len == 0) return false;
+    if (ui_lsp.completionEditor(app)) |doc| {
         const completion_key = switch (vk) {
             0x09, 0x0D, 0x1B, 0x21, 0x22, 0x26, 0x28 => true,
             else => false,

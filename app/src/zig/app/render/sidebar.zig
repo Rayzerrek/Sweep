@@ -13,6 +13,16 @@ pub fn headerActionX(width: f32, action: u8) f32 {
     return width - 96.0 + 22.0 * @as(f32, @floatFromInt(action));
 }
 
+pub fn rowActionX(slide_x: f32, full_w: f32, kind: app_mod.SidebarActionKind) f32 {
+    const right = slide_x + full_w - 26.0;
+    return switch (kind) {
+        .row_delete => right,
+        .row_rename => right - 20.0,
+        .row_new_file => right - 40.0,
+        else => right,
+    };
+}
+
 pub fn render(app: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette, m: settings_mod.UiMetrics) void {
     const sr = ui_layout.sidebarRect(app);
     if (sr.width <= 0.5) return;
@@ -155,9 +165,9 @@ pub fn render(app: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette, m: se
         platform.drawTextUi(slide_x + indent + 14, ry + 3, @max(full_w - indent - action_reserve, 20.0), row_h - 4, node.name, if (node.is_dir) 1 else 0, label_col, 255);
 
         if (is_row_hover) {
-            const rx_del = slide_x + full_w - 26.0;
-            const rx_ren = rx_del - 20.0;
-            const rx_new = rx_ren - 20.0;
+            const rx_del = rowActionX(slide_x, full_w, .row_delete);
+            const rx_ren = rowActionX(slide_x, full_w, .row_rename);
+            const rx_new = rowActionX(slide_x, full_w, .row_new_file);
             const ay = ry + 3.0;
 
             if (node.is_dir) {

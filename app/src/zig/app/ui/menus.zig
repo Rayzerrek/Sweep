@@ -184,24 +184,8 @@ pub fn executeContextMenuAction(app: *App, action: context_menu_mod.Action) void
         },
         .sb_collapse_all => ui_sidebar.collapseAllFolders(app),
         .sb_close_folder => lifecycle_workspace.closeFolder(app),
-        .ed_cut => {
-            if (app.activeEditorDoc()) |d| {
-                if (d.cutText(app.gpa, platform.tickMs())) |txt| {
-                    defer app.gpa.free(txt);
-                    platform.writeClipboard(txt);
-                    ui_lsp.markDocChanged(app, d);
-                    ui_layout.updateWindowTitle(app);
-                } else |_| {}
-            }
-        },
-        .ed_copy => {
-            if (app.activeEditorDoc()) |d| {
-                if (d.copyText(app.gpa)) |txt| {
-                    defer app.gpa.free(txt);
-                    platform.writeClipboard(txt);
-                } else |_| {}
-            }
-        },
+        .ed_cut => if (app.activeEditorDoc()) |d| @import("../input/keyboard.zig").cutSelectionToClipboard(app, d, platform.tickMs()),
+        .ed_copy => if (app.activeEditorDoc()) |d| @import("../input/keyboard.zig").copySelectionToClipboard(app, d),
         .ed_paste, .term_paste => platform.c.sweep_window_paste_clipboard(),
         .ed_select_all => {
             if (app.activeEditorDoc()) |d| d.cursors.selectAll(app.gpa, &d.table) catch {};

@@ -203,18 +203,8 @@ pub const PaneTree = struct {
     }
 
     pub fn findLeaf(self: *const PaneTree, pane_id: u32) ?*PaneSlot {
-        return findLeafIn(self.root, pane_id);
-    }
-
-    fn findLeafIn(node_opt: ?*SplitNode, pane_id: u32) ?*PaneSlot {
-        const node = node_opt orelse return null;
-        switch (node.kind) {
-            .leaf => |*leaf| return if (leaf.id == pane_id) leaf else null,
-            .branch => |b| {
-                if (findLeafIn(b.first, pane_id)) |found| return found;
-                return findLeafIn(b.second, pane_id);
-            },
-        }
+        const node = findNodeWithLeaf(self.root, pane_id) orelse return null;
+        return &node.kind.leaf;
     }
 
     pub fn focusedLeaf(self: *const PaneTree) ?*PaneSlot {
