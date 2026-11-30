@@ -21,10 +21,12 @@ pub const Tab = struct {
     caret: usize = 0,
     scroll_x: ?f32 = null,
     scroll_y: ?f32 = null,
+    wrap_columns: ?u16 = null,
     recovery: ?Recovery = null,
 
     pub fn view(self: Tab) Document.View {
-        return .{ .caret = self.caret, .scroll_x = self.scroll_x, .scroll_y = self.scroll_y };
+        const cols = self.wrap_columns orelse 0;
+        return .{ .caret = self.caret, .scroll_x = self.scroll_x, .scroll_y = self.scroll_y, .wrap_columns = if (cols >= 3 and cols <= 4096) cols else null };
     }
 };
 pub const Session = struct {

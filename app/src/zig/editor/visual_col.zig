@@ -56,6 +56,29 @@ inline fn decodeGlyph(slice: []const u8) Glyph {
     return .{ .len = seq_len, .width = codepointWidth(cp) };
 }
 
+/// The longest prefix fitting in `columns`, without splitting a UTF-8 codepoint.
+/// Always make progress if the first glyph is wider than the row.
+pub fn fittingPrefix(bytes: []const u8, columns: usize, tab_size: u8) usize {
+    const ts: usize = @max(tab_size, 1);
+    var i: usize = 0;
+    var col: usize = 0;
+    while (i < bytes.len) {
+        const ascii = scanAsciiNonTab(bytes[i..][0..@min(bytes.len - i, columns - col)]);
+        i += ascii;
+        col += ascii;
+        if (i == bytes.len) break;
+        const glyph: Glyph = switch (bytes[i]) {
+            '\t' => .{ .len = 1, .width = ts - (col % ts) },
+            0...8, 10...127 => .{ .len = 1, .width = 1 },
+            else => decodeGlyph(bytes[i..]),
+        };
+        if (glyph.width > columns - col) return if (i == 0) glyph.len else i;
+        col += glyph.width;
+        i += glyph.len;
+    }
+    return i;
+}
+
 pub fn visualColAtByte(line: []const u8, byte_offset: usize, tab_size: u8) usize {
     const limit = @min(byte_offset, line.len);
     return visualSpanWidth(line[0..limit], 0, tab_size);
@@ -174,4 +197,14 @@ test "visual column handles tabs, Polish UTF-8, and emoji" {
     defer scratch.deinit(std.testing.allocator);
     const expanded = try expandTabs(std.testing.allocator, "a\tb", 1, 4, &scratch);
     try std.testing.expectEqualStrings("a  b", expanded);
+}
+
+test "fittingPrefix respects tabs, wide glyphs, combining marks, and makes progress" {
+    try std.testing.expectEqual(@as(usize, 0), fittingPrefix("", 8, 4));
+    try std.testing.expectEqual(@as(usize, 4), fittingPrefix("😀x", 1, 4));
+    try std.testing.expectEqual(@as(usize, 1), fittingPrefix("a😀x", 2, 4));
+    try std.testing.expectEqual(@as(usize, 1), fittingPrefix("\tx", 2, 4));
+    // Combining mark stays with its base character at the column limit.
+    const combining = "a\u{0301}b";
+    try std.testing.expectEqual(@as(usize, 3), fittingPrefix(combining, 1, 4));
 }

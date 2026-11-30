@@ -58,12 +58,12 @@ fn decodeAbsolute(gpa: std.mem.Allocator, wide: []const u16) ![]u8 {
     return raw;
 }
 
-pub const FileContents = enum { bytes, text };
+pub const FileContents = enum { bytes, text, stable_text };
 
 pub fn readFileAlloc(gpa: std.mem.Allocator, path: []const u8, contents: FileContents) ![]u8 {
     var ptr: ?[*]u8 = null;
     var len: usize = 0;
-    switch (c.sweep_read_file(path.ptr, path.len, contents == .text, @ptrCast(&ptr), &len)) {
+    switch (c.sweep_read_file(path.ptr, path.len, contents != .bytes, contents == .stable_text, @ptrCast(&ptr), &len)) {
         c.SWEEP_FILE_READ_OK => {},
         c.SWEEP_FILE_TOO_LARGE => return error.FileTooLarge,
         c.SWEEP_FILE_CONTAINS_NUL => return error.UnsupportedTextFile,
@@ -72,7 +72,7 @@ pub fn readFileAlloc(gpa: std.mem.Allocator, path: []const u8, contents: FileCon
     if (len == 0) return &.{};
     const bytes = ptr.?[0..len];
     errdefer c.sweep_free_buffer(ptr);
-    if (contents == .text and !std.unicode.utf8ValidateSlice(bytes)) return error.UnsupportedTextFile;
+    if (contents != .bytes and !std.unicode.utf8ValidateSlice(bytes)) return error.UnsupportedTextFile;
     // For byte-aligned allocations the app's C allocator also frees with libc free().
     if (gpa.vtable == std.heap.c_allocator.vtable) return bytes;
     const copy = try gpa.dupe(u8, bytes);

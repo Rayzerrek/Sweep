@@ -62,6 +62,7 @@ pub const PieceTable = struct {
     last_insert_piece: usize = 0,
     revision: u64 = 0,
     change_observer: ?ChangeObserver = null,
+    wrap_cache: @import("wrap.zig").CacheSet = .{},
 
     pub const ChangeObserver = struct {
         context: *anyopaque,
@@ -69,8 +70,17 @@ pub const PieceTable = struct {
         before: *const fn (*anyopaque, *const PieceTable, usize, usize, []const u8) void,
     };
 
-    fn notifyChange(self: *PieceTable, start: usize, end: usize, text: []const u8) void {
+    fn notifyChange(self: *PieceTable, start: usize, end: usize, text: []const u8, added_breaks: usize) void {
         if (self.change_observer) |observer| observer.before(observer.context, self, start, end, text);
+        if (self.wrap_cache.hasCache()) {
+            const first = self.offsetToLineCol(start).line;
+            const last = if (end == start) first else self.offsetToLineCol(end).line;
+            self.wrap_cache.changed(first, last + 1, first + added_breaks + 1);
+        }
+    }
+
+    fn observesChanges(self: *const PieceTable) bool {
+        return self.change_observer != null or self.wrap_cache.hasCache();
     }
 
     pub fn initEmpty() PieceTable {
@@ -161,6 +171,7 @@ pub const PieceTable = struct {
         gpa.free(self.original_newlines);
         self.add.deinit(gpa);
         self.pieces.deinit(gpa);
+        self.wrap_cache.deinit(gpa);
         self.* = undefined;
     }
 
@@ -259,7 +270,7 @@ pub const PieceTable = struct {
             if (last_end == offset and self.last_insert_piece < self.pieces.items.len) {
                 const piece = &self.pieces.items[self.last_insert_piece];
                 if (piece.doc_offset + piece.len == offset and piece.source == .add and piece.start + piece.len == add_start) {
-                    self.notifyChange(offset, offset, text);
+                    self.notifyChange(offset, offset, text, added_breaks);
                     self.revision +%= 1;
                     piece.len += text.len;
                     piece.line_breaks += added_breaks;
@@ -283,10 +294,10 @@ pub const PieceTable = struct {
         };
 
         const loc = self.locateOffset(offset);
-        if (self.change_observer != null) {
+        if (self.observesChanges()) {
             const extra: usize = if (loc.piece_idx == self.pieces.items.len or loc.in_piece == 0) 1 else 2;
             try self.pieces.ensureUnusedCapacity(gpa, extra);
-            self.notifyChange(offset, offset, text);
+            self.notifyChange(offset, offset, text, added_breaks);
         }
         var inserted_idx = loc.piece_idx;
         if (loc.piece_idx == self.pieces.items.len) {
@@ -378,8 +389,8 @@ pub const PieceTable = struct {
             count += 1;
         }
         // Replacing one piece by two is the only delete path that can grow the list.
-        if (self.change_observer != null and count > replace_len) try self.pieces.ensureUnusedCapacity(gpa, count - replace_len);
-        if (self.change_observer != null) self.notifyChange(start, end, "");
+        if (self.observesChanges() and count > replace_len) try self.pieces.ensureUnusedCapacity(gpa, count - replace_len);
+        self.notifyChange(start, end, "", 0);
         try self.pieces.replaceRange(gpa, replace_start, replace_len, buf[0..count]);
 
         self.recomputeOffsetsFrom(@min(start_loc.piece_idx, self.pieces.items.len));

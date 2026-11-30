@@ -43,8 +43,9 @@
 
 bool sweep_lsp_drain_output_internal(const SweepWindowCallbacks& callbacks);
 void sweep_lsp_detach_window_internal(HWND hwnd);
-HANDLE sweep_start_workspace_watch_internal(HWND window, UINT message, WPARAM generation,
-                                            const uint8_t* path, size_t len, SweepWorkspacePathFilter filter);
+HANDLE sweep_start_directory_watch_internal(HWND window, UINT message, WPARAM generation,
+                                            const uint8_t* path, size_t len, SweepWorkspacePathFilter filter,
+                                            SweepFileNameMask name_mask);
 
 namespace {
 
@@ -60,6 +61,8 @@ constexpr UINT kFormatterDoneMessage = WM_APP + 4;
 constexpr UINT kWorkspaceChangedMessage = WM_APP + 6;
 constexpr UINT kWorkspaceIndexDoneMessage = WM_APP + 7;
 constexpr UINT kWorkspaceTrustPromptMessage = WM_APP + 8;
+constexpr UINT kOpenFilesChangedMessage = WM_APP + 9;
+constexpr UINT kFileReloadDoneMessage = WM_APP + 10;
 constexpr UINT_PTR kWorkspaceIndexTimerId = 8;
 
 HWND mainHwnd = nullptr;
@@ -514,6 +517,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         gMouseHiddenForTyping = false;
         sweep_window_invalidate();
         if (LOWORD(wp) != WA_INACTIVE) {
+            if (gCallbacks.window_activated) gCallbacks.window_activated(gCallbacks.context);
             activateOwnedDialogIfBlocking();
             break;
         }
@@ -959,6 +963,12 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case kWorkspaceIndexDoneMessage:
         if (gCallbacks.workspace_index_wake) gCallbacks.workspace_index_wake(gCallbacks.context);
         return 0;
+    case kOpenFilesChangedMessage:
+        if (gCallbacks.files_changed) gCallbacks.files_changed(gCallbacks.context, wp, static_cast<uint64_t>(lp));
+        return 0;
+    case kFileReloadDoneMessage:
+        if (gCallbacks.file_reload_done) gCallbacks.file_reload_done(gCallbacks.context);
+        return 0;
     case WM_CLOSE:
         if (!gStartupComplete) {
             gCloseAfterStartup = true;
@@ -1118,10 +1128,25 @@ extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test)
 
     if (smoke_test) {
         renderCurrentFrame();
+        int result = 0;
+        if (callbacks.smoke_test_file_changes) {
+            wchar_t tempDir[MAX_PATH], file[MAX_PATH];
+            const DWORD len = GetTempPathW(ARRAYSIZE(tempDir), tempDir);
+            if (!len || len >= ARRAYSIZE(tempDir) || !GetTempFileNameW(tempDir, L"swp", 0, file)) {
+                result = 2;
+            } else {
+                char utf8[MAX_PATH * 3];
+                const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, file, -1, utf8, sizeof(utf8), nullptr, nullptr);
+                if (!size || !callbacks.smoke_test_file_changes(callbacks.context, reinterpret_cast<const uint8_t*>(utf8), size - 1))
+                    result = 2;
+                DeleteFileW(file);
+            }
+        }
+        if (result == 0) renderCurrentFrame();
         DestroyWindow(mainHwnd);
         mainHwnd = nullptr;
         CoUninitialize();
-        return 0;
+        return result;
     }
 
     ShowWindow(mainHwnd, initialShowCmd);
@@ -1150,6 +1175,13 @@ extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test)
     mainHwnd = nullptr;
     CoUninitialize();
     return static_cast<int>(msg.wParam);
+}
+
+extern "C" void sweep_window_smoke_pump(void) {
+    if (!gSmokeTestMode) return;
+    MsgWaitForMultipleObjectsEx(0, nullptr, 20, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    MSG msg;
+    while (PeekMessageW(&msg, mainHwnd, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
 }
 
 extern "C" void sweep_window_invalidate(void) {
@@ -1254,10 +1286,29 @@ extern "C" bool sweep_window_watch_workspace(const uint8_t* path, size_t len, Sw
         gWorkspaceWatchStop = nullptr;
     }
     if (mainHwnd && path && filter) {
-        gWorkspaceWatchStop = sweep_start_workspace_watch_internal(mainHwnd, kWorkspaceChangedMessage,
-                                                                   gWorkspaceWatchGeneration, path, len, filter);
+        gWorkspaceWatchStop = sweep_start_directory_watch_internal(mainHwnd, kWorkspaceChangedMessage,
+                                                                   gWorkspaceWatchGeneration, path, len, filter, nullptr);
     }
     return gWorkspaceWatchStop != nullptr;
+}
+
+extern "C" void* sweep_window_watch_open_files(const uint8_t* dir, size_t len, size_t id, SweepFileNameMask name_mask) {
+    if (!mainHwnd || !name_mask) return nullptr;
+    return sweep_start_directory_watch_internal(mainHwnd, kOpenFilesChangedMessage, id, dir, len, nullptr, name_mask);
+}
+
+extern "C" void sweep_window_stop_open_file_watch(void* stop) {
+    if (!stop) return;
+    SetEvent(static_cast<HANDLE>(stop));
+    CloseHandle(static_cast<HANDLE>(stop));
+}
+
+extern "C" void sweep_window_post_file_reload_done(void* target) {
+    HWND hwnd = static_cast<HWND>(target);
+    while (!PostMessageW(hwnd, kFileReloadDoneMessage, 0, 0) &&
+           GetLastError() == ERROR_NOT_ENOUGH_QUOTA && IsWindow(hwnd)) {
+        Sleep(1);
+    }
 }
 
 extern "C" void* sweep_window_workspace_index_target() { return mainHwnd; }

@@ -9,13 +9,15 @@ Native Windows x64 application package for Sweep (Zig 0.17.1 + C++23 / Win32 / D
 - `src/windows/` — Win32 borderless frame, D3D12 + DirectWrite renderer, ConPTY backend, system helpers, and native modals
 - `vendor/` — Lua 5.4.8 source, `ghostty-vt.dll` + headers, and Windows `conpty.dll` + `OpenConsole.exe`
 
-## Commands (via Pixi from repository root)
+## Commands
+
+With Zig 0.17.1 on your `PATH`, run these from `app/`:
 
 ```powershell
-pixi run fmt-check
-pixi run test-core
-pixi run build
-pixi run build-release
-pixi run test
-pixi run run
+zig fmt --check build.zig build.zig.zon src tools
+zig build test-core
+zig build
+zig build -Drelease
+zig build test
+zig build run
 ```

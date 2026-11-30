@@ -6,6 +6,7 @@ const lsp_mod = @import("../lsp.zig");
 const workspace_trust = @import("../workspace_trust.zig");
 const app_mod = @import("../state.zig");
 const lifecycle_save = @import("../lifecycle/save.zig");
+const lifecycle_reload = @import("../lifecycle/reload.zig");
 const lifecycle_startup = @import("../lifecycle/startup.zig");
 const lifecycle_terminal = @import("../lifecycle/terminal.zig");
 const lifecycle_workspace = @import("../lifecycle/workspace.zig");
@@ -91,6 +92,15 @@ pub fn executeCommand(app: *App, cmd: CommandId) void {
         .theme_light => ui_layout.setTheme(app, .light),
         .focus_next_region => cycleRegionFocus(app, false),
         .toggle_line_numbers => app.settings.show_line_numbers = !app.settings.show_line_numbers,
+        .toggle_word_wrap => {
+            app.settings.word_wrap = !app.settings.word_wrap;
+            for (app.docs.items) |d| {
+                for (d.cursors.items.items) |*sel| sel.preferred_col = null;
+            }
+            if (doc_opt) |d| {
+                if (app.panes.focusedLeaf()) |leaf| ui_layout.ensureCaretVisible(app, d, leaf);
+            }
+        },
         .toggle_cursor_blink => {
             app.settings.cursor_blink = !app.settings.cursor_blink;
             ui_layout.resetCursorBlink(app);
@@ -128,11 +138,13 @@ pub fn executeCommand(app: *App, cmd: CommandId) void {
         },
         .undo => if (doc_opt) |d| {
             _ = d.undo(app.gpa) catch {};
+            lifecycle_reload.checkAfterUndo(app, d);
             ui_lsp.markDocChanged(app, d);
             ui_layout.updateWindowTitle(app);
         },
         .redo => if (doc_opt) |d| {
             _ = d.redo(app.gpa) catch {};
+            lifecycle_reload.checkAfterUndo(app, d);
             ui_lsp.markDocChanged(app, d);
             ui_layout.updateWindowTitle(app);
         },

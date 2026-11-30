@@ -1,6 +1,7 @@
 const std = @import("std");
 const platform = @import("../../windows/platform.zig");
 const doc_mod = @import("../../editor/document.zig");
+const wrap = @import("../../editor/wrap.zig");
 const pane_tree = @import("../../workspace/pane_tree.zig");
 const config_mod = @import("../config.zig");
 const session_mod = @import("../session.zig");
@@ -9,6 +10,7 @@ const ui_commands = @import("../ui/commands.zig");
 const ui_layout = @import("../ui/layout.zig");
 const ui_lsp = @import("../ui/lsp_bridge.zig");
 const lifecycle_workspace = @import("workspace.zig");
+const lifecycle_reload = @import("reload.zig");
 
 const App = app_mod.App;
 const Document = doc_mod.Document;
@@ -227,8 +229,11 @@ pub fn restoreDocView(app: *App, doc: *Document, view: Document.View) void {
         return;
     }
     doc.pending_view = null;
-    const caret_y = app.ed_cell_h * @as(f32, @floatFromInt(doc.table.offsetToLineCol(caret).line));
-    const max_y = app.ed_cell_h * @as(f32, @floatFromInt(doc.lineCount() - 1));
+    const cols = if (wrap.supports(&doc.table)) view.wrap_columns else null;
+    const rows = wrap.CacheSet.prepare(&doc.table, app.gpa, cols, doc.tab_size);
+    doc.wrap_scroll_columns = if (rows.cache != null) cols else null;
+    const caret_y = app.ed_cell_h * @as(f32, @floatFromInt(rows.rowForOffset(caret).index));
+    const max_y = app.ed_cell_h * @as(f32, @floatFromInt(rows.count() - 1));
     const max_x = app.ed_cell_w * @as(f32, @floatFromInt(doc.table.totalBytes())) * @as(f32, @floatFromInt(doc.tab_size));
     doc.scroll_y = @min(view.scroll_y orelse caret_y, max_y);
     doc.target_scroll_y = doc.scroll_y;
@@ -245,6 +250,7 @@ pub fn ensureDocLoaded(app: *App, doc: *Document) bool {
     doc.deinit(app.gpa);
     doc.* = loaded;
     restoreDocView(app, doc, view);
+    lifecycle_reload.attach(app, doc);
     return true;
 }
 
@@ -288,6 +294,7 @@ pub fn rememberSession(app: *App) !void {
             .caret = doc.cursors.primarySelection().head,
             .scroll_x = doc.target_scroll_x,
             .scroll_y = doc.target_scroll_y,
+            .wrap_columns = doc.wrap_scroll_columns,
         };
         const dirty = doc.isDirty() and std.mem.indexOfScalar(u32, app.quit_discarded.items, doc.id) == null;
         const key = if (!dirty) null else if (doc.recovery_key != null and doc.recovery_revision == doc.table.revision)
@@ -312,6 +319,7 @@ pub fn rememberSession(app: *App) !void {
             .caret = view.caret,
             .scroll_x = view.scroll_x,
             .scroll_y = view.scroll_y,
+            .wrap_columns = view.wrap_columns,
             .recovery = if (key) |snapshot| .{ .key = snapshot, .base = doc.disk_digest } else null,
         };
     }
@@ -412,6 +420,7 @@ pub fn finishInitialLayout(app: *App) void {
     }
     ui_layout.layoutWorkspace(app);
     for (app.docs.items) |doc| {
+        lifecycle_reload.attach(app, doc);
         if (doc.pending_view) |view| {
             restoreDocView(app, doc, view);
             if (view.scroll_y == null) {

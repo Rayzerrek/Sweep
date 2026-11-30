@@ -172,32 +172,50 @@ extern "C" bool sweep_clipboard_write(const uint8_t* utf8, size_t len) {
     return true;
 }
 
-extern "C" int sweep_read_file(const uint8_t* path_utf8, size_t path_len, bool text_only, uint8_t** out_bytes, size_t* out_len) {
-    if (!out_bytes || !out_len || !path_utf8 || path_len == 0) return SWEEP_FILE_READ_FAILED;
-    *out_bytes = nullptr;
-    *out_len = 0;
+static constexpr int kRetryFileRead = -1;
 
-    wchar_t wpath[4096];
-    if (!utf8ToWide(path_utf8, path_len, wpath, ARRAYSIZE(wpath))) return SWEEP_FILE_READ_FAILED;
-    HANDLE file = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return SWEEP_FILE_READ_FAILED;
+static int readFileAttempt(const wchar_t* path, bool text_only, bool stable, uint8_t** out_bytes, size_t* out_len) {
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        const DWORD err = GetLastError();
+        // Atomic replace/delete-pending on NTFS can transiently surface as ACCESS_DENIED.
+        return stable && (err == ERROR_SHARING_VIOLATION || err == ERROR_ACCESS_DENIED)
+                   ? kRetryFileRead
+                   : SWEEP_FILE_READ_FAILED;
+    }
+    const int interrupted = stable ? kRetryFileRead : SWEEP_FILE_READ_FAILED;
     struct CloseFile {
         HANDLE handle;
         ~CloseFile() { CloseHandle(handle); }
     } close{file};
 
+    // A background reload must not lock out a save. Reject reads that race a
+    // write instead of holding a restrictive share mode on an editor's file.
+    FILE_BASIC_INFO before = {};
+    const bool check_times = stable && GetFileInformationByHandleEx(file, FileBasicInfo, &before, sizeof(before));
     LARGE_INTEGER size = {};
     if (GetFileType(file) != FILE_TYPE_DISK || !GetFileSizeEx(file, &size) || size.QuadPart < 0) return SWEEP_FILE_READ_FAILED;
+    const auto stillCurrent = [&] {
+        if (!stable) return true;
+        LARGE_INTEGER after_size;
+        if (!GetFileSizeEx(file, &after_size) || after_size.QuadPart != size.QuadPart) return false;
+        if (!check_times) return true;
+        FILE_BASIC_INFO after;
+        return GetFileInformationByHandleEx(file, FileBasicInfo, &after, sizeof(after)) &&
+               after.ChangeTime.QuadPart == before.ChangeTime.QuadPart &&
+               after.LastWriteTime.QuadPart == before.LastWriteTime.QuadPart;
+    };
     if (size.QuadPart > 256LL * 1024LL * 1024LL) return SWEEP_FILE_TOO_LARGE;
     const size_t total = static_cast<size_t>(size.QuadPart);
-    if (!total) return SWEEP_FILE_READ_OK;
+    if (!total) return stillCurrent() ? SWEEP_FILE_READ_OK : interrupted;
 
     // Probe the same open file before allocating a full buffer for a likely binary.
     uint8_t prefix[8192];
     DWORD read_prefix = 0;
     if (text_only && total > sizeof(prefix)) {
-        if (!ReadFile(file, prefix, sizeof(prefix), &read_prefix, nullptr) || read_prefix != sizeof(prefix)) return SWEEP_FILE_READ_FAILED;
-        if (memchr(prefix, 0, read_prefix)) return SWEEP_FILE_CONTAINS_NUL;
+        if (!ReadFile(file, prefix, sizeof(prefix), &read_prefix, nullptr) || read_prefix != sizeof(prefix)) return interrupted;
+        if (memchr(prefix, 0, read_prefix)) return stillCurrent() ? SWEEP_FILE_CONTAINS_NUL : interrupted;
     }
 
     uint8_t* buf = static_cast<uint8_t*>(malloc(total));
@@ -210,17 +228,36 @@ extern "C" int sweep_read_file(const uint8_t* path_utf8, size_t path_len, bool t
         DWORD got = 0;
         if (!ReadFile(file, buf + read_total, chunk, &got, nullptr) || got == 0) {
             free(buf);
-            return SWEEP_FILE_READ_FAILED;
+            return interrupted;
         }
         if (text_only && memchr(buf + read_total, 0, got)) {
             free(buf);
-            return SWEEP_FILE_CONTAINS_NUL;
+            return stillCurrent() ? SWEEP_FILE_CONTAINS_NUL : interrupted;
         }
         read_total += got;
+    }
+    if (!stillCurrent()) {
+        free(buf);
+        return interrupted;
     }
     *out_bytes = buf;
     *out_len = total;
     return SWEEP_FILE_READ_OK;
+}
+
+extern "C" int sweep_read_file(const uint8_t* path_utf8, size_t path_len, bool text_only, bool stable, uint8_t** out_bytes, size_t* out_len) {
+    if (!out_bytes || !out_len || !path_utf8 || path_len == 0) return SWEEP_FILE_READ_FAILED;
+    *out_bytes = nullptr;
+    *out_len = 0;
+    wchar_t path[4096];
+    if (!utf8ToWide(path_utf8, path_len, path, ARRAYSIZE(path))) return SWEEP_FILE_READ_FAILED;
+    for (int attempt = 0;; ++attempt) {
+        const int result = readFileAttempt(path, text_only, stable, out_bytes, out_len);
+        if (result != kRetryFileRead) return result;
+        if (attempt == 5) return SWEEP_FILE_READ_FAILED;
+        // Only background reloads retry interrupted reads while a writer finishes.
+        Sleep(50);
+    }
 }
 
 extern "C" void sweep_free_buffer(uint8_t* ptr) {
@@ -231,7 +268,7 @@ extern "C" bool sweep_write_file(const uint8_t* path_utf8, size_t path_len, cons
     if (!path_utf8 || path_len == 0) return false;
     wchar_t wpath[4096];
     if (!utf8ToWide(path_utf8, path_len, wpath, ARRAYSIZE(wpath))) return false;
-    HANDLE file = CreateFileW(wpath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE file = CreateFileW(wpath, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
 
     size_t written_total = 0;

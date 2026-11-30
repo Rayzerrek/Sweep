@@ -3,6 +3,7 @@ const std = @import("std");
 test {
     _ = @import("editor/piece_table.zig");
     _ = @import("editor/visual_col.zig");
+    _ = @import("editor/wrap.zig");
     _ = @import("editor/cursor.zig");
     _ = @import("editor/history.zig");
     _ = @import("editor/syntax.zig");
@@ -13,6 +14,7 @@ test {
     _ = @import("app/lsp.zig");
     _ = @import("app/formatter.zig");
     _ = @import("app/motion.zig");
+    _ = @import("app/editor_view.zig");
     _ = @import("app/tab_bar.zig");
     _ = @import("app/session.zig");
     _ = @import("workspace/fuzzy.zig");

@@ -126,6 +126,7 @@ typedef enum {
 } SweepModifiers;
 
 typedef bool (*SweepWorkspacePathFilter)(const uint16_t* relative_path, size_t len);
+typedef uint64_t (*SweepFileNameMask)(const uint16_t* name, size_t len);
 
 typedef struct {
     void* context;
@@ -160,6 +161,10 @@ typedef struct {
     void (*workspace_trust_prompt)(void* ctx);
     // Called on the window thread when Windows theme or accent color changes.
     void (*system_theme_changed)(void* ctx);
+    void (*files_changed)(void* ctx, size_t watch_id, uint64_t name_mask);
+    void (*file_reload_done)(void* ctx);
+    void (*window_activated)(void* ctx);
+    bool (*smoke_test_file_changes)(void* ctx, const uint8_t* path, size_t len);
 } SweepWindowCallbacks;
 
 typedef struct {
@@ -170,6 +175,7 @@ typedef struct {
 
 // Window & renderer lifecycle
 int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test);
+void sweep_window_smoke_pump(void);
 void sweep_window_invalidate(void);
 void sweep_window_request_animation_frame(void);
 void sweep_window_close(void);
@@ -182,6 +188,9 @@ void sweep_window_schedule_lsp_wake(uint32_t delay_ms);
 void sweep_window_schedule_session_wake(uint32_t delay_ms);
 void sweep_window_schedule_workspace_index_wake(bool pending);
 bool sweep_window_watch_workspace(const uint8_t* path, size_t len, SweepWorkspacePathFilter filter);
+void* sweep_window_watch_open_files(const uint8_t* dir, size_t len, size_t id, SweepFileNameMask name_mask);
+void sweep_window_stop_open_file_watch(void* stop);
+void sweep_window_post_file_reload_done(void* target);
 void* sweep_window_workspace_index_target(void);
 void sweep_window_post_workspace_index_done(void* target);
 void* sweep_window_formatter_target(void);
@@ -229,7 +238,7 @@ bool sweep_clipboard_write(const uint8_t* utf8, size_t len);
 void sweep_window_paste_clipboard(void);
 
 enum SweepFileReadResult { SWEEP_FILE_READ_FAILED, SWEEP_FILE_READ_OK, SWEEP_FILE_TOO_LARGE, SWEEP_FILE_CONTAINS_NUL };
-int sweep_read_file(const uint8_t* path_utf8, size_t path_len, bool text_only, uint8_t** out_bytes, size_t* out_len);
+int sweep_read_file(const uint8_t* path_utf8, size_t path_len, bool text_only, bool stable, uint8_t** out_bytes, size_t* out_len);
 void sweep_free_buffer(uint8_t* ptr);
 bool sweep_write_file(const uint8_t* path_utf8, size_t path_len, const uint8_t* bytes, size_t len);
 

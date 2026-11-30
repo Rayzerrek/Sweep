@@ -71,7 +71,7 @@ pub fn render(app: *App) void {
         platform.drawRoundedRect(leaf.bounds.x, leaf.bounds.y, leaf.bounds.width, leaf.bounds.height, pane_rad, 1.0, cp.border, border_alpha);
     }
 
-    renderIntelliSenseOverlays(app, focused_vp, cp, sp, m);
+    renderIntelliSenseOverlays(app, focused_vp, cp, sp);
 
     // Paint tooltips and popup last, above the workspace.
     renderPointerTooltip(app, cp);
@@ -96,7 +96,6 @@ fn renderIntelliSenseOverlays(
     focused_vp: ?Rect,
     cp: theme.ChromePalette,
     sp: theme.SyntaxPalette,
-    m: settings_mod.UiMetrics,
 ) void {
     app.completion_popup = null;
     const cdoc = ui_lsp.completionEditor(app) orelse {
@@ -106,14 +105,11 @@ fn renderIntelliSenseOverlays(
         return;
     };
     const vp = focused_vp orelse return;
-    const code_x = vp.x + ui_layout.gutterWidth(app, cdoc) + m.code_padding_left;
+    const view = ui_layout.editorView(app, cdoc, vp);
     app.completion_popup = intellisense_ui.layoutCompletion(
         &app.lsp,
         cdoc,
-        vp,
-        code_x,
-        app.ed_cell_w,
-        app.ed_cell_h,
+        view,
         &app.completion_first,
         &app.line_buf,
         app.gpa,
@@ -146,10 +142,7 @@ fn renderIntelliSenseOverlays(
         intellisense_ui.drawSignatureHelp(
             sh,
             cdoc,
-            vp,
-            code_x,
-            app.ed_cell_w,
-            app.ed_cell_h,
+            view,
             app.completion_popup,
             &app.line_buf,
             app.gpa,
@@ -166,11 +159,7 @@ fn renderIntelliSenseOverlays(
                 hv_opt,
                 diags,
                 app.hover_active_offset,
-                cdoc,
-                vp,
-                code_x,
-                app.ed_cell_w,
-                app.ed_cell_h,
+                view,
                 &app.line_buf,
                 app.gpa,
                 cp,

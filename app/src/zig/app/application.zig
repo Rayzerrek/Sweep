@@ -9,10 +9,12 @@ const config_mod = @import("config.zig");
 
 pub const state = @import("state.zig");
 pub const App = state.App;
+const Document = @import("../editor/document.zig").Document;
 
 const lifecycle_startup = @import("lifecycle/startup.zig");
 const lifecycle_workspace = @import("lifecycle/workspace.zig");
 const lifecycle_save = @import("lifecycle/save.zig");
+const lifecycle_reload = @import("lifecycle/reload.zig");
 const lifecycle_terminal = @import("lifecycle/terminal.zig");
 const ui_layout = @import("ui/layout.zig");
 const ui_dialogs = @import("ui/dialogs.zig");
@@ -45,6 +47,7 @@ pub fn init(gpa: std.mem.Allocator) !*App {
 
 pub fn deinit(app: *App) void {
     if (app.workspace_index) |job| job.cancel();
+    app.file_reload.deinit(app.gpa);
     app.quick_open_query.deinit(app.gpa);
     while (app.save_jobs) |job| {
         app.save_jobs = job.next;
@@ -150,6 +153,10 @@ pub fn run(app: *App, smoke_test: bool) !i32 {
         .workspace_changed = lifecycle_workspace.onWorkspaceChanged,
         .workspace_trust_prompt = ui_commands.onWorkspaceTrustPrompt,
         .system_theme_changed = ui_layout.onSystemThemeChanged,
+        .files_changed = lifecycle_reload.onFilesChanged,
+        .file_reload_done = lifecycle_reload.onReloadDone,
+        .window_activated = lifecycle_reload.onWindowActivated,
+        .smoke_test_file_changes = if (smoke_test) onSmokeTestFileChanges else null,
     };
 
     platform.c.sweep_window_set_transparent_background(app.settings.transparent_background);
@@ -166,6 +173,132 @@ pub fn run(app: *App, smoke_test: bool) !i32 {
     }
     defer lifecycle_startup.joinStartup(app);
     return platform.c.sweep_window_run(callbacks, smoke_test);
+}
+
+fn onSmokeTestFileChanges(ctx: ?*anyopaque, path_ptr: [*c]const u8, len: usize) callconv(.c) bool {
+    const app: *App = @ptrCast(@alignCast(ctx.?));
+    smokeTestFileChanges(app, path_ptr[0..len]) catch |err| {
+        std.log.err("file change smoke test: {s}", .{@errorName(err)});
+        return false;
+    };
+    smokeTestWrap(app) catch |err| {
+        std.log.err("word wrap smoke test: {s}", .{@errorName(err)});
+        return false;
+    };
+    return true;
+}
+
+extern "kernel32" fn MoveFileExW(from: [*:0]const u16, to: [*:0]const u16, flags: u32) callconv(.winapi) i32;
+extern "kernel32" fn DeleteFileW(path: [*:0]const u16) callconv(.winapi) i32;
+
+fn smokeTestFileChanges(app: *App, path: []const u8) !void {
+    try platform.writeFile(path, "before\nsecond\n");
+    try lifecycle_workspace.openFile(app, path);
+    const doc = app.activeEditorDoc() orelse return error.NoEditorDocument;
+    if (!smokeDocEquals(doc, "before\nsecond\n")) return error.OpenDidNotLoadFile;
+    try doc.cursors.setSingle(app.gpa, .caret(8));
+    try platform.writeFile(path, "updated\nsecond\n");
+    try smokeWaitForFileText(doc, "updated\nsecond\n");
+    if (app.activeEditorDoc() != doc or doc.isDirty() or doc.cursors.primarySelection().head != 9) return error.ReloadChangedEditorState;
+    try platform.writeFile(path, "changed\nsecond\n");
+    try smokeWaitForFileText(doc, "changed\nsecond\n");
+
+    const replacement = try std.mem.concat(app.gpa, u8, &.{ path, ".swap" });
+    defer app.gpa.free(replacement);
+    const replacement_w = try std.unicode.utf8ToUtf16LeAllocZ(app.gpa, replacement);
+    defer app.gpa.free(replacement_w);
+    const path_w = try std.unicode.utf8ToUtf16LeAllocZ(app.gpa, path);
+    defer app.gpa.free(path_w);
+    defer _ = DeleteFileW(replacement_w);
+    try platform.writeFile(replacement, "replaced\n");
+    if (MoveFileExW(replacement_w, path_w, 1) == 0) return error.AtomicReplaceFailed;
+    try smokeWaitForFileText(doc, "replaced\n");
+
+    try doc.insertText(app.gpa, "unsaved ", platform.tickMs());
+    const local = try doc.exportBytes(app.gpa);
+    defer app.gpa.free(local);
+    try platform.writeFile(path, "external while dirty\n");
+    const deadline = platform.tickMs() + 3000;
+    while (!doc.disk_conflict) {
+        if (platform.tickMs() >= deadline) return error.DirtyEditConflictNotDetected;
+        platform.c.sweep_window_smoke_pump();
+    }
+    if (!doc.isDirty() or !smokeDocEquals(doc, local)) return error.UnsavedChangesLost;
+    lifecycle_save.saveDocument(app, doc, false, .none);
+    const disk = try platform.readFileAlloc(app.gpa, path, .text);
+    defer app.gpa.free(disk);
+    if (!std.mem.eql(u8, disk, "external while dirty\n")) return error.ExternalChangesOverwritten;
+    ui_commands.executeCommand(app, .undo);
+    try smokeWaitForFileText(doc, "external while dirty\n");
+    if (doc.isDirty() or doc.disk_conflict) return error.ConflictNotClearedByReload;
+
+    try doc.insertText(app.gpa, "saved ", platform.tickMs());
+    const revision = doc.table.revision;
+    lifecycle_save.saveDocument(app, doc, false, .none);
+    if (doc.isDirty()) return error.SaveFailed;
+    const settle = platform.tickMs() + 300;
+    while (platform.tickMs() < settle or app.file_reload.job != null) {
+        if (platform.tickMs() > settle + 3000) return error.ReloadJobDidNotFinish;
+        platform.c.sweep_window_smoke_pump();
+    }
+    if (doc.disk_conflict or doc.table.revision != revision) return error.OwnSaveTriggeredReload;
+
+    if (DeleteFileW(path_w) == 0) return error.DeleteFailed;
+    const deletion_deadline = platform.tickMs() + 3000;
+    while (!doc.disk_conflict) {
+        if (platform.tickMs() >= deletion_deadline) return error.DeletionNotDetected;
+        platform.c.sweep_window_smoke_pump();
+    }
+    if (doc.table.revision != revision or doc.isDirty()) return error.DeletionChangedBuffer;
+    try platform.writeFile(path, "recreated\n");
+    try smokeWaitForFileText(doc, "recreated\n");
+    if (doc.disk_conflict) return error.RecreatedFileStillConflicted;
+}
+
+fn smokeTestWrap(app: *App) !void {
+    const literal: [800]u8 = @splat('x');
+    const source = "const value = \"" ++ literal ++ "\";\nconst next = 1;";
+    const doc = try lifecycle_workspace.newScratchDoc(app);
+    doc.language = .zig;
+    try doc.insertText(app.gpa, source, platform.tickMs());
+    doc.markSaved();
+    const revision = doc.table.revision;
+    const pane = app.panes.focusedLeaf() orelse return error.NoEditorPane;
+    const viewport = ui_layout.editorViewportRect(app, pane);
+    const view = ui_layout.editorView(app, doc, viewport);
+    if (view.rows.count() <= 2 or doc.lineCount() != 2) return error.NoSoftWrap;
+    const continuation = view.rows.rowAt(1);
+    if (!continuation.continuation or continuation.line != 0) return error.WrapLostLogicalLine;
+    const offset = continuation.start + 3;
+    const p = view.pointAt(offset, app.gpa, &app.line_buf);
+    const hit = view.offsetAt(p.x, p.y + view.cell_h * 0.5, app.gpa, &app.line_buf);
+    if (hit != offset) return error.WrappedHitTestMismatch;
+    try doc.cursors.setSingle(app.gpa, .caret(hit));
+    if (!input_keyboard.onKey(app, 0x28, 0, platform.c.SWEEP_MOD_SHIFT, true)) return error.WrapKeyNotHandled;
+    const selection = doc.cursors.primarySelection();
+    if (selection.anchor != offset or view.rows.rowForOffset(selection.head).index != 2) return error.WrappedVerticalSelectionMismatch;
+
+    if (!input_keyboard.onKey(app, 'Z', 0, platform.c.SWEEP_MOD_ALT, true)) return error.WrapKeyNotHandled;
+    if (ui_layout.editorView(app, doc, viewport).rows.count() != 2) return error.WrapToggleFailed;
+    if (!input_keyboard.onKey(app, 'Z', 0, platform.c.SWEEP_MOD_ALT, true)) return error.WrapKeyNotHandled;
+    const wide_count = ui_layout.editorView(app, doc, viewport).rows.count();
+    const narrower = ui_layout.editorView(app, doc, .{ .x = viewport.x, .y = viewport.y, .width = viewport.width * 0.5, .height = viewport.height });
+    if (narrower.rows.count() <= wide_count) return error.WrapDidNotReflow;
+    if (doc.table.revision != revision or doc.isDirty() or !smokeDocEquals(doc, source)) return error.WrapMutatedDocument;
+}
+
+fn smokeDocEquals(doc: *const Document, expected: []const u8) bool {
+    const bytes = doc.exportBytes(std.heap.c_allocator) catch return false;
+    defer std.heap.c_allocator.free(bytes);
+    return std.mem.eql(u8, bytes, expected);
+}
+
+fn smokeWaitForFileText(doc: *const Document, expected: []const u8) !void {
+    const deadline = platform.tickMs() + 3000;
+    while (!smokeDocEquals(doc, expected)) {
+        if (platform.tickMs() >= deadline) return error.ExternalEditNotReloaded;
+        platform.c.sweep_window_smoke_pump();
+    }
 }
 
 fn onResize(ctx: ?*anyopaque, w: f32, h: f32, dpi: f32, ew: f32, eh: f32, tw: f32, th: f32) callconv(.c) void {

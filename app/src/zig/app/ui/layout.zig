@@ -1,7 +1,8 @@
 const std = @import("std");
 const platform = @import("../../windows/platform.zig");
 const doc_mod = @import("../../editor/document.zig");
-const visual_col = @import("../../editor/visual_col.zig");
+const wrap = @import("../../editor/wrap.zig");
+const editor_view = @import("../editor_view.zig");
 const theme = @import("../../workspace/theme.zig");
 const pane_tree = @import("../../workspace/pane_tree.zig");
 const term_sess = @import("../../terminal/terminal_session.zig");
@@ -189,28 +190,90 @@ pub fn editorViewportRect(app: *const App, pane: *const PaneSlot) Rect {
     };
 }
 
-pub fn maxScrollY(app: *const App, doc: *const Document, viewport_h: f32) f32 {
-    const content = @as(f32, @floatFromInt(doc.table.lineCount())) * app.ed_cell_h;
-    if (content <= viewport_h) return 0.0;
-    return @max(content - app.ed_cell_h * 2.0, 0.0);
+fn wrapColumns(app: *const App, doc: *const Document, viewport_w: f32) ?u16 {
+    if (!app.settings.word_wrap or !wrap.supports(&doc.table)) return null;
+    const available = viewport_w - gutterWidth(app, doc) - app.settings.metrics().code_padding_left - 16;
+    const cols: u16 = @intFromFloat(std.math.clamp(@floor(available / app.ed_cell_w), 3, 4096));
+    // Fit within the moving pane without spending a cold reflow on every frame.
+    return if (app.sidebar_anim_active and cols > 8) cols - cols % 8 else cols;
 }
 
-pub fn editorHContentLen(app: *const App, doc: *const Document, viewport_w: f32) f32 {
+const ScrollAnchor = struct {
+    offset: usize,
+    remainder: f32,
+
+    fn at(rows: wrap.View, y_in: f32, cell_h: f32) ScrollAnchor {
+        const y = @max(0.0, y_in);
+        const index: usize = @intFromFloat(@floor(y / cell_h));
+        return .{ .offset = rows.rowAt(index).start, .remainder = y - @as(f32, @floatFromInt(index)) * cell_h };
+    }
+
+    fn resolve(self: ScrollAnchor, rows: wrap.View, cell_h: f32) f32 {
+        return @max(0.0, @as(f32, @floatFromInt(rows.rowForOffset(self.offset).index)) * cell_h + self.remainder);
+    }
+};
+
+pub fn editorView(app: *const App, doc: *Document, viewport: Rect) editor_view.EditorView {
+    const cols = wrapColumns(app, doc, viewport.width);
+    // Split panes displaying the same document can have different wrap widths.
+    const anchor = if (cols != doc.wrap_scroll_columns and doc.scroll_y > 0 and wrap.supports(&doc.table)) blk: {
+        const old = wrap.CacheSet.prepare(&doc.table, app.gpa, doc.wrap_scroll_columns, doc.tab_size);
+        break :blk ScrollAnchor.at(old, doc.scroll_y, app.ed_cell_h);
+    } else null;
+    const rows = wrap.CacheSet.prepare(&doc.table, app.gpa, cols, doc.tab_size);
+    const y = if (anchor) |a| a.resolve(rows, app.ed_cell_h) else doc.scroll_y;
+    return .{
+        .rows = rows,
+        .viewport = viewport,
+        .code_x = viewport.x + gutterWidth(app, doc) + app.settings.metrics().code_padding_left,
+        .cell_w = app.ed_cell_w,
+        .cell_h = app.ed_cell_h,
+        .scroll_x = if (rows.cache != null) 0 else doc.scroll_x,
+        .scroll_y = std.math.clamp(y, 0.0, maxScrollY(app, rows.count(), viewport.height)),
+        .tab_size = doc.tab_size,
+    };
+}
+
+pub fn syncEditorScroll(app: *const App, doc: *Document, viewport: Rect) void {
+    const cols = wrapColumns(app, doc, viewport.width);
+    if (cols == doc.wrap_scroll_columns) return;
+    const old_cols = if (wrap.supports(&doc.table)) doc.wrap_scroll_columns else null;
+    const old = wrap.CacheSet.prepare(&doc.table, app.gpa, old_cols, doc.tab_size);
+    const current = ScrollAnchor.at(old, doc.scroll_y, app.ed_cell_h);
+    const target = ScrollAnchor.at(old, doc.target_scroll_y, app.ed_cell_h);
+    const rows = wrap.CacheSet.prepare(&doc.table, app.gpa, cols, doc.tab_size);
+    if (cols != null and rows.cache == null) return;
+    const max_y = maxScrollY(app, rows.count(), viewport.height);
+    doc.scroll_y = @min(current.resolve(rows, app.ed_cell_h), max_y);
+    doc.target_scroll_y = @min(target.resolve(rows, app.ed_cell_h), max_y);
+    doc.wrap_scroll_columns = cols;
+}
+
+pub fn maxScrollY(app: *const App, row_count: usize, viewport_h: f32) f32 {
+    const content = @as(f32, @floatFromInt(row_count)) * app.ed_cell_h;
+    if (content <= @max(0, viewport_h - 8)) return 0.0;
+    return @max(content - app.ed_cell_h * 2.0, content - @max(0, viewport_h - 8), 0.0);
+}
+
+fn editorHContentLen(app: *const App, doc: *const Document, viewport_w: f32) f32 {
     if (doc.max_line_w <= 0.0) return viewport_w;
     const m = app.settings.metrics();
     return gutterWidth(app, doc) + m.code_padding_left + doc.max_line_w + 24.0;
 }
 
-pub fn editorVMetrics(app: *const App, leaf: *const PaneSlot, doc: *const Document, hover_t: f32) scrollbar_mod.Metrics {
+pub fn editorVMetrics(app: *const App, leaf: *const PaneSlot, doc: *Document, hover_t: f32) scrollbar_mod.Metrics {
     const vp = editorViewportRect(app, leaf);
-    const has_h = editorHContentLen(app, doc, vp.width) > vp.width + 1.0;
-    return scrollbar_mod.computeVertical(vp, maxScrollY(app, doc, vp.height) + vp.height, doc.scroll_y, hover_t, has_h);
+    const view = editorView(app, doc, vp);
+    const has_h = view.rows.cache == null and editorHContentLen(app, doc, vp.width) > vp.width + 1.0;
+    return scrollbar_mod.computeVertical(vp, maxScrollY(app, view.rows.count(), vp.height) + vp.height, view.scroll_y, hover_t, has_h);
 }
 
-pub fn editorHMetrics(app: *const App, leaf: *const PaneSlot, doc: *const Document, hover_t: f32) scrollbar_mod.Metrics {
+pub fn editorHMetrics(app: *const App, leaf: *const PaneSlot, doc: *Document, hover_t: f32) scrollbar_mod.Metrics {
     const vp = editorViewportRect(app, leaf);
-    const has_v = maxScrollY(app, doc, vp.height) > 1.0;
-    return scrollbar_mod.computeHorizontal(vp, editorHContentLen(app, doc, vp.width), doc.scroll_x, hover_t, has_v);
+    const view = editorView(app, doc, vp);
+    const has_v = maxScrollY(app, view.rows.count(), vp.height) > 1.0;
+    const content = if (view.rows.cache != null) vp.width else editorHContentLen(app, doc, vp.width);
+    return scrollbar_mod.computeHorizontal(vp, content, view.scroll_x, hover_t, has_v);
 }
 
 pub fn sidebarScrollMetrics(app: *const App, hover_t: f32) scrollbar_mod.Metrics {
@@ -239,6 +302,12 @@ pub fn scrollInfoFor(app: *const App, t: scrollbar_mod.Target) ?ScrollInfo {
 }
 
 pub fn setScrollForTarget(app: *App, t: scrollbar_mod.Target, value: f32, mode: ScrollMode) void {
+    switch (t) {
+        .editor_v, .editor_h => |pid| if (app.panes.findLeaf(pid)) |leaf| {
+            if (docForLeaf(app, leaf)) |doc| syncEditorScroll(app, doc, editorViewportRect(app, leaf));
+        },
+        else => {},
+    }
     const info = scrollInfoFor(app, t) orelse return;
     const offsets: struct { current: *f32, target: *f32 } = switch (t) {
         .none => return,
@@ -385,9 +454,14 @@ pub fn ensureCaretVisible(app: *App, doc: *Document, pane: *const PaneSlot) void
     const m = app.settings.metrics();
     const vp = editorViewportRect(app, pane);
     const viewport_h = @max(vp.height - 8.0, app.ed_cell_h);
-    const prim = doc.cursors.primarySelection();
-    const lc = doc.table.offsetToLineCol(prim.head);
-    const caret_y = @as(f32, @floatFromInt(lc.line)) * app.ed_cell_h;
+    syncEditorScroll(app, doc, vp);
+    const view = editorView(app, doc, vp);
+    const max_y = maxScrollY(app, view.rows.count(), vp.height);
+    doc.scroll_y = @min(doc.scroll_y, max_y);
+    doc.target_scroll_y = @min(doc.target_scroll_y, max_y);
+    const head = doc.cursors.primarySelection().head;
+    const row = view.rows.rowForOffset(head);
+    const caret_y = @as(f32, @floatFromInt(row.index)) * app.ed_cell_h;
     if (caret_y < doc.target_scroll_y) {
         doc.target_scroll_y = caret_y;
         doc.scroll_y = caret_y;
@@ -396,17 +470,9 @@ pub fn ensureCaretVisible(app: *App, doc: *Document, pane: *const PaneSlot) void
         doc.scroll_y = doc.target_scroll_y;
     }
 
+    if (view.rows.cache != null) return;
     const view_w = @max(vp.width - gutterWidth(app, doc) - m.code_padding_left - 16.0, app.ed_cell_w * 4.0);
-    const lr = doc.table.lineRange(lc.line);
-    const prefix_len = @min(prim.head - lr.start, 4096);
-    var vis_col: usize = prefix_len;
-    if (prefix_len > 0) {
-        app.line_buf.resize(app.gpa, prefix_len) catch {};
-        if (app.line_buf.items.len >= prefix_len) {
-            _ = doc.table.copyRange(lr.start, lr.start + prefix_len, app.line_buf.items[0..prefix_len]);
-            vis_col = visual_col.visualColAtByte(app.line_buf.items[0..prefix_len], prefix_len, doc.tab_size);
-        }
-    }
+    const vis_col = view.columnAt(row, head, app.gpa, &app.line_buf);
     const caret_x = @as(f32, @floatFromInt(vis_col)) * app.ed_cell_w;
     if (caret_x < doc.scroll_x) {
         doc.scroll_x = caret_x;

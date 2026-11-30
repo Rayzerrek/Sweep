@@ -249,7 +249,9 @@ fn scrollEditorShortcut(app: *App, doc: *Document, down: bool, page: bool) void 
     const viewport = ui_layout.editorViewportRect(app, app.panes.focusedLeaf().?);
     const step = if (page) @max(app.ed_cell_h, viewport.height - app.ed_cell_h) else app.ed_cell_h;
     const delta = if (down) step else -step;
-    doc.scroll_y = std.math.clamp(doc.scroll_y + delta, 0, ui_layout.maxScrollY(app, doc, viewport.height));
+    ui_layout.syncEditorScroll(app, doc, viewport);
+    const view = ui_layout.editorView(app, doc, viewport);
+    doc.scroll_y = std.math.clamp(view.scroll_y + delta, 0, ui_layout.maxScrollY(app, view.rows.count(), viewport.height));
     doc.target_scroll_y = doc.scroll_y;
     lifecycle_startup.scheduleSession(app);
     platform.c.sweep_window_invalidate();
@@ -375,6 +377,10 @@ fn handleGlobalShortcut(app: *App, vk: u32, ctrl: bool, shift: bool, alt: bool) 
         }
     }
     if (alt and !ctrl and !shift) {
+        if (vk == 'Z') {
+            ui_commands.executeCommand(app, .toggle_word_wrap);
+            return true;
+        }
         const dir: ?pane_tree.Direction = switch (vk) {
             0x25 => .left,
             0x26 => .up,
@@ -582,7 +588,7 @@ fn handleEditorNavKey(app: *App, doc: *Document, leaf: ?*const PaneSlot, vk: u32
             finishEditorMove(app, doc, leaf, false, true);
         },
         0x26, 0x28 => {
-            doc.cursors.moveVertical(&doc.table, if (vk == 0x26) -1 else 1, shift);
+            moveEditorVertical(app, doc, leaf, if (vk == 0x26) -1 else 1, shift);
             finishEditorMove(app, doc, leaf, true, true);
         },
         0x24 => {
@@ -596,12 +602,18 @@ fn handleEditorNavKey(app: *App, doc: *Document, leaf: ?*const PaneSlot, vk: u32
         0x21, 0x22 => {
             const height = if (leaf) |l| ui_layout.editorViewportRect(app, l).height else app.client_h;
             const page: isize = @intFromFloat(@max(1, @floor(height / app.ed_cell_h) - 1));
-            doc.cursors.moveVertical(&doc.table, if (vk == 0x21) -page else page, shift);
+            moveEditorVertical(app, doc, leaf, if (vk == 0x21) -page else page, shift);
             finishEditorMove(app, doc, leaf, true, true);
         },
         else => return false,
     }
     return true;
+}
+
+fn moveEditorVertical(app: *App, doc: *Document, pane: ?*const PaneSlot, delta: isize, extend: bool) void {
+    const leaf = pane orelse return doc.cursors.moveVertical(&doc.table, delta, extend);
+    const view = ui_layout.editorView(app, doc, ui_layout.editorViewportRect(app, leaf));
+    view.moveVertical(&doc.cursors, delta, extend, app.gpa, &app.line_buf);
 }
 
 pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(.c) bool {

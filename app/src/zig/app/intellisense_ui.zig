@@ -4,6 +4,7 @@ const theme = @import("../workspace/theme.zig");
 const pane_tree = @import("../workspace/pane_tree.zig");
 const doc_mod = @import("../editor/document.zig");
 const visual_col = @import("../editor/visual_col.zig");
+const EditorView = @import("editor_view.zig").EditorView;
 const motion = @import("motion.zig");
 const lsp_mod = @import("lsp.zig");
 
@@ -165,26 +166,11 @@ const Anchor = struct {
     bottom: f32,
 };
 
-fn offsetAnchor(
-    doc: *const Document,
-    offset: usize,
-    vp: Rect,
-    code_x: f32,
-    ed_cell_w: f32,
-    ed_cell_h: f32,
-    line_buf: *std.ArrayList(u8),
-    gpa: std.mem.Allocator,
-) ?Anchor {
-    const lc = doc.table.offsetToLineCol(offset);
-    const top = vp.y + 4.0 + @as(f32, @floatFromInt(lc.line)) * ed_cell_h - doc.scroll_y;
-    const bottom = top + ed_cell_h;
-    if (bottom <= vp.y or top >= vp.y + vp.height) return null;
-    const col = visualColAtOffset(doc, lc.line, offset, line_buf, gpa) orelse return null;
-    return .{
-        .x = code_x + @as(f32, @floatFromInt(col)) * ed_cell_w - doc.scroll_x,
-        .top = top,
-        .bottom = bottom,
-    };
+fn offsetAnchor(view: EditorView, offset: usize, line_buf: *std.ArrayList(u8), gpa: std.mem.Allocator) ?Anchor {
+    const p = view.pointAt(offset, gpa, line_buf);
+    const bottom = p.y + view.cell_h;
+    if (bottom <= view.viewport.y or p.y >= view.viewport.y + view.viewport.height) return null;
+    return .{ .x = p.x, .top = p.y, .bottom = bottom };
 }
 
 fn drawPopoverBox(r: Rect, bg: u32, border: u32, alpha: u8) void {
@@ -196,17 +182,16 @@ fn drawPopoverBox(r: Rect, bg: u32, border: u32, alpha: u8) void {
 pub fn layoutCompletion(
     lsp: *const lsp_mod.Manager,
     doc: *const Document,
-    vp: Rect,
-    code_x: f32,
-    ed_cell_w: f32,
-    ed_cell_h: f32,
+    view: EditorView,
     first_in: *usize,
     line_buf: *std.ArrayList(u8),
     gpa: std.mem.Allocator,
 ) ?CompletionPopup {
     if (lsp.items.items.len == 0 or !lsp.visible(doc)) return null;
     const caret = doc.cursors.primarySelection().head;
-    const anchor = offsetAnchor(doc, caret, vp, code_x, ed_cell_w, ed_cell_h, line_buf, gpa) orelse return null;
+    const anchor = offsetAnchor(view, caret, line_buf, gpa) orelse return null;
+    const vp = view.viewport;
+    const code_x = view.code_x;
     const bottom = vp.y + vp.height;
 
     const wanted = @min(completion_max_rows, lsp.items.items.len);
@@ -437,20 +422,6 @@ fn drawDocCard(db: Rect, item: lsp_mod.Item, bg: u32, border: u32, cp: theme.Chr
     }
 }
 
-fn visualColAtOffset(
-    doc: *const Document,
-    line: usize,
-    offset: usize,
-    line_buf: *std.ArrayList(u8),
-    gpa: std.mem.Allocator,
-) ?usize {
-    const range = doc.table.lineRange(line);
-    const prefix_len = @min(offset - range.start, 4096);
-    line_buf.resize(gpa, prefix_len) catch return null;
-    _ = doc.table.copyRange(range.start, range.start + prefix_len, line_buf.items);
-    return visual_col.visualColAtByte(line_buf.items, prefix_len, doc.tab_size);
-}
-
 const WrapLine = union(enum) { blank, text: []const u8 };
 
 const WrapIter = struct {
@@ -516,10 +487,7 @@ fn drawWrappedSmallLines(x: f32, start_y: f32, max_w: f32, max_y: f32, text: []c
 pub fn drawSignatureHelp(
     sh: lsp_mod.SignatureHelp,
     doc: *const Document,
-    vp: Rect,
-    code_x: f32,
-    ed_cell_w: f32,
-    ed_cell_h: f32,
+    view: EditorView,
     completion_popup: ?CompletionPopup,
     line_buf: *std.ArrayList(u8),
     gpa: std.mem.Allocator,
@@ -530,7 +498,10 @@ pub fn drawSignatureHelp(
     const sig = sh.signatures[sig_idx];
 
     const caret = doc.cursors.primarySelection().head;
-    const anchor = offsetAnchor(doc, caret, vp, code_x, ed_cell_w, ed_cell_h, line_buf, gpa) orelse return;
+    const anchor = offsetAnchor(view, caret, line_buf, gpa) orelse return;
+    const vp = view.viewport;
+    if (vp.width < 196) return;
+    const code_x = view.code_x;
 
     var count_buf: [24]u8 = undefined;
     const counter_text = if (sh.signatures.len > 1)
@@ -609,6 +580,7 @@ pub fn drawLineDiagnostics(
     diags: []const lsp_mod.Diagnostic,
     line_start: usize,
     line_end: usize,
+    last_row: bool,
     line_bytes: []const u8,
     tab_size: u8,
     gutter_x: f32,
@@ -625,8 +597,8 @@ pub fn drawLineDiagnostics(
     // with early exit on d.start > line_end handles multiline spans accurately.
     var worst_sev: u8 = 255;
     for (diags) |d| {
-        if (d.start > line_end) break;
-        if (d.end < line_start) continue;
+        if (d.start > line_end or (!last_row and d.start == line_end)) break;
+        if (d.end < line_start or (d.end == line_start and d.start < d.end)) continue;
         worst_sev = @min(worst_sev, d.severity);
         const rel_s = @min(if (d.start <= line_start) 0 else d.start - line_start, line_bytes.len);
         const rel_e = @min(if (d.end >= line_end) line_bytes.len else d.end - line_start, line_bytes.len);
@@ -685,11 +657,7 @@ pub fn drawHoverPopover(
     hover_opt: ?lsp_mod.HoverInfo,
     diags: []const lsp_mod.Diagnostic,
     hover_offset: ?usize,
-    doc: *const Document,
-    vp: Rect,
-    code_x: f32,
-    ed_cell_w: f32,
-    ed_cell_h: f32,
+    view: EditorView,
     line_buf: *std.ArrayList(u8),
     gpa: std.mem.Allocator,
     cp: theme.ChromePalette,
@@ -707,7 +675,9 @@ pub fn drawHoverPopover(
     }
     if (matching_count == 0 and hover_opt == null) return null;
 
-    const anchor = offsetAnchor(doc, off, vp, code_x, ed_cell_w, ed_cell_h, line_buf, gpa) orelse return null;
+    const anchor = offsetAnchor(view, off, line_buf, gpa) orelse return null;
+    const vp = view.viewport;
+    const code_x = view.code_x;
 
     var w: f32 = 240.0;
     for (matching_diags[0..matching_count]) |d| {

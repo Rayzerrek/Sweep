@@ -1,7 +1,6 @@
 const std = @import("std");
 const platform = @import("../../windows/platform.zig");
 const doc_mod = @import("../../editor/document.zig");
-const visual_col = @import("../../editor/visual_col.zig");
 const pane_tree = @import("../../workspace/pane_tree.zig");
 const scrollbar_mod = @import("../scrollbar.zig");
 const tab_bar_mod = @import("../tab_bar.zig");
@@ -95,21 +94,9 @@ pub fn onScroll(ctx: ?*anyopaque, delta_y: i32, delta_x: i32, x: f32, y: f32, mo
     }
 }
 
-fn editorOffsetAt(app: *const App, doc: *const Document, pane: *const PaneSlot, px: f32, py: f32) usize {
-    const m = app.settings.metrics();
-    const header_h = ui_layout.editorHeaderHeight(app);
-    const code_x = pane.bounds.x + ui_layout.gutterWidth(app, doc) + m.code_padding_left;
-    const rel_y = @max(0.0, py - (pane.bounds.y + header_h + 4.0) + doc.scroll_y);
-    const line_idx = @min(@as(usize, @intFromFloat(@floor(rel_y / app.ed_cell_h))), doc.table.lineCount() - 1);
-    const rel_x = @max(0.0, px - code_x + doc.scroll_x);
-    const vis_col: usize = @intFromFloat(@round(rel_x / app.ed_cell_w));
-    const lr = doc.table.lineRange(line_idx);
-    const line_len = lr.end - lr.start;
-    if (line_len == 0) return lr.start;
-    var stack_buf: [4096]u8 = undefined;
-    const copy_len = @min(line_len, stack_buf.len);
-    _ = doc.table.copyRange(lr.start, lr.start + copy_len, stack_buf[0..copy_len]);
-    return lr.start + visual_col.byteOffsetAtVisualCol(stack_buf[0..copy_len], vis_col, doc.tab_size);
+fn editorOffsetAt(app: *App, doc: *Document, pane: *const PaneSlot, px: f32, py: f32) usize {
+    const view = ui_layout.editorView(app, doc, ui_layout.editorViewportRect(app, pane));
+    return view.offsetAt(px, py, app.gpa, &app.line_buf);
 }
 
 fn sidebarVisibleRowAt(app: *const App, y: f32) ?usize {
@@ -268,24 +255,12 @@ pub fn openFocusedContextMenu(app: *App) void {
     }
     const doc = ui_layout.docForLeaf(app, leaf) orelse return;
     const vp = ui_layout.editorViewportRect(app, leaf);
-    const lc = doc.table.offsetToLineCol(doc.cursors.primarySelection().head);
-    const lr = doc.table.lineRange(lc.line);
-    const plen = @min(doc.cursors.primarySelection().head - lr.start, 4096);
-    var vis_c: usize = plen;
-    if (plen > 0) {
-        app.line_buf.resize(app.gpa, plen) catch {};
-        if (app.line_buf.items.len >= plen) {
-            _ = doc.table.copyRange(lr.start, lr.start + plen, app.line_buf.items[0..plen]);
-            vis_c = visual_col.visualColAtByte(app.line_buf.items[0..plen], plen, doc.tab_size);
-        }
-    }
-    const code_x = vp.x + ui_layout.gutterWidth(app, doc) + m.code_padding_left;
-    const x = code_x + @as(f32, @floatFromInt(vis_c)) * app.ed_cell_w - doc.scroll_x;
-    const y = vp.y + 4 + @as(f32, @floatFromInt(lc.line + 1)) * app.ed_cell_h - doc.scroll_y;
+    const view = ui_layout.editorView(app, doc, vp);
+    const point = view.pointAt(doc.cursors.primarySelection().head, app.gpa, &app.line_buf);
     ui_menus.openEditorContextMenu(
         app,
-        std.math.clamp(x, code_x, @max(code_x, vp.x + vp.width - 8)),
-        std.math.clamp(y, vp.y + 4, @max(vp.y + 4, vp.y + vp.height - 8)),
+        std.math.clamp(point.x, view.code_x, @max(view.code_x, vp.x + vp.width - 8)),
+        std.math.clamp(point.y + view.cell_h, vp.y + 4, @max(vp.y + 4, vp.y + vp.height - 8)),
     );
 }
 

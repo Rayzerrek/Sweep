@@ -243,7 +243,7 @@ test "Lua overrides application settings and preserves omitted defaults" {
         \\  editor = {
         \\    font_family = 'JetBrains Mono', editor_font_size = base_size + 1,
         \\    terminal_font_size = 12, tab_size = 4, sidebar_width = 240.5,
-        \\    show_line_numbers = false, cursor_blink = false,
+        \\    show_line_numbers = false, cursor_blink = false, word_wrap = false,
         \\    format_on_save = false,
         \\  },
         \\  ignored = true, [1] = false,
@@ -258,7 +258,7 @@ test "Lua overrides application settings and preserves omitted defaults" {
     try std.testing.expectEqual(@as(u8, 4), config.editor.tab_size);
     try std.testing.expect(config.tab_size_set);
     try std.testing.expectEqual(@as(f32, 240.5), config.editor.sidebar_width);
-    try std.testing.expect(!config.editor.show_line_numbers and !config.editor.cursor_blink);
+    try std.testing.expect(!config.editor.show_line_numbers and !config.editor.cursor_blink and !config.editor.word_wrap);
     try std.testing.expect(!config.editor.format_on_save);
     try std.testing.expect(config.editor.insert_spaces and config.editor.highlight_active_line and config.editor.show_sidebar);
 }

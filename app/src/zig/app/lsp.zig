@@ -468,6 +468,22 @@ pub const Manager = struct {
         self.flush(gpa, session, opened) catch {};
     }
 
+    pub fn reloaded(self: *Manager, gpa: Allocator, doc: *Document) void {
+        if (self.pending != null and self.pending.?.context.doc == doc) self.clear(gpa);
+        if (self.display_context != null and self.display_context.?.doc == doc) self.hide();
+        if (self.sig_doc == doc or (self.pending_sig != null and self.pending_sig.?.doc == doc)) self.dismissSignatureHelp();
+        if (self.hover_doc == doc or (self.pending_hover != null and self.pending_hover.?.doc == doc)) self.dismissHover();
+        const opened = self.findDoc(doc) orelse return;
+        opened.resetChanges();
+        opened.collapsed = true;
+        opened.diagnostics.clearRetainingCapacity();
+        if (opened.diag_arena) |*arena| arena.deinit();
+        opened.diag_arena = null;
+        opened.error_count = 0;
+        opened.warning_count = 0;
+        self.flushDoc(gpa, doc);
+    }
+
     pub fn saved(self: *Manager, gpa: Allocator, doc: *Document) void {
         const opened = self.findDoc(doc) orelse return;
         if (!opened.opened) return;

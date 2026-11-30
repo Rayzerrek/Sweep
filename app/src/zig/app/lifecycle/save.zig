@@ -49,6 +49,11 @@ fn beginSave(app: *App, doc: *Document, force_dialog: bool, after: format_save.A
         }
         try lifecycle_workspace.setDocumentPath(app, doc, path_buf[0..out_len]);
         doc.disk_digest = null;
+        doc.disk_conflict = false;
+    }
+    if (!canWriteDocument(app, doc)) {
+        finishSave(app, doc.id, after, false);
+        return;
     }
     const path = doc.path.?;
 
@@ -163,6 +168,10 @@ pub fn onFormatterDone(ctx: ?*anyopaque, completed: ?*anyopaque) callconv(.c) vo
             return;
         }
 
+        if (job.save_requested and !canWriteDocument(app, doc)) {
+            finishSave(app, doc.id, job.after, false);
+            return;
+        }
         if (job.revoked.load(.acquire) or (job.result == .formatted and !workspace_trust.matchesFile(job.tool_path, path))) {
             if (job.save_requested) finishSave(app, doc.id, job.after, persistDocument(app, doc, path, job.input, null));
             return;
@@ -207,6 +216,12 @@ fn afterFormatEdit(app: *App, doc: *Document) void {
     }
 }
 
+fn canWriteDocument(app: *App, doc: *const Document) bool {
+    if (!doc.disk_conflict) return true;
+    ui_layout.showToast(app, platform.c.SWEEP_NOTICE_WARNING, "Save Canceled", "File changed on disk. Use Save As to keep your version.");
+    return false;
+}
+
 fn persistDocument(app: *App, doc: *Document, target_path: []const u8, bytes: []const u8, warning: ?[]const u8) bool {
     platform.writeFile(target_path, bytes) catch |err| {
         ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Save Failed", @errorName(err));
@@ -214,7 +229,8 @@ fn persistDocument(app: *App, doc: *Document, target_path: []const u8, bytes: []
         return false;
     };
     doc.markSaved();
-    if (app.restore_session) doc.disk_digest = session_mod.digest(bytes);
+    doc.disk_digest = session_mod.digest(bytes);
+    doc.disk_generation +%= 1;
     if (doc.recovery_key != null) {
         // Only rememberSession deletes the snapshot, after session.json drops it.
         if (!lifecycle_startup.flushSession(app)) lifecycle_startup.scheduleSession(app);

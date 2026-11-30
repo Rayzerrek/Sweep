@@ -36,6 +36,7 @@ pub const Settings = struct {
     insert_spaces: bool = true,
     format_on_save: bool = true,
     show_line_numbers: bool = true,
+    word_wrap: bool = true,
     highlight_active_line: bool = true,
     cursor_blink: bool = true,
     auto_closing_brackets: bool = true,

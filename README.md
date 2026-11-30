@@ -1,17 +1,26 @@
 # Sweep
 
-A native Windows code editor written in Zig and C++23, using Win32, Direct3D 12, DirectWrite, ConPTY, and `libghostty-vt`.
+A native Windows code editor that lets you start editing without waiting
+for workspace indexing. Includes LSP, quick file search, and a built-in terminal.
+
+## Build from source
+
+On Windows x64, with Zig 0.17.1, run from the repository root:
+
+```powershell
+cd app
+zig build run
+```
 
 ## Features
 
 - Piece-table text engine with multi-cursor editing, undo/redo, and incremental syntax highlighting
+- Soft wrap with continuation markers (`Alt+Z` to toggle)
 - GPU-accelerated Direct3D 12 renderer with DirectWrite font metrics and ligatures
 - Built-in LSP client (completion, diagnostics, hover, go to definition, signature help) and save-time formatting
 - Embedded terminal panes powered by ConPTY and `libghostty-vt`
 - Fuzzy file finder, command palette, file tree, and split panes
 
-## Workspace trust
+Language servers and formatters run only in trusted folders.
 
-When you explicitly open an untrusted folder, Sweep asks whether to trust it. Restoring a session does not ask again. **Trust Folder** remembers your choice and allows LSP and project tools such as formatters. **Keep Restricted** leaves those tools disabled; you can still browse and edit files. To change your choice later, use **Workspace: Trust Folder** or **Workspace: Revoke Folder Trust** in the command palette.
-
-See [docs/architecture.md](docs/architecture.md) for architecture details.
+[Architecture](docs/architecture.md) · [Build and test commands](app/README.md)

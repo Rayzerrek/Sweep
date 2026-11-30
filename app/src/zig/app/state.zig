@@ -199,6 +199,7 @@ pub const App = struct {
     session_max_deadline: i64 = 0,
     obsolete_recovery: std.ArrayList(Document.RecoveryKey) = .empty,
     startup_thread: ?std.Thread = null,
+    file_reload: @import("lifecycle/reload.zig").State = .{},
     workspace_index: ?*file_index.ScanJob = null,
     workspace_index_initial: bool = false,
     workspace_index_manual: bool = false,

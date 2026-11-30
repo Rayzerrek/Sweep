@@ -8,6 +8,7 @@ const file_index = @import("../file_index.zig");
 const session_mod = @import("../session.zig");
 const app_mod = @import("../state.zig");
 const lifecycle_save = @import("save.zig");
+const lifecycle_reload = @import("reload.zig");
 const lifecycle_startup = @import("startup.zig");
 const ui_commands = @import("../ui/commands.zig");
 const ui_dialogs = @import("../ui/dialogs.zig");
@@ -38,7 +39,7 @@ pub fn readNamedDoc(app: *const App, id: u32, path: []const u8) !Document {
     const bytes = try platform.readFileAlloc(app.gpa, path, .text);
     errdefer app.gpa.free(bytes);
     var doc = try Document.initFromOwnedFileBytes(app.gpa, id, path, bytes);
-    if (app.restore_session) doc.disk_digest = session_mod.digest(bytes);
+    doc.disk_digest = session_mod.digest(bytes);
     applyDocSettings(app, &doc);
     return doc;
 }
@@ -109,6 +110,7 @@ pub fn openFile(app: *App, path: []const u8) !void {
 
     app.sidebar_focused = false;
     assignDocToFocusedEditorPane(app, doc.id);
+    lifecycle_reload.attach(app, doc);
     if (!app.initial_layout_pending) {
         ui_layout.updateWindowTitle(app);
         ui_layout.resetCursorBlink(app);
@@ -300,6 +302,9 @@ pub fn setDocumentPath(app: *App, doc: *Document, path: []const u8) !void {
     app.lsp.forget(app.gpa, doc);
     if (app.lsp_focused_doc == doc.id) app.lsp_focused_doc = null;
     try doc.setFilePath(app.gpa, path);
+    doc.disk_generation +%= 1;
+    lifecycle_reload.detach(app, doc);
+    lifecycle_reload.attach(app, doc);
     if (lifecycle_save.findSaveJob(app, doc.id)) |job| job.repeat_revision = null;
     doc.tab_size = effectiveTabSize(app, doc.language);
     lifecycle_startup.scheduleSession(app);
@@ -332,6 +337,7 @@ pub fn closeDocById(app: *App, doc_id: u32, force: bool) !void {
         if (d.id == doc_id) {
             _ = app.docs.orderedRemove(idx);
             replacement_idx = idx;
+            lifecycle_reload.detach(app, d);
             d.deinit(app.gpa);
             app.gpa.destroy(d);
             break;
