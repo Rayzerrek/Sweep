@@ -63,6 +63,27 @@ constexpr int idShellArgs = 160;
 constexpr int idShellAdd = 161;
 constexpr int idShellStatus = 162;
 
+struct NumericSetting {
+    int edit, up, down, page, row;
+    uint32_t SweepUserSettings::* value;
+    uint32_t minimum, maximum;
+    const wchar_t* name;
+    const wchar_t* mark;
+};
+
+constexpr NumericSetting numericSettings[] = {
+    { idSetEdFontSize, 163, 164, 0, 2, &SweepUserSettings::editor_font_size, 9, 32, L"editor font size", L"Aa" },
+    { idSetTabSize, 165, 166, 0, 3, &SweepUserSettings::tab_size, 2, 8, L"tab size", L"\x2192" },
+    { idSetTermFontSize, 167, 168, 1, 0, &SweepUserSettings::terminal_font_size, 9, 32, L"terminal font size", L"Aa" },
+};
+
+inline const NumericSetting* numericSetting(int id) {
+    for (const auto& setting : numericSettings) {
+        if (id == setting.edit || id == setting.up || id == setting.down) return &setting;
+    }
+    return nullptr;
+}
+
 constexpr UINT_PTR timerIdListScroll = 1;
 constexpr float listRowHeightDip = 34.0f;
 
@@ -158,6 +179,12 @@ inline int settingsRowTop(int row) {
     return px(102 + 44 * row);
 }
 
+inline RECT numericFrame(const NumericSetting& setting, int width) {
+    const int right = width - px(24);
+    const int top = settingsRowTop(setting.row) + px(6);
+    return { right - px(96), top, right, top + px(32) };
+}
+
 inline int settingsFooterTop(int height) {
     return height - px(56);
 }
@@ -189,6 +216,7 @@ COLORREF fieldBg();
 
 void closeDialogWindow(bool restoreFocus);
 void acceptCurrentDialog();
+void stepNumericSetting(const NumericSetting& setting, int delta);
 void notifyEvent(uint32_t ev, uint32_t value = 0, const wchar_t* t1 = nullptr, const wchar_t* t2 = nullptr);
 
 bool createDialogControls();

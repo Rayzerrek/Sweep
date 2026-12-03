@@ -30,6 +30,12 @@ static void trackControlState(HWND ctrl, UINT msg) {
 
 static LRESULT CALLBACK editSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
     if (msg == WM_KEYDOWN) {
+        if ((wp == VK_UP || wp == VK_DOWN) && state.active) {
+            if (const auto* setting = numericSetting(GetDlgCtrlID(hwnd))) {
+                stepNumericSetting(*setting, wp == VK_UP ? 1 : -1);
+                return 0;
+            }
+        }
         if (wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
             SendMessageW(hwnd, EM_SETSEL, 0, -1);
             return 0;
@@ -459,7 +465,7 @@ static HWND withSubclass(HWND ctrl, SUBCLASSPROC proc) {
 }
 
 static HWND makeEdit(int id, const wchar_t* text, const wchar_t* placeholder, bool numberOnly = false) {
-    DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | (numberOnly ? ES_NUMBER : 0);
+    DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | (numberOnly ? ES_NUMBER | ES_CENTER : 0);
     HWND h = CreateWindowExW(0, L"EDIT", text ? text : L"", style, 0, 0, 10, 10, state.window,
                              reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
     if (h && placeholder) SendMessageW(h, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(placeholder));
@@ -471,6 +477,17 @@ static HWND makeButton(int id, const wchar_t* text) {
                              0, 0, 10, 10, state.window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
                              GetModuleHandleW(nullptr), nullptr);
     return withSubclass(h, buttonSubclassProc);
+}
+
+static bool makeNumericSetting(const NumericSetting& setting) {
+    wchar_t value[16] = {}, up[64] = {}, down[64] = {};
+    swprintf(value, ARRAYSIZE(value), L"%u", state.settings.*setting.value);
+    swprintf(up, ARRAYSIZE(up), L"Increase %ls", setting.name);
+    swprintf(down, ARRAYSIZE(down), L"Decrease %ls", setting.name);
+    HWND edit = makeEdit(setting.edit, value, nullptr, true);
+    if (!edit) return false;
+    SendMessageW(edit, EM_SETLIMITTEXT, 2, 0);
+    return makeButton(setting.up, up) && makeButton(setting.down, down);
 }
 
 static HWND makeLabel(int id, const wchar_t* text) {
@@ -553,17 +570,10 @@ bool createDialogControls() {
             SendMessageW(fontCb, CB_SETCURSEL, fontSel >= 0 ? fontSel : 0, 0);
         }
 
-        wchar_t numBuf[16] = {};
-        swprintf(numBuf, ARRAYSIZE(numBuf), L"%u", state.settings.editor_font_size);
-        complete = complete && makeEdit(idSetEdFontSize, numBuf, L"14", true);
-
-        swprintf(numBuf, ARRAYSIZE(numBuf), L"%u", state.settings.tab_size);
-        complete = complete && makeEdit(idSetTabSize, numBuf, L"2", true);
+        for (const auto& setting : numericSettings) complete = complete && makeNumericSetting(setting);
         for (const auto& check : settingsCheckBoxes) complete = complete && makeButton(check.id, check.label);
 
-        swprintf(numBuf, ARRAYSIZE(numBuf), L"%u", state.settings.terminal_font_size);
-        complete = complete && makeEdit(idSetTermFontSize, numBuf, L"13", true) &&
-            makeLabel(idShellHeading, L"Add Shell Profile") &&
+        complete = complete && makeLabel(idShellHeading, L"Add Shell Profile") &&
             makeLabel(idShellHint, L"Added profiles appear in the terminal menu immediately.") &&
             makeLabel(idShellNameLabel, L"Name") &&
             makeEdit(idShellName, L"", L"e.g. PowerShell without profile") &&
@@ -637,11 +647,13 @@ void refreshSettingsVisibility() {
     };
     show(idSetTheme, p == 0);
     show(idSetFontFamily, p == 0);
-    show(idSetEdFontSize, p == 0);
-    show(idSetTabSize, p == 0);
+    for (const auto& setting : numericSettings) {
+        show(setting.edit, p == setting.page);
+        show(setting.up, p == setting.page);
+        show(setting.down, p == setting.page);
+    }
     for (const auto& check : settingsCheckBoxes) show(check.id, p == 0);
 
-    show(idSetTermFontSize, p == 1);
     for (int id = idShellHeading; id <= idShellStatus; ++id) show(id, p == 1);
 }
 
@@ -698,16 +710,19 @@ void layoutDialogControls() {
         place(idClose, right - px(76), settingsFooterTop(h) + px(13), px(76), px(30));
 
         const int comboW = px(176);
-        const int numericX = right - px(86);
         place(idSetTheme, right - comboW, settingsRowTop(0) + px(6), comboW, px(120));
         place(idSetFontFamily, right - comboW, settingsRowTop(1) + px(6), comboW, px(172));
-        place(idSetEdFontSize, numericX, settingsRowTop(2) + px(10), px(80), px(22));
-        place(idSetTabSize, numericX, settingsRowTop(3) + px(10), px(80), px(22));
+        for (const auto& setting : numericSettings) {
+            const RECT frame = numericFrame(setting, w);
+            place(setting.edit, frame.right - px(65), frame.top + px(6), px(36), px(20));
+            const int split = frame.top + px(16);
+            place(setting.up, frame.right - px(25), frame.top + px(2), px(23), split - frame.top - px(2));
+            place(setting.down, frame.right - px(25), split, px(23), frame.bottom - px(2) - split);
+        }
         for (int i = 0; i < static_cast<int>(ARRAYSIZE(settingsCheckBoxes)); ++i) {
             place(settingsCheckBoxes[i].id, right - px(46), settingsRowTop(4 + i) + px(9), px(46), px(26));
         }
 
-        place(idSetTermFontSize, numericX, settingsRowTop(0) + px(10), px(80), px(22));
         const int fieldX = px(141);
         place(idShellHeading, px(24), px(165), right - px(24), px(20));
         place(idShellHint, px(24), px(189), right - px(24), px(20));

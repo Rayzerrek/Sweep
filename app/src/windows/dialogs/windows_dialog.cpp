@@ -392,23 +392,26 @@ static void applyWindowDecor(HWND hwnd) {
     DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border, sizeof(border));
 }
 
-static bool normalizeNumericSetting(HWND hwnd, int id, uint32_t& target, int minV, int maxV) {
-    HWND edit = GetDlgItem(hwnd, id);
-    if (!edit) return false;
+static bool readNumericSetting(const NumericSetting& setting, uint32_t& value) {
     wchar_t buf[16] = {};
-    GetWindowTextW(edit, buf, ARRAYSIZE(buf));
-    int v = _wtoi(buf);
-    if (v < minV) v = minV;
-    if (v > maxV) v = maxV;
-    bool changed = false;
-    if (static_cast<uint32_t>(v) != target) {
-        target = static_cast<uint32_t>(v);
-        changed = true;
+    const int length = GetDlgItemTextW(state.window, setting.edit, buf, ARRAYSIZE(buf));
+    if (length < 1 || length > 2) return false;
+    value = 0;
+    for (int i = 0; i < length; ++i) {
+        if (buf[i] < L'0' || buf[i] > L'9') return false;
+        value = value * 10 + static_cast<uint32_t>(buf[i] - L'0');
     }
-    wchar_t norm[16] = {};
-    swprintf(norm, ARRAYSIZE(norm), L"%d", v);
-    if (wcscmp(buf, norm) != 0) SetWindowTextW(edit, norm);
-    return changed;
+    return value >= setting.minimum && value <= setting.maximum;
+}
+
+void stepNumericSetting(const NumericSetting& setting, int delta) {
+    const uint32_t last = state.settings.*setting.value;
+    const uint32_t next = delta > 0 ? (last < setting.maximum ? last + 1 : last)
+                                   : (last > setting.minimum ? last - 1 : last);
+    uint32_t typed = 0;
+    if (!readNumericSetting(setting, typed) || typed != next) {
+        SetDlgItemInt(state.window, setting.edit, next, FALSE);
+    }
 }
 
 static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -525,6 +528,23 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (state.kind == SWEEP_DIALOG_SETTINGS) {
+            if (const auto* setting = numericSetting(id)) {
+                if (state.active && id == setting->edit && (code == EN_CHANGE || code == EN_KILLFOCUS)) {
+                    uint32_t value = 0;
+                    auto& saved = state.settings.*setting->value;
+                    if (readNumericSetting(*setting, value)) {
+                        if (value != saved) {
+                            saved = value;
+                            notifyEvent(SWEEP_DIALOG_EV_SETTINGS);
+                        }
+                    } else if (code == EN_KILLFOCUS) {
+                        SetDlgItemInt(hwnd, id, saved, FALSE);
+                    }
+                } else if (state.active && code == BN_CLICKED && id != setting->edit) {
+                    stepNumericSetting(*setting, id == setting->up ? 1 : -1);
+                }
+                return 0;
+            }
             if (code == BN_CLICKED && (id == idPageEditor || id == idPageTerminal)) {
                 state.settingsPage = (id == idPageEditor) ? 0 : 1;
                 refreshSettingsVisibility();
@@ -589,21 +609,6 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         }
                     }
                     InvalidateRect(combo, nullptr, FALSE);
-                }
-            } else if (code == EN_CHANGE) {
-                wchar_t buf[16] = {};
-                GetWindowTextW(GetDlgItem(hwnd, id), buf, ARRAYSIZE(buf));
-                int v = _wtoi(buf);
-                if (id == idSetEdFontSize && v >= 9 && v <= 32) { state.settings.editor_font_size = static_cast<uint32_t>(v); changed = true; }
-                else if (id == idSetTermFontSize && v >= 9 && v <= 32) { state.settings.terminal_font_size = static_cast<uint32_t>(v); changed = true; }
-                else if (id == idSetTabSize && v >= 2 && v <= 8) { state.settings.tab_size = static_cast<uint32_t>(v); changed = true; }
-            } else if (code == EN_KILLFOCUS && state.active) {
-                if (id == idSetEdFontSize) {
-                    changed = normalizeNumericSetting(hwnd, id, state.settings.editor_font_size, 9, 32);
-                } else if (id == idSetTermFontSize) {
-                    changed = normalizeNumericSetting(hwnd, id, state.settings.terminal_font_size, 9, 32);
-                } else if (id == idSetTabSize) {
-                    changed = normalizeNumericSetting(hwnd, id, state.settings.tab_size, 2, 8);
                 }
             }
             if (changed) notifyEvent(SWEEP_DIALOG_EV_SETTINGS);

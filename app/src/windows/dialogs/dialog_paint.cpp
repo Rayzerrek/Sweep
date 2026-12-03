@@ -8,8 +8,12 @@ namespace sweep::dialog {
 static SweepComPtr<ID2D1Factory> toggleD2dFactory;
 static SweepComPtr<ID2D1DCRenderTarget> toggleD2dTarget;
 static SweepComPtr<ID2D1SolidColorBrush> toggleD2dBrush;
+static SweepComPtr<ID2D1PathGeometry> stepChevron;
+static SweepComPtr<ID2D1StrokeStyle> stepChevronStroke;
 
 void releaseDialogD2dResources() {
+    stepChevronStroke.Reset();
+    stepChevron.Reset();
     toggleD2dBrush.Reset();
     toggleD2dTarget.Reset();
     toggleD2dFactory.Reset();
@@ -19,7 +23,7 @@ static D2D1_COLOR_F d2dColor(COLORREF c, float alpha = 1.0f) {
     return D2D1::ColorF(GetRValue(c) / 255.0f, GetGValue(c) / 255.0f, GetBValue(c) / 255.0f, alpha);
 }
 
-static bool ensureToggleD2d() {
+static bool ensureDialogD2d() {
     if (toggleD2dTarget && toggleD2dBrush) return true;
     if (!toggleD2dFactory) {
         if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr,
@@ -57,11 +61,11 @@ static COLORREF blendColor(COLORREF a, COLORREF b, float t) {
 }
 
 COLORREF surfaceBg() {
-    return toColorRef(state.palette.pane_bg);
+    return toColorRef(state.palette.window_bg);
 }
 
 COLORREF fieldBg() {
-    return blendColor(surfaceBg(), toColorRef(state.palette.text_primary), state.palette.is_dark ? 0.045f : 0.035f);
+    return state.palette.is_dark ? RGB(50, 50, 50) : RGB(255, 255, 255);
 }
 
 static COLORREF hoverBg() {
@@ -113,6 +117,10 @@ static void fillRoundedRect(HDC dc, RECT rc, COLORREF fill, COLORREF border, flo
 
 RECT editFrame(HWND edit) {
     RECT rc = {};
+    if (const auto* setting = numericSetting(GetDlgCtrlID(edit))) {
+        GetClientRect(state.window, &rc);
+        return numericFrame(*setting, rc.right);
+    }
     if (isPickerDialog() && GetDlgCtrlID(edit) == idQuery) {
         GetClientRect(state.window, &rc);
         return pickerQueryFrame(rc.right);
@@ -131,6 +139,19 @@ static void drawEditFrame(HDC dc, int id) {
         }
         fillRoundedRect(dc, editFrame(edit), fieldBg(), border, static_cast<float>(px(5)));
     }
+}
+
+static void drawNumericSetting(HDC dc, const NumericSetting& setting, int width) {
+    drawEditFrame(dc, setting.edit);
+    const RECT frame = numericFrame(setting, width);
+    const int divider = frame.right - px(27);
+    const COLORREF border = toColorRef(state.palette.border);
+    fillSolid(dc, { divider, frame.top + px(5), divider + 1, frame.bottom - px(5) }, border);
+    RECT mark = { frame.left + px(8), frame.top, frame.left + px(29), frame.bottom };
+    HGDIOBJ old = SelectObject(dc, state.font);
+    SetTextColor(dc, toColorRef(state.palette.text_muted));
+    DrawTextW(dc, setting.mark, -1, &mark, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    SelectObject(dc, old);
 }
 
 void paintDialogBackground(HDC dc, RECT client) {
@@ -229,11 +250,10 @@ void paintDialogBackground(HDC dc, RECT client) {
             DrawTextW(dc, rows[i].desc, -1, &dRc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
             SelectObject(dc, o1);
         }
-        if (state.settingsPage == 0) {
-            drawEditFrame(dc, idSetEdFontSize);
-            drawEditFrame(dc, idSetTabSize);
-        } else {
-            drawEditFrame(dc, idSetTermFontSize);
+        for (const auto& setting : numericSettings) {
+            if (state.settingsPage == setting.page) drawNumericSetting(dc, setting, client.right);
+        }
+        if (state.settingsPage == 1) {
             fillSolid(dc, { rowLeft, px(146), rowRight, px(146) + 1 }, border);
             drawEditFrame(dc, idShellName);
             drawEditFrame(dc, idShellPath);
@@ -445,8 +465,9 @@ static void drawToggleSwitch(const DRAWITEMSTRUCT& dis, bool checked, bool hover
     const COLORREF ink = toColorRef(state.palette.text_primary);
     const COLORREF muted = toColorRef(state.palette.text_muted);
 
+    const COLORREF accent = toColorRef(state.palette.accent);
     const COLORREF trackFill = checked
-        ? (pressed ? blendColor(ink, bg, 0.28f) : hovered ? blendColor(ink, bg, 0.12f) : blendColor(ink, bg, 0.18f))
+        ? (pressed ? blendColor(accent, bg, 0.23f) : hovered ? blendColor(accent, ink, 0.14f) : accent)
         : (pressed ? pressedBg() : hovered ? hoverBg() : fieldBg());
     const COLORREF trackStroke = checked
         ? trackFill
@@ -463,7 +484,7 @@ static void drawToggleSwitch(const DRAWITEMSTRUCT& dis, bool checked, bool hover
     const float tx = rcW - trackW - 2.0f * s;
     const float ty = (rcH - trackH) * 0.5f;
 
-    if (ensureToggleD2d() && SUCCEEDED(toggleD2dTarget->BindDC(dis.hDC, &dis.rcItem))) {
+    if (ensureDialogD2d() && SUCCEEDED(toggleD2dTarget->BindDC(dis.hDC, &dis.rcItem))) {
         toggleD2dTarget->BeginDraw();
         toggleD2dTarget->Clear(d2dColor(bg));
 
@@ -526,11 +547,66 @@ static void drawToggleSwitch(const DRAWITEMSTRUCT& dis, bool checked, bool hover
     fillRoundedRect(dis.hDC, { kl, kt, kl + kd, kt + kd }, thumbFill, thumbFill, static_cast<float>(kd) * 0.5f);
 }
 
+static bool drawStepChevron(HDC dc, RECT bounds, bool up, COLORREF fill, COLORREF ink) {
+    if (!ensureDialogD2d()) return false;
+    if (!stepChevron) {
+        SweepComPtr<ID2D1PathGeometry> geometry;
+        SweepComPtr<ID2D1GeometrySink> sink;
+        if (FAILED(toggleD2dFactory->CreatePathGeometry(&geometry)) || FAILED(geometry->Open(&sink))) return false;
+        sink->BeginFigure(D2D1::Point2F(-4.2f, -1.9f), D2D1_FIGURE_BEGIN_HOLLOW);
+        sink->AddLine(D2D1::Point2F(0.0f, 1.9f));
+        sink->AddLine(D2D1::Point2F(4.2f, -1.9f));
+        sink->EndFigure(D2D1_FIGURE_END_OPEN);
+        if (FAILED(sink->Close())) return false;
+        stepChevron = geometry;
+    }
+    if (!stepChevronStroke) {
+        const auto style = D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+            D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_ROUND);
+        if (FAILED(toggleD2dFactory->CreateStrokeStyle(style, nullptr, 0, &stepChevronStroke))) return false;
+    }
+    // Keep the focus outline outside the D2D surface, which clears on each draw.
+    InflateRect(&bounds, -px(3), -px(2));
+    if (FAILED(toggleD2dTarget->BindDC(dc, &bounds))) return false;
+    const float s = state.scale;
+    toggleD2dTarget->BeginDraw();
+    toggleD2dTarget->Clear(d2dColor(fill));
+    toggleD2dTarget->SetTransform(D2D1::Matrix3x2F::Scale(s, up ? -s : s) *
+        D2D1::Matrix3x2F::Translation((bounds.right - bounds.left) * 0.5f, (bounds.bottom - bounds.top) * 0.5f));
+    toggleD2dBrush->SetColor(d2dColor(ink));
+    toggleD2dTarget->DrawGeometry(stepChevron.Get(), toggleD2dBrush.Get(), 1.4f, stepChevronStroke.Get());
+    toggleD2dTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+    if (SUCCEEDED(toggleD2dTarget->EndDraw())) return true;
+    toggleD2dBrush.Reset();
+    toggleD2dTarget.Reset();
+    return false;
+}
+
 static void drawButtonItem(const DRAWITEMSTRUCT& dis) {
     const int id = static_cast<int>(dis.CtlID);
     const bool pressed = (dis.itemState & ODS_SELECTED) != 0;
     const bool focused = (dis.itemState & ODS_FOCUS) || GetFocus() == dis.hwndItem;
     const bool hovered = state.hoveredControl == dis.hwndItem;
+    if (const auto* setting = numericSetting(id); setting && id != setting->edit) {
+        const RECT bounds = dis.rcItem;
+        const COLORREF ink = toColorRef(state.palette.text_primary);
+        const COLORREF fill = blendColor(fieldBg(), ink, pressed ? 0.18f : hovered ? 0.09f : 0.0f);
+        fillSolid(dis.hDC, bounds, fieldBg());
+        if (pressed || hovered || focused) fillRoundedRect(dis.hDC, bounds, fill, focused ? focusBorder() : fill, static_cast<float>(px(3)));
+        const bool up = id == setting->up;
+        const COLORREF arrowInk = hovered || focused ? ink : toColorRef(state.palette.text_muted);
+        if (drawStepChevron(dis.hDC, bounds, up, fill, arrowInk)) return;
+        const int x = (bounds.left + bounds.right) / 2, y = (bounds.top + bounds.bottom) / 2;
+        const int dx = px(3.2f), dy = up ? px(1.5f) : -px(1.5f);
+        const POINT arrow[] = { { x - dx, y + dy }, { x, y - dy }, { x + dx, y + dy } };
+        if (HPEN pen = CreatePen(PS_SOLID, px(1.2f), arrowInk)) {
+            HGDIOBJ old = SelectObject(dis.hDC, pen);
+            Polyline(dis.hDC, arrow, ARRAYSIZE(arrow));
+            SelectObject(dis.hDC, old);
+            DeleteObject(pen);
+        }
+        return;
+    }
     for (const auto& check : settingsCheckBoxes) {
         if (id == check.id) {
             drawToggleSwitch(dis, state.settings.*check.value, hovered, pressed, focused);

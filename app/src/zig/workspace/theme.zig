@@ -106,44 +106,26 @@ pub const Theme = struct {
     ansi: [16]u32,
 
     pub fn chromePalette(self: Theme) ChromePalette {
-        const bg = self.background;
-        const fg = self.foreground;
-        const acc = self.accent;
-        if (self.is_dark) {
-            const titlebar_bg = mix(bg, 0x000000, 0.42);
-            return .{
-                .window_bg = titlebar_bg,
-                .titlebar_bg = titlebar_bg,
-                .sidebar_bg = mix(bg, 0x000000, 0.10),
-                .border = mix(bg, fg, 0.11),
-                .pane_bg = bg,
-                .pane_header_bg = mix(bg, fg, 0.035),
-                .active_tab_bg = mix(bg, fg, 0.10),
-                .active_tab_border = mix(bg, fg, 0.16),
-                .inactive_tab_hover_bg = mix(bg, fg, 0.06),
-                .text_primary = fg,
-                .text_muted = mix(fg, bg, 0.36),
-                .accent = acc,
-                .is_dark = true,
-            };
-        } else {
-            const titlebar_bg = mix(bg, 0x000000, 0.045);
-            return .{
-                .window_bg = titlebar_bg,
-                .titlebar_bg = titlebar_bg,
-                .sidebar_bg = mix(bg, 0x000000, 0.03),
-                .border = mix(bg, fg, 0.13),
-                .pane_bg = bg,
-                .pane_header_bg = mix(bg, 0x000000, 0.025),
-                .active_tab_bg = mix(bg, 0xFFFFFF, 0.75),
-                .active_tab_border = mix(bg, fg, 0.16),
-                .inactive_tab_hover_bg = mix(bg, 0x000000, 0.055),
-                .text_primary = mix(fg, 0x000000, 0.08),
-                .text_muted = mix(fg, bg, 0.28),
-                .accent = acc,
-                .is_dark = false,
-            };
-        }
+        // Keep the content canvas and syntax/terminal colors independent from the chrome.
+        const dark = self.is_dark;
+        const base: u32 = if (dark) 0x202020 else 0xF3F3F3;
+        const ink: u32 = if (dark) 0xF5F5F5 else 0x1B1B1B;
+        const accent: u32 = if (dark) 0xC4C4C4 else 0x525252;
+        return .{
+            .window_bg = base,
+            .titlebar_bg = base,
+            .sidebar_bg = mix(base, 0xFFFFFF, if (dark) 0.035 else 0.65),
+            .border = mix(base, ink, 0.16),
+            .pane_bg = self.background,
+            .pane_header_bg = mix(base, ink, 0.04),
+            .active_tab_bg = if (dark) 0x343434 else 0xFFFFFF,
+            .active_tab_border = mix(base, accent, 0.38),
+            .inactive_tab_hover_bg = mix(base, ink, 0.08),
+            .text_primary = ink,
+            .text_muted = if (dark) 0xB8B8B8 else 0x616161,
+            .accent = accent,
+            .is_dark = dark,
+        };
     }
 
     pub fn syntaxPalette(self: Theme) SyntaxPalette {
@@ -296,6 +278,24 @@ test "default theme derives valid chrome and syntax palettes" {
     try std.testing.expect(default_theme.chromePalette().is_dark);
     try std.testing.expectEqual(default_theme.ansi[5], default_theme.syntaxPalette().colorForToken(.keyword));
     try std.testing.expectEqual(default_theme.background, mix(default_theme.background, 0xFFFFFF, 0.0));
+}
+
+test "chrome stays neutral and readable without changing the content background" {
+    for ([_]Choice{ .dark, .light }) |choice| {
+        const appearance = choice.appearance();
+        const chrome = appearance.chrome;
+        try std.testing.expectEqual(appearance.terminal.background, chrome.pane_bg);
+        const surfaces = [_]u32{ chrome.window_bg, chrome.titlebar_bg, chrome.sidebar_bg, chrome.pane_header_bg, chrome.active_tab_bg, chrome.inactive_tab_hover_bg };
+        for (surfaces) |surface| {
+            try std.testing.expectEqual(surface & 0xFF, (surface >> 8) & 0xFF);
+            try std.testing.expectEqual(surface & 0xFF, surface >> 16);
+            try std.testing.expect(contrastRatio(chrome.text_primary, surface) >= 7.0);
+            try std.testing.expect(contrastRatio(chrome.text_muted, surface) >= 4.5);
+            try std.testing.expect(contrastRatio(chrome.accent, surface) >= 3.0);
+        }
+        try std.testing.expectEqual(chrome.accent & 0xFF, (chrome.accent >> 8) & 0xFF);
+        try std.testing.expectEqual(chrome.accent & 0xFF, chrome.accent >> 16);
+    }
 }
 
 test "terminal contrast adjustment lifts dark text on dark background while preserving readable colors" {
