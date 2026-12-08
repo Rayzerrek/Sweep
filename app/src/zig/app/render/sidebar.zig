@@ -121,7 +121,7 @@ pub fn render(app: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette, m: se
         }
 
         const is_selected = if (show_tree_selection)
-            app.selected_sidebar_node == node_idx
+            app.sidebar_selection.contains(node_idx)
         else if (active_path) |path|
             std.ascii.eqlIgnoreCase(path, node.full_path)
         else

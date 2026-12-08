@@ -9,6 +9,70 @@ const text_edit = @import("document/text_edit.zig");
 const typing = @import("document/typing.zig");
 const line_ops = @import("document/line_ops.zig");
 const comments = @import("document/comments.zig");
+const editorconfig_mod = @import("../workspace/editorconfig.zig");
+
+test "EditorConfig affects typing and normalizes save bytes without touching the original" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.initFromFileBytes(gpa, 1, "main.zig", "const a = 1;\nconst b = 2;");
+    defer doc.deinit(gpa);
+    doc.editorconfig = editorconfig_mod.forFile("[*]\nindent_style = space\nindent_size = 3\nend_of_line = crlf\ninsert_final_newline = true\n", "main.zig");
+    doc.applyIndentSettings(4, false);
+    try std.testing.expectEqual(LineEnding.crlf, doc.lineEnding());
+    try doc.indentOrTab(gpa, 0);
+    const original = try doc.exportBytes(gpa);
+    defer gpa.free(original);
+    try std.testing.expectEqualStrings("   const a = 1;\nconst b = 2;", original);
+    const normalized = (try doc.normalizedSaveBytes(gpa, original)).?;
+    defer gpa.free(normalized);
+    try std.testing.expectEqualStrings("   const a = 1;\r\nconst b = 2;\r\n", normalized);
+    try std.testing.expectEqual(null, try doc.normalizedSaveBytes(gpa, normalized));
+    try std.testing.expectEqual(null, try doc.normalizedSaveBytes(gpa, ""));
+}
+
+test "EditorConfig inserts the configured EOL with smart indentation" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.initFromFileBytes(gpa, 1, "main.py", "def f():");
+    defer doc.deinit(gpa);
+    doc.editorconfig = editorconfig_mod.forFile("[*]\nindent_style = tab\nend_of_line = crlf\n", "main.py");
+    doc.applyIndentSettings(4, true);
+    doc.cursors.items.items[0] = Selection.caret(doc.table.totalBytes());
+    try doc.insertNewline(gpa, 0);
+    const bytes = try doc.exportBytes(gpa);
+    defer gpa.free(bytes);
+    try std.testing.expectEqualStrings("def f():\r\n\t", bytes);
+}
+
+test "EditorConfig LF normalization preserves bare CR bytes across repeated saves" {
+    const gpa = std.testing.allocator;
+    const source = "a\r\r\nb\r\nc\r";
+    var doc = try Document.initFromFileBytes(gpa, 1, "text.txt", source);
+    defer doc.deinit(gpa);
+    doc.editorconfig = editorconfig_mod.forFile("[*]\nend_of_line = lf\ninsert_final_newline = true\n", "text.txt");
+    const normalized = (try doc.normalizedSaveBytes(gpa, source)).?;
+    defer gpa.free(normalized);
+    try std.testing.expectEqualStrings("a\r\r\nb\nc\r", normalized);
+    try std.testing.expectEqual(null, try doc.normalizedSaveBytes(gpa, normalized));
+}
+
+test "EditorConfig LF Enter preserves a bare CR through save normalization" {
+    const gpa = std.testing.allocator;
+    for ([_]bool{ false, true }) |auto_indent| {
+        var doc = try Document.initFromFileBytes(gpa, 1, "text.txt", "old\r\n  a\r");
+        defer doc.deinit(gpa);
+        doc.editorconfig = editorconfig_mod.forFile("[*]\nend_of_line = lf\n", "text.txt");
+        doc.auto_indent = auto_indent;
+        doc.cursors.items.items[0] = Selection.caret(doc.table.totalBytes());
+
+        try doc.insertNewline(gpa, 0);
+        const bytes = try doc.exportBytes(gpa);
+        defer gpa.free(bytes);
+        const normalized = (try doc.normalizedSaveBytes(gpa, bytes)).?;
+        defer gpa.free(normalized);
+        try std.testing.expectEqualStrings("old\n  a\r\r\n  ", normalized);
+        try std.testing.expectEqual(null, try doc.normalizedSaveBytes(gpa, normalized));
+        try std.testing.expectEqual(bytes.len, doc.cursors.primarySelection().head);
+    }
+}
 
 pub const PieceTable = pt.PieceTable;
 pub const LineEnding = pt.LineEnding;
@@ -49,6 +113,7 @@ pub const Document = struct {
     max_line_w: f32,
     tab_size: u8,
     insert_spaces: bool,
+    editorconfig: editorconfig_mod.Options = .{},
     auto_closing_brackets: bool,
     auto_indent: bool,
     disk_digest: ?Digest = null,
@@ -181,6 +246,58 @@ pub const Document = struct {
 
     pub fn exportBytes(self: *const Document, gpa: std.mem.Allocator) ![]u8 {
         return self.table.toOwnedBytes(gpa);
+    }
+
+    pub fn applyIndentSettings(self: *Document, default_width: u8, default_spaces: bool) void {
+        self.insert_spaces = self.editorconfig.insertSpaces(default_spaces);
+        self.tab_size = self.editorconfig.width(default_width, self.insert_spaces);
+    }
+
+    pub fn lineEnding(self: *const Document) LineEnding {
+        return switch (self.editorconfig.lineEnding() orelse return self.table.line_ending) {
+            .lf => .lf,
+            .crlf => .crlf,
+        };
+    }
+
+    pub fn normalizedSaveBytes(self: *const Document, gpa: std.mem.Allocator, bytes: []const u8) !?[]u8 {
+        if (self.usesLargeFileMode() or bytes.len == 0 or std.mem.eql(u8, bytes, "\xef\xbb\xbf")) return null;
+        const target = self.editorconfig.lineEnding();
+        const eol = self.lineEnding().bytes();
+        // Don't turn a trailing bare CR into a CRLF that a later save would remove.
+        const last = bytes[bytes.len - 1];
+        const append_eol = self.editorconfig.addFinalNewline() and last != '\n' and !(last == '\r' and eol.len == 1);
+        var changed = append_eol;
+        var out_len = bytes.len + if (append_eol) eol.len else 0;
+        if (target != null) {
+            var start: usize = 0;
+            while (std.mem.findScalarPos(u8, bytes, start, '\n')) |end| : (start = end + 1) {
+                const old_len: usize = if (end > 0 and bytes[end - 1] == '\r') 2 else 1;
+                const new_len = saveEnding(bytes, end, eol).len;
+                if (old_len != new_len) changed = true;
+                out_len = out_len - old_len + new_len;
+            }
+        }
+        if (!changed) return null;
+        const out = try gpa.alloc(u8, out_len);
+        var writer: std.Io.Writer = .fixed(out);
+        var start: usize = 0;
+        if (target != null) {
+            while (std.mem.findScalarPos(u8, bytes, start, '\n')) |end| : (start = end + 1) {
+                const content_end = if (end > start and bytes[end - 1] == '\r') end - 1 else end;
+                writer.writeAll(bytes[start..content_end]) catch unreachable;
+                writer.writeAll(saveEnding(bytes, end, eol)) catch unreachable;
+            }
+        }
+        writer.writeAll(bytes[start..]) catch unreachable;
+        if (append_eol) writer.writeAll(eol) catch unreachable;
+        return out;
+    }
+
+    fn saveEnding(bytes: []const u8, end: usize, eol: []const u8) []const u8 {
+        // Stripping this CR would turn the preceding literal CR into an EOL.
+        if (eol.len == 1 and end >= 2 and std.mem.eql(u8, bytes[end - 2 .. end], "\r\r")) return "\r\n";
+        return eol;
     }
 
     pub fn lineCount(self: *const Document) usize {

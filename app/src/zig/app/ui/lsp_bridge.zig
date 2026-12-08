@@ -2,6 +2,7 @@ const std = @import("std");
 const platform = @import("../../windows/platform.zig");
 const doc_mod = @import("../../editor/document.zig");
 const lsp_mod = @import("../lsp.zig");
+const navigation = @import("../navigation_history.zig");
 const snippet_mod = @import("../snippet.zig");
 const app_mod = @import("../state.zig");
 const lifecycle_startup = @import("../lifecycle/startup.zig");
@@ -270,6 +271,55 @@ pub fn onLspWake(ctx: ?*anyopaque) callconv(.c) void {
     rescheduleLspWake(app);
 }
 
+fn openNavigationDocument(app: *App, path: []const u8) ?*Document {
+    const doc = (lifecycle_workspace.openFileDocument(app, path) catch return null) orelse return null;
+    if (focusedEditorDocument(app) != doc or doc.deferred_view != null) return null;
+    return doc;
+}
+
+fn showNavigationCaret(app: *App, doc: *Document, offset: usize) bool {
+    var off = @min(offset, doc.table.totalBytes());
+    // A saved byte column may fall inside a UTF-8 character after an edit.
+    while (off > 0) : (off -= 1) {
+        const byte = doc.table.byteAt(off) orelse break;
+        if (byte & 0xC0 != 0x80) break;
+    }
+    doc.cursors.setSingle(app.gpa, Selection.caret(off)) catch return false;
+    clearHover(app);
+    app.lsp.dismissSignatureHelp();
+    if (app.panes.focusedLeaf()) |leaf| ui_layout.ensureCaretVisible(app, doc, leaf);
+    lifecycle_startup.scheduleSession(app);
+    ui_layout.resetCursorBlink(app);
+    platform.c.sweep_window_invalidate();
+    return true;
+}
+
+pub fn navigateHistory(app: *App, direction: navigation.Direction) void {
+    while (app.navigation_history.step(direction)) |target| {
+        const doc = openNavigationDocument(app, target.path) orelse continue;
+        if (showNavigationCaret(app, doc, doc.table.lineColToOffset(target.line, target.col))) {
+            app.lsp.cancelDefinition(app.gpa);
+            return;
+        }
+    }
+}
+
+fn jumpToDefinition(app: *App, target: lsp_mod.DefinitionTarget) void {
+    const origin_doc = completionEditor(app) orelse return;
+    const path = origin_doc.path orelse return;
+    const origin = origin_doc.table.offsetToLineCol(origin_doc.cursors.primarySelection().head);
+    const doc = openNavigationDocument(app, target.path) orelse return;
+    const offset = lsp_mod.utf16ToOffset(&doc.table, target.line, target.character) orelse
+        doc.table.lineColToOffset(target.line, target.character);
+    if (!showNavigationCaret(app, doc, offset)) return;
+    const destination = doc.table.offsetToLineCol(doc.cursors.primarySelection().head);
+    app.navigation_history.record(app.gpa, .{ .path = path, .line = origin.line, .col = origin.col }, .{
+        .path = doc.path.?,
+        .line = destination.line,
+        .col = destination.col,
+    }) catch {};
+}
+
 pub fn onLspMessage(ctx: ?*anyopaque, token: u32, bytes: [*c]const u8, len: usize) callconv(.c) void {
     const app: *App = @ptrCast(@alignCast(ctx.?));
     if (app.lsp.receive(app.gpa, token, if (bytes != null) bytes[0..len] else null, completionEditor(app))) {
@@ -282,20 +332,7 @@ pub fn onLspMessage(ctx: ?*anyopaque, token: u32, bytes: [*c]const u8, len: usiz
         if (def.empty_explicit) {
             ui_layout.showToast(app, platform.c.SWEEP_NOTICE_INFO, "Definition", "No definition found");
         } else if (def.path.len > 0) {
-            lifecycle_workspace.openFile(app, def.path) catch {};
-            if (app.activeEditorDoc()) |doc| {
-                // Only move the caret if opening the target actually activated it.
-                if (doc.path) |p| {
-                    if (std.ascii.eqlIgnoreCase(p, def.path)) {
-                        const target_off = lsp_mod.utf16ToOffset(&doc.table, def.line, def.character) orelse
-                            doc.table.lineColToOffset(def.line, def.character);
-                        doc.cursors.setSingle(app.gpa, Selection.caret(target_off)) catch {};
-                        if (app.panes.focusedLeaf()) |leaf| ui_layout.ensureCaretVisible(app, doc, leaf);
-                        ui_layout.resetCursorBlink(app);
-                        platform.c.sweep_window_invalidate();
-                    }
-                }
-            }
+            jumpToDefinition(app, def);
         }
     }
     reportLspFailure(app);
@@ -332,7 +369,7 @@ pub fn acceptCompletion(app: *App, doc: *Document) void {
 
     const exp = snippet_mod.expand(app.gpa, pe.text, .{
         .is_snippet = item.insert_format == 2,
-        .line_ending = doc.table.line_ending.bytes(),
+        .line_ending = doc.lineEnding().bytes(),
         .base_indent = indent_buf[0..indent_len],
         .tab_size = doc.tab_size,
         .insert_spaces = doc.insert_spaces,

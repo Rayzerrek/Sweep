@@ -20,7 +20,11 @@ zig build run
 - Built-in LSP client (completion, diagnostics, hover, go to definition, signature help) and save-time formatting
 - Embedded terminal panes powered by ConPTY and `libghostty-vt`
 - Fuzzy file finder, command palette, file tree, and split panes
+- Find in Files (`Ctrl+Shift+F`): search the open folder and press Enter on a result to jump to it; Esc cancels.
+- After a definition jump, use `Ctrl+Alt+Left` or `Ctrl+Alt+Right` to move through jump history.
 
-Language servers and formatters run only in trusted folders.
+Language servers and formatters run only in trusted folders. Sweep uses installed tools rather than downloading them. Run `Tools: Show Status` from the command palette to see the active language server, formatter selection, and whether formatting on save is enabled.
+
+Find in Files searches saved UTF-8 files for case-sensitive literal text and lists the first match on each line. It skips linked entries, the file tree's excluded folders, and files over 1 MiB. It searches up to eight levels deep and stops at 20,000 entries, 64 MiB read, or 200 matching lines. It does not interpret `.gitignore` or include unsaved edits.
 
 [Architecture](docs/architecture.md) · [Build and test commands](app/README.md)

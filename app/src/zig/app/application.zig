@@ -18,6 +18,7 @@ const lifecycle_reload = @import("lifecycle/reload.zig");
 const lifecycle_terminal = @import("lifecycle/terminal.zig");
 const ui_layout = @import("ui/layout.zig");
 const ui_dialogs = @import("ui/dialogs.zig");
+const ui_project_search = @import("ui/project_search.zig");
 const ui_commands = @import("ui/commands.zig");
 const ui_lsp = @import("ui/lsp_bridge.zig");
 const render_frame = @import("render/frame.zig");
@@ -49,12 +50,14 @@ pub fn deinit(app: *App) void {
     if (app.workspace_index) |job| job.cancel();
     app.file_reload.deinit(app.gpa);
     app.quick_open_query.deinit(app.gpa);
+    app.project_search.deinit(app.gpa);
     while (app.save_jobs) |job| {
         app.save_jobs = job.next;
         job.thread.join();
         job.destroy(app.gpa);
     }
     app.lsp.deinit(app.gpa);
+    app.navigation_history.deinit(app.gpa);
     app.trust.deinit(app.gpa);
     app.quit_discarded.deinit(app.gpa);
     app.obsolete_recovery.deinit(app.gpa);
@@ -68,8 +71,11 @@ pub fn deinit(app: *App) void {
     app.search_query.deinit(app.gpa);
     app.replace_query.deinit(app.gpa);
     app.sidebar_target_path.deinit(app.gpa);
-    for (app.deleted_paths.items) |p| app.gpa.free(p);
-    app.deleted_paths.deinit(app.gpa);
+    for (app.sidebar_delete_targets.items) |t| app.gpa.free(t.path);
+    app.sidebar_delete_targets.deinit(app.gpa);
+    for (app.deleted_batches.items) |*b| b.deinit(app.gpa);
+    app.deleted_batches.deinit(app.gpa);
+    app.sidebar_selection.deinit(app.gpa);
     app.sidebar_inline_buf.deinit(app.gpa);
 
     for (app.terminals.items) |t| {
@@ -150,6 +156,7 @@ pub fn run(app: *App, smoke_test: bool) !i32 {
         .settings_add_shell = lifecycle_terminal.onSettingsAddShell,
         .await_startup_state = if (load_in_background) lifecycle_startup.onAwaitStartupState else null,
         .workspace_index_wake = lifecycle_workspace.onWorkspaceIndexWake,
+        .project_search_done = ui_project_search.onWake,
         .workspace_changed = lifecycle_workspace.onWorkspaceChanged,
         .workspace_trust_prompt = ui_commands.onWorkspaceTrustPrompt,
         .system_theme_changed = ui_layout.onSystemThemeChanged,
@@ -183,6 +190,10 @@ fn onSmokeTestFileChanges(ctx: ?*anyopaque, path_ptr: [*c]const u8, len: usize) 
     };
     smokeTestWrap(app) catch |err| {
         std.log.err("word wrap smoke test: {s}", .{@errorName(err)});
+        return false;
+    };
+    ui_project_search.smokeTest(app, path_ptr[0..len]) catch |err| {
+        std.log.err("project search smoke test: {s}", .{@errorName(err)});
         return false;
     };
     return true;

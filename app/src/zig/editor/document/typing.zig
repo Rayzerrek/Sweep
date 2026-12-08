@@ -250,12 +250,21 @@ pub fn insertText(doc: *Document, gpa: std.mem.Allocator, text: []const u8, time
     try applyCursorEdits(doc, gpa, edits, kind, timestamp_ms);
 }
 
+fn newlineEndingAt(doc: *const Document, start: usize) []const u8 {
+    const ending = doc.lineEnding();
+    // Keep a bare CR separate from the delimiter so LF save normalization won't strip it.
+    if (ending == .lf and start > 0 and doc.table.byteAt(start - 1) == '\r' and doc.table.byteAt(start) != '\n') {
+        return "\r\n";
+    }
+    return ending.bytes();
+}
+
 pub fn insertNewline(doc: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
     if (!doc.auto_indent and doc.cursors.items.items.len == 1) {
         const prim = doc.cursors.primarySelection();
         const lc = doc.table.offsetToLineCol(prim.start());
         const range = doc.table.lineRange(lc.line);
-        const eol = doc.table.line_ending.bytes();
+        const eol = newlineEndingAt(doc, prim.start());
 
         var indent_end = range.start;
         const limit = @min(prim.start(), range.end);
@@ -297,7 +306,7 @@ pub fn insertNewline(doc: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) 
     for (cursors, 0..) |sel, idx| {
         const lc = doc.table.offsetToLineCol(sel.start());
         const st = doc.syntax_cache.stateBeforeLine(lc.line);
-        plans[idx] = auto_edit.computeNewlinePlan(
+        plans[idx] = auto_edit.computeNewlinePlanWithEnding(
             &doc.table,
             doc.language,
             st,
@@ -305,6 +314,7 @@ pub fn insertNewline(doc: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) 
             sel.end(),
             doc.tab_size,
             doc.insert_spaces,
+            newlineEndingAt(doc, sel.start()),
         );
     }
 

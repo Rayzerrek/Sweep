@@ -3,6 +3,7 @@ const platform = @import("../../windows/platform.zig");
 const doc_mod = @import("../../editor/document.zig");
 const format_save = @import("../format_save.zig");
 const formatter = @import("../formatter.zig");
+const lsp = @import("../lsp.zig");
 const session_mod = @import("../session.zig");
 const workspace_trust = @import("../workspace_trust.zig");
 const app_mod = @import("../state.zig");
@@ -93,6 +94,52 @@ pub fn formatDocument(app: *App, doc: *Document) void {
         error.WorkspaceRestricted => ui_layout.showToast(app, platform.c.SWEEP_NOTICE_INFO, "Format Document Restricted", "External tools require a trusted folder. See Workspace: Show Trust Status."),
         else => ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Format Document", "Could not start formatter."),
     };
+}
+
+pub fn showToolStatus(app: *App, doc_opt: ?*const Document) void {
+    const doc = doc_opt orelse return ui_layout.showToast(app, platform.c.SWEEP_NOTICE_INFO, "Tools: Show Status", "Open a saved file first.");
+    const path = doc.path orelse return ui_layout.showToast(app, platform.c.SWEEP_NOTICE_INFO, "Tools: Show Status", "Save the file first.");
+    var scratch: workspace_trust.Paths = .{};
+    app.trust.ensureLoaded(app.gpa);
+    const granted = app.trust.authorize(app.tree.root_path, path, false, &scratch) catch {
+        return ui_layout.showToast(app, platform.c.SWEEP_NOTICE_INFO, "Tools: Show Status", "External tools require a trusted folder.");
+    };
+    var arena = std.heap.ArenaAllocator.init(app.gpa);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var io: std.Io.Threaded = .init_single_threaded;
+    defer io.deinit();
+    const large = doc.usesLargeFileMode();
+    const format_text = if (large)
+        "Disabled for large files"
+    else if (!formatter.supports(path))
+        "Unsupported file type"
+    else blk: {
+        const result = formatter.resolveDetailed(gpa, io.io(), granted.path, granted.folder) catch break :blk "Discovery failed";
+        break :blk switch (result) {
+            .selected => |tool| std.fmt.allocPrint(gpa, "{s}\r\n{s}", .{ tool.name, tool.argv[0] }) catch return,
+            .missing => "No compatible formatter found",
+            .ambiguous => "Several formatters are equally preferred; none selected",
+        };
+    };
+    const status = app.lsp.statusFor(doc);
+    const lsp_text = if (status) |server| blk: {
+        var image_buf: workspace_trust.PathBuffer = undefined;
+        const image = app.lsp.serverPathFor(doc, &image_buf);
+        break :blk std.fmt.allocPrint(gpa, "{s} ({s}){s}{s}", .{
+            server.name_buf[0..server.name_len], @tagName(server.phase), if (image.len != 0) "\r\n" else "", image,
+        }) catch return;
+    } else if (!app.lsp_enabled or large)
+        "Disabled"
+    else if (!lsp.supports(path))
+        "Unsupported file type"
+    else
+        "No active server (use LSP: Restart Language Servers to retry)";
+    const report = std.fmt.allocPrint(gpa, "Project: {s}\r\n\r\nLSP: {s}\r\n\r\nFormatter: {s}\r\nFormat on save: {s}", .{
+        app.lsp.sessionRootFor(doc) orelse granted.folder, lsp_text, format_text, if (app.settings.format_on_save) "On" else "Off",
+    }) catch return;
+    ui_dialogs.prepareForModal(app, false);
+    platform.c.sweep_window_tool_status(platform.text(report));
 }
 
 pub fn findSaveJob(app: *const App, doc_id: u32) ?*format_save.Job {
@@ -223,13 +270,21 @@ fn canWriteDocument(app: *App, doc: *const Document) bool {
 }
 
 fn persistDocument(app: *App, doc: *Document, target_path: []const u8, bytes: []const u8, warning: ?[]const u8) bool {
-    platform.writeFile(target_path, bytes) catch |err| {
+    const normalized = prepareEditorConfigSave(app, doc, bytes) catch |err| {
         ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Save Failed", @errorName(err));
         platform.c.sweep_window_invalidate();
         return false;
     };
+    defer if (normalized) |owned| app.gpa.free(owned);
+    const saved_bytes = normalized orelse bytes;
+    platform.writeFile(target_path, saved_bytes) catch |err| {
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Save Failed", @errorName(err));
+        ui_layout.updateWindowTitle(app);
+        platform.c.sweep_window_invalidate();
+        return false;
+    };
     doc.markSaved();
-    doc.disk_digest = session_mod.digest(bytes);
+    doc.disk_digest = session_mod.digest(saved_bytes);
     doc.disk_generation +%= 1;
     if (doc.recovery_key != null) {
         // Only rememberSession deletes the snapshot, after session.json drops it.
@@ -246,6 +301,17 @@ fn persistDocument(app: *App, doc: *Document, target_path: []const u8, bytes: []
     }
     platform.c.sweep_window_invalidate();
     return true;
+}
+
+fn prepareEditorConfigSave(app: *App, doc: *Document, bytes: []const u8) !?[]u8 {
+    const normalized = (try doc.normalizedSaveBytes(app.gpa, bytes)) orelse return null;
+    errdefer app.gpa.free(normalized);
+    // Keep undo, the recovery snapshot, and the LSP buffer in sync with disk.
+    if (try doc.applyFormatted(app.gpa, bytes, normalized, platform.tickMs())) {
+        afterFormatEdit(app, doc);
+        ui_lsp.markDocChanged(app, doc);
+    }
+    return normalized;
 }
 
 fn finishSave(app: *App, doc_id: u32, after: format_save.After, saved: bool) void {

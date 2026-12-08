@@ -40,7 +40,7 @@ static LRESULT CALLBACK editSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             SendMessageW(hwnd, EM_SETSEL, 0, -1);
             return 0;
         }
-        if (state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN) {
+        if (isPickerDialog()) {
             HWND list = GetDlgItem(state.window, idList);
             if (list && navigateListFromEdit(list, wp)) return 0;
         }
@@ -62,8 +62,7 @@ static LRESULT CALLBACK editSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         }
         return 0;
     }
-    if (msg == WM_MOUSEWHEEL &&
-        (state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN)) {
+    if (msg == WM_MOUSEWHEEL && isPickerDialog()) {
         if (HWND list = GetDlgItem(state.window, idList)) {
             SendMessageW(list, WM_MOUSEWHEEL, wp, lp);
             return 0;
@@ -508,7 +507,7 @@ bool createDialogControls() {
     const HINSTANCE inst = GetModuleHandleW(nullptr);
     bool complete = false;
 
-    if (state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN) {
+    if (isPickerDialog()) {
         WNDCLASSW lwc = {};
         lwc.style = CS_DBLCLKS;
         lwc.lpfnWndProc = customListProc;
@@ -517,8 +516,12 @@ bool createDialogControls() {
         lwc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
         RegisterClassW(&lwc);
 
-        const wchar_t* cue = state.kind == SWEEP_DIALOG_COMMAND_PALETTE ? L"Type a command..." : L"Search files by name (add :line)...";
+        const wchar_t* cue = state.kind == SWEEP_DIALOG_COMMAND_PALETTE ? L"Type a command..." :
+            state.kind == SWEEP_DIALOG_PROJECT_SEARCH ? L"Find in files..." : L"Search files by name (add :line)...";
         HWND query = makeEdit(idQuery, state.initialQuery, cue);
+        if (query && state.kind == SWEEP_DIALOG_PROJECT_SEARCH) {
+            SendMessageW(query, EM_SETLIMITTEXT, editTextCapacity - 1, 0);
+        }
         HWND list = CreateWindowExW(
             0, L"SweepDialogList", L"",
             WS_CHILD | WS_VISIBLE,

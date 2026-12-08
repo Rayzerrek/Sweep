@@ -62,6 +62,10 @@ pub const CommandId = enum(u32) {
     trust_workspace = 61,
     revoke_workspace_trust = 62,
     workspace_trust_status = 63,
+    navigate_back = 70,
+    navigate_forward = 71,
+    tool_status = 90,
+    find_in_files = 91,
 };
 
 pub const CommandDef = struct {
@@ -80,6 +84,7 @@ pub const catalog = [_]CommandDef{
     .{ .id = .quick_open, .label = "Go: Quick Open File...", .shortcut = "Ctrl+P" },
     .{ .id = .goto_line, .label = "Go: Go to Line...", .shortcut = "Ctrl+G" },
     .{ .id = .find, .label = "Search: Find", .shortcut = "Ctrl+F" },
+    .{ .id = .find_in_files, .label = "Search: Find in Files...", .shortcut = "Ctrl+Shift+F" },
     .{ .id = .find_replace, .label = "Search: Find and Replace", .shortcut = "Ctrl+H" },
     .{ .id = .toggle_sidebar, .label = "View: Toggle Sidebar", .shortcut = "Ctrl+B" },
     .{ .id = .toggle_terminal, .label = "Terminal: Toggle Integrated Terminal", .shortcut = "Ctrl+`" },
@@ -125,14 +130,27 @@ pub const catalog = [_]CommandDef{
     .{ .id = .trigger_parameter_hints, .label = "LSP: Trigger Parameter Hints", .shortcut = "Ctrl+Shift+Space" },
     .{ .id = .show_hover, .label = "LSP: Show Hover Documentation", .shortcut = "Ctrl+K Ctrl+I" },
     .{ .id = .goto_definition, .label = "LSP: Go to Definition", .shortcut = "F12" },
+    .{ .id = .navigate_back, .label = "Go: Navigate Back", .shortcut = "Ctrl+Alt+Left" },
+    .{ .id = .navigate_forward, .label = "Go: Navigate Forward", .shortcut = "Ctrl+Alt+Right" },
     .{ .id = .next_problem, .label = "LSP: Next Problem", .shortcut = "F8" },
     .{ .id = .prev_problem, .label = "LSP: Previous Problem", .shortcut = "Shift+F8" },
     .{ .id = .restart_lsp, .label = "LSP: Restart Language Servers", .shortcut = "" },
     .{ .id = .trust_workspace, .label = "Workspace: Trust Folder", .shortcut = "" },
     .{ .id = .revoke_workspace_trust, .label = "Workspace: Revoke Folder Trust", .shortcut = "" },
     .{ .id = .workspace_trust_status, .label = "Workspace: Show Trust Status", .shortcut = "" },
+    .{ .id = .tool_status, .label = "Tools: Show Status", .shortcut = "" },
     .{ .id = .toggle_line_ending, .label = "File: Toggle Line Endings (LF / CRLF)", .shortcut = "" },
 };
+
+test "project search is discoverable in the command palette" {
+    for (catalog) |entry| {
+        if (std.mem.eql(u8, entry.shortcut, "Ctrl+Shift+F")) {
+            try std.testing.expectEqualStrings("Search: Find in Files...", entry.label);
+            return;
+        }
+    }
+    return error.ProjectSearchCommandMissing;
+}
 
 test "command catalog has unique ids" {
     for (catalog, 0..) |a, i| {
@@ -140,4 +158,11 @@ test "command catalog has unique ids" {
             try std.testing.expect(a.id != b.id);
         }
     }
+}
+
+test "tool status is discoverable in the command palette" {
+    for (catalog) |entry| {
+        if (std.mem.eql(u8, entry.label, "Tools: Show Status")) return;
+    }
+    return error.ToolStatusCommandMissing;
 }

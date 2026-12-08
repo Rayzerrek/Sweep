@@ -166,12 +166,17 @@ fn finishSidebarClick(app: *App, x: f32, y: f32) void {
         .header_close_folder => lifecycle_workspace.closeFolder(app),
         .row_delete => if (hit.node_idx) |idx| {
             if (idx < app.tree.nodes.items.len) {
-                const node = app.tree.nodes.items[idx];
-                ui_sidebar.beginSidebarDelete(app, node.full_path, node.is_dir);
+                if (app.sidebar_selection.count() > 1 and app.sidebar_selection.contains(idx)) {
+                    ui_sidebar.beginSidebarDeleteSelection(app);
+                } else {
+                    const node = app.tree.nodes.items[idx];
+                    ui_sidebar.beginSidebarDelete(app, node.full_path, node.is_dir);
+                }
             }
         },
         .row_rename => if (hit.node_idx) |idx| {
             if (idx < app.tree.nodes.items.len) {
+                ui_sidebar.setSingleSidebarSelection(app, idx);
                 ui_sidebar.beginSidebarInlineRename(app, idx);
             }
         },
@@ -237,7 +242,7 @@ pub fn openFocusedContextMenu(app: *App) void {
     const m = app.settings.metrics();
     if (app.sidebar_focused and app.tree.root_path != null) {
         const anchor = m.titlebar_height + 34;
-        if (app.selected_sidebar_node) |idx| {
+        if (app.sidebar_selection.primary) |idx| {
             if (idx < app.tree.nodes.items.len) {
                 const row = std.mem.indexOfScalar(usize, app.tree.visible_indices.items, idx);
                 const y = if (row) |i| anchor + @as(f32, @floatFromInt(i + 1)) * 24 - app.sidebar_scroll else anchor;
@@ -297,7 +302,13 @@ fn openPointerContextMenu(app: *App, x: f32, y: f32) void {
         ui_sidebar.cancelSidebarInline(app);
         if (vis_row_opt) |row| {
             if (row < app.tree.visible_indices.items.len) {
-                ui_menus.openSidebarContextMenu(app, x, y, app.tree.visible_indices.items[row]);
+                const node_idx = app.tree.visible_indices.items[row];
+                app.sidebar_focused = true;
+                if (!app.sidebar_selection.contains(node_idx)) {
+                    ui_sidebar.setSingleSidebarSelection(app, node_idx);
+                }
+                platform.c.sweep_window_invalidate();
+                ui_menus.openSidebarContextMenu(app, x, y, node_idx);
                 return;
             }
         }
@@ -418,32 +429,63 @@ fn isInsideActiveSidebarInline(app: *const App, x: f32, y: f32) bool {
     return vis_row == app.sidebar_inline_insert_vis_idx;
 }
 
-fn handleSidebarMouseDown(app: *App, x: f32, y: f32) void {
+fn seedSidebarSelectionFromActive(app: *App) void {
+    if (app.sidebar_focused) return;
+    if (ui_sidebar.activeSidebarNode(app)) |active| {
+        if (active < app.tree.nodes.items.len and app.tree.isNodeVisible(app.tree.nodes.items[active])) {
+            app.sidebar_selection.setSingle(app.gpa, active) catch {};
+            return;
+        }
+    }
+    app.sidebar_selection.clear();
+}
+
+fn handleSidebarMouseDown(app: *App, x: f32, y: f32, mods: u32) void {
     if (hitSidebarAction(app, x, y)) |hit| {
         app.pressed_sidebar_btn = hit;
         platform.c.sweep_window_invalidate();
         return;
     }
     if (app.tree.root_path == null) return;
-    app.sidebar_focused = true;
+
+    const ctrl = (mods & platform.c.SWEEP_MOD_CTRL) != 0;
+    const shift = (mods & platform.c.SWEEP_MOD_SHIFT) != 0;
 
     const vis_i = sidebarVisibleRowAt(app, y) orelse {
-        app.selected_sidebar_node = null;
+        app.sidebar_focused = true;
+        if (!ctrl and !shift) app.sidebar_selection.clear();
         platform.c.sweep_window_invalidate();
         return;
     };
     if (vis_i >= app.tree.visible_indices.items.len) {
-        app.selected_sidebar_node = null;
+        app.sidebar_focused = true;
+        if (!ctrl and !shift) app.sidebar_selection.clear();
         platform.c.sweep_window_invalidate();
         return;
     }
     const node_idx = app.tree.visible_indices.items[vis_i];
     const node = app.tree.nodes.items[node_idx];
-    app.selected_sidebar_node = node_idx;
+    if (shift) {
+        seedSidebarSelectionFromActive(app);
+        app.sidebar_focused = true;
+        app.sidebar_selection.selectRange(app.gpa, &app.tree, node_idx, ctrl) catch {};
+        platform.c.sweep_window_invalidate();
+        return;
+    }
+    if (ctrl) {
+        seedSidebarSelectionFromActive(app);
+        app.sidebar_focused = true;
+        app.sidebar_selection.toggle(app.gpa, node_idx) catch {};
+        platform.c.sweep_window_invalidate();
+        return;
+    }
+    app.sidebar_focused = true;
+    app.sidebar_selection.setSingle(app.gpa, node_idx) catch {};
     if (node.is_dir) {
         app.last_toggled_dir_idx = node_idx;
         app.dir_expand_start_ms = platform.timeMs();
         app.tree.toggleDir(app.gpa, node_idx) catch {};
+        app.sidebar_selection.pruneHidden(app.gpa, &app.tree) catch {};
         if (platform.c.sweep_animations_enabled()) {
             platform.c.sweep_window_request_animation_frame();
         }
@@ -574,7 +616,7 @@ pub fn onMouseButton(ctx: ?*anyopaque, btn: u32, down: bool, clicks: u32, x: f32
         return;
     }
     if (sb_w > 10.0 and ui_layout.sidebarRect(app).contains(x, y)) {
-        handleSidebarMouseDown(app, x, y);
+        handleSidebarMouseDown(app, x, y, mods);
         return;
     }
 

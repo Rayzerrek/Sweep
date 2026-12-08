@@ -247,4 +247,24 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_core_tests.step);
     test_step.dependOn(&run_installer_tests.step);
     test_step.dependOn(&run_config_tests.step);
+
+    if (b.graph.host.result.os.tag == .windows) {
+        const windows_test_module = b.createModule(.{
+            .target = b.resolveTargetQuery(.{ .abi = .gnu }),
+            .optimize = .ReleaseSafe,
+            .link_libc = true,
+        });
+        windows_test_module.addCSourceFiles(.{
+            .root = b.path("src/windows/platform"),
+            .files = &.{ "windows_system.cpp", "windows_system_tests.cpp" },
+            .flags = cpp_flags,
+        });
+        for ([_][]const u8{ "user32", "kernel32", "ole32", "uuid", "advapi32", "shell32" }) |lib| {
+            windows_test_module.linkSystemLibrary(lib, .{ .use_pkg_config = .no });
+        }
+        const windows_tests = b.addExecutable(.{ .name = "sweep-windows-system-tests", .root_module = windows_test_module });
+        const run_windows_tests = b.addRunArtifact(windows_tests);
+        b.step("test-windows", "Run Windows system integration tests").dependOn(&run_windows_tests.step);
+        test_step.dependOn(&run_windows_tests.step);
+    }
 }

@@ -206,7 +206,7 @@ pub fn copyLines(doc: *Document, gpa: std.mem.Allocator, timestamp_ms: i64, down
         const eol_len = if (last.end_with_eol > last.end)
             last.end_with_eol - last.end
         else
-            doc.table.line_ending.bytes().len;
+            doc.lineEnding().bytes().len;
         const text = try gpa.alloc(u8, len + eol_len);
         errdefer gpa.free(text);
         const source_dst = if (down) text[0..len] else text[eol_len..];
@@ -215,7 +215,7 @@ pub fn copyLines(doc: *Document, gpa: std.mem.Allocator, timestamp_ms: i64, down
         if (last.end_with_eol > last.end) {
             _ = doc.table.copyRange(last.end, last.end_with_eol, eol_dst);
         } else {
-            @memcpy(eol_dst, doc.table.line_ending.bytes());
+            @memcpy(eol_dst, doc.lineEnding().bytes());
         }
         const at = if (down) first.start else last.end;
         try edits.append(gpa, .{ .start = at, .end = at, .text = text });
@@ -241,7 +241,7 @@ pub fn insertLineBelow(doc: *Document, gpa: std.mem.Allocator, timestamp_ms: i64
 pub fn insertLineAbove(doc: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
     const prim = doc.cursors.primarySelection();
     const r = doc.table.lineRange(doc.table.offsetToLineCol(prim.head).line);
-    const eol = doc.table.line_ending.bytes();
+    const eol = doc.lineEnding().bytes();
 
     var indent_end = r.start;
     while (indent_end < r.end) {
@@ -269,7 +269,7 @@ pub fn moveLines(doc: *Document, gpa: std.mem.Allocator, timestamp_ms: i64, down
 
     const cur_start = doc.table.lineRange(start_line);
     const cur_end = doc.table.lineRange(end_line);
-    const eol = doc.table.line_ending.bytes();
+    const eol = doc.lineEnding().bytes();
 
     const first_start: usize, const first_end: usize, const second_start: usize, const second_end: usize = if (down)
         .{ cur_start.start, cur_end.end, doc.table.lineRange(end_line + 1).start, doc.table.lineRange(end_line + 1).end }

@@ -305,6 +305,223 @@ pub const FileTree = struct {
     }
 };
 
+pub const Selection = struct {
+    primary: ?usize = null,
+    anchor: ?usize = null,
+    items: std.ArrayList(usize) = .empty,
+
+    pub fn deinit(self: *Selection, gpa: std.mem.Allocator) void {
+        self.items.deinit(gpa);
+        self.* = .{};
+    }
+
+    pub fn clear(self: *Selection) void {
+        self.items.clearRetainingCapacity();
+        self.primary = null;
+        self.anchor = null;
+    }
+
+    pub fn count(self: *const Selection) usize {
+        return self.items.items.len;
+    }
+
+    pub fn isEmpty(self: *const Selection) bool {
+        return self.items.items.len == 0;
+    }
+
+    fn cmpUsize(key: usize, item: usize) std.math.Order {
+        return std.math.order(key, item);
+    }
+
+    fn sortAndDedup(self: *Selection) void {
+        if (self.items.items.len <= 1) return;
+        std.mem.sortUnstable(usize, self.items.items, {}, std.sort.asc(usize));
+        var write: usize = 1;
+        for (self.items.items[1..]) |val| {
+            if (val != self.items.items[write - 1]) {
+                self.items.items[write] = val;
+                write += 1;
+            }
+        }
+        self.items.items.len = write;
+    }
+
+    fn insertSorted(self: *Selection, gpa: std.mem.Allocator, node_idx: usize) !void {
+        const pos = std.sort.lowerBound(usize, self.items.items, node_idx, cmpUsize);
+        if (pos < self.items.items.len and self.items.items[pos] == node_idx) return;
+        try self.items.insert(gpa, pos, node_idx);
+    }
+
+    pub fn contains(self: *const Selection, node_idx: usize) bool {
+        return std.sort.binarySearch(usize, self.items.items, node_idx, cmpUsize) != null;
+    }
+
+    pub fn setSingle(self: *Selection, gpa: std.mem.Allocator, node_idx: usize) !void {
+        try self.items.ensureTotalCapacity(gpa, 1);
+        self.items.clearRetainingCapacity();
+        self.items.appendAssumeCapacity(node_idx);
+        self.primary = node_idx;
+        self.anchor = node_idx;
+    }
+
+    pub fn add(self: *Selection, gpa: std.mem.Allocator, node_idx: usize) !void {
+        try self.insertSorted(gpa, node_idx);
+        self.primary = node_idx;
+        if (self.anchor == null) self.anchor = node_idx;
+    }
+
+    pub fn toggle(self: *Selection, gpa: std.mem.Allocator, node_idx: usize) !void {
+        const pos = std.sort.lowerBound(usize, self.items.items, node_idx, cmpUsize);
+        if (pos < self.items.items.len and self.items.items[pos] == node_idx) {
+            _ = self.items.orderedRemove(pos);
+            if (self.primary == node_idx) {
+                self.primary = if (self.items.items.len > 0) self.items.items[self.items.items.len - 1] else null;
+            }
+            if (self.anchor == node_idx) {
+                self.anchor = self.primary;
+            }
+        } else {
+            try self.items.insert(gpa, pos, node_idx);
+            self.primary = node_idx;
+            self.anchor = node_idx;
+        }
+    }
+
+    pub fn selectRange(self: *Selection, gpa: std.mem.Allocator, tree: *const FileTree, target_node: usize, additive: bool) !void {
+        const vis = tree.visible_indices.items;
+        const target_vis = std.mem.indexOfScalar(usize, vis, target_node) orelse return;
+        const anchor_node = self.anchor orelse self.primary;
+        const anchor_vis = if (anchor_node) |a| std.mem.indexOfScalar(usize, vis, a) else null;
+        if (anchor_vis == null) {
+            if (additive) try self.add(gpa, target_node) else try self.setSingle(gpa, target_node);
+            return;
+        }
+        const lo = @min(anchor_vis.?, target_vis);
+        const hi = @max(anchor_vis.?, target_vis);
+        if (!additive) {
+            self.items.clearRetainingCapacity();
+        }
+        try self.items.appendSlice(gpa, vis[lo .. hi + 1]);
+        self.sortAndDedup();
+        self.anchor = anchor_node;
+        self.primary = target_node;
+    }
+
+    pub fn selectAllVisible(self: *Selection, gpa: std.mem.Allocator, tree: *const FileTree) !void {
+        const vis = tree.visible_indices.items;
+        self.items.clearRetainingCapacity();
+        if (vis.len == 0) {
+            self.primary = null;
+            self.anchor = null;
+            return;
+        }
+        try self.items.appendSlice(gpa, vis);
+        self.sortAndDedup();
+        if (self.primary == null or !self.contains(self.primary.?)) {
+            self.primary = vis[vis.len - 1];
+        }
+        self.anchor = vis[0];
+    }
+
+    pub fn collapseToSingle(self: *Selection, gpa: std.mem.Allocator) void {
+        if (self.items.items.len > 1) {
+            if (self.primary) |p| self.setSingle(gpa, p) catch {};
+        }
+    }
+
+    pub fn pruneHidden(self: *Selection, gpa: std.mem.Allocator, tree: *const FileTree) !void {
+        var write_idx: usize = 0;
+        for (self.items.items) |idx| {
+            if (idx < tree.nodes.items.len and tree.isNodeVisible(tree.nodes.items[idx])) {
+                self.items.items[write_idx] = idx;
+                write_idx += 1;
+            }
+        }
+        self.items.items.len = write_idx;
+
+        const primary_valid = if (self.primary) |p|
+            p < tree.nodes.items.len and tree.isNodeVisible(tree.nodes.items[p])
+        else
+            false;
+        if (!primary_valid) {
+            const mapped = tree.visibleSelection(self.primary);
+            if (self.items.items.len == 0) {
+                if (mapped) |m| {
+                    try self.setSingle(gpa, m);
+                    return;
+                }
+            }
+            self.primary = if (self.items.items.len > 0) self.items.items[self.items.items.len - 1] else null;
+        }
+
+        const anchor_valid = if (self.anchor) |a|
+            a < tree.nodes.items.len and tree.isNodeVisible(tree.nodes.items[a])
+        else
+            false;
+        if (!anchor_valid) {
+            self.anchor = self.primary;
+        }
+    }
+
+    pub fn remapAfterRefresh(self: *Selection, gpa: std.mem.Allocator, previous: *const FileTree, next: *const FileTree) !void {
+        var by_rel: std.StringHashMapUnmanaged(usize) = .empty;
+        defer by_rel.deinit(gpa);
+        try by_rel.ensureTotalCapacity(gpa, @intCast(next.nodes.items.len));
+        for (next.nodes.items, 0..) |node, idx| {
+            by_rel.putAssumeCapacity(node.rel_path, idx);
+        }
+
+        const Lookup = struct {
+            fn find(prev: *const FileTree, nxt: *const FileTree, map: *const std.StringHashMapUnmanaged(usize), old_opt: ?usize) ?usize {
+                const old_idx = old_opt orelse return null;
+                if (old_idx >= prev.nodes.items.len) return null;
+                const old_node = prev.nodes.items[old_idx];
+                const new_idx = map.get(old_node.rel_path) orelse return null;
+                if (nxt.nodes.items[new_idx].is_dir != old_node.is_dir) return null;
+                return new_idx;
+            }
+        };
+
+        var remapped: std.ArrayList(usize) = .empty;
+        defer remapped.deinit(gpa);
+        for (self.items.items) |old_idx| {
+            if (Lookup.find(previous, next, &by_rel, old_idx)) |new_idx| {
+                try remapped.append(gpa, new_idx);
+            }
+        }
+        std.mem.swap(std.ArrayList(usize), &self.items, &remapped);
+        self.sortAndDedup();
+
+        self.primary = Lookup.find(previous, next, &by_rel, self.primary);
+        self.anchor = Lookup.find(previous, next, &by_rel, self.anchor);
+        try self.pruneHidden(gpa, next);
+    }
+
+    pub fn collectVisible(self: *const Selection, gpa: std.mem.Allocator, tree: *const FileTree, out: *std.ArrayList(usize)) !void {
+        out.clearRetainingCapacity();
+        for (tree.visible_indices.items) |idx| {
+            if (self.contains(idx)) try out.append(gpa, idx);
+        }
+    }
+
+    pub fn collectTopLevelVisible(self: *const Selection, gpa: std.mem.Allocator, tree: *const FileTree, out: *std.ArrayList(usize)) !void {
+        out.clearRetainingCapacity();
+        for (tree.visible_indices.items) |idx| {
+            if (!self.contains(idx)) continue;
+            var has_selected_ancestor = false;
+            var cur = tree.nodes.items[idx].parent;
+            while (cur) |p_idx| {
+                if (self.contains(p_idx)) {
+                    has_selected_ancestor = true;
+                    break;
+                }
+                cur = tree.nodes.items[p_idx].parent;
+            }
+            if (!has_selected_ancestor) try out.append(gpa, idx);
+        }
+    }
+};
+
 /// Reject names that Win32 would normalize or interpret as something other than a file.
 pub fn isSafeRelativeName(name: []const u8, allow_subpaths: bool) bool {
     if (!std.unicode.utf8ValidateSlice(name)) return false;
@@ -505,4 +722,84 @@ test "inlineInsertVisibleIndex places new files after subfolders and new folders
     try std.testing.expectEqual(@as(usize, 1), tree.inlineInsertVisibleIndex(app_dir, true));
     try std.testing.expectEqual(@as(usize, 3), tree.inlineInsertVisibleIndex(app_dir, false));
     try std.testing.expectEqual(@as(usize, 5), tree.inlineInsertVisibleIndex(docs_dir, false));
+}
+
+test "sidebar multi-selection range, toggle, prune, refresh remap, and top-level deduplication" {
+    const gpa = std.testing.allocator;
+    var tree = FileTree.init();
+    defer tree.deinit(gpa);
+
+    const dir_a = try tree.addNode(gpa, "a", "C:\\p\\a", "a", true, 0, null);
+    const file_a1 = try tree.addNode(gpa, "a1.zig", "C:\\p\\a\\a1.zig", "a\\a1.zig", false, 1, dir_a);
+    const file_a2 = try tree.addNode(gpa, "a2.zig", "C:\\p\\a\\a2.zig", "a\\a2.zig", false, 1, dir_a);
+    const file_b = try tree.addNode(gpa, "b.zig", "C:\\p\\b.zig", "b.zig", false, 0, null);
+    const file_c = try tree.addNode(gpa, "c.zig", "C:\\p\\c.zig", "c.zig", false, 0, null);
+    try tree.expandAncestors(gpa, dir_a);
+
+    var sel: Selection = .{};
+    defer sel.deinit(gpa);
+
+    // Single selection and forward/backward range keeping anchor.
+    try sel.setSingle(gpa, file_a1);
+    try std.testing.expectEqual(@as(?usize, file_a1), sel.primary);
+    try std.testing.expectEqual(@as(?usize, file_a1), sel.anchor);
+
+    try sel.selectRange(gpa, &tree, file_b, false);
+    try std.testing.expectEqualSlices(usize, &.{ file_a1, file_a2, file_b }, sel.items.items);
+    try std.testing.expectEqual(@as(?usize, file_b), sel.primary);
+    try std.testing.expectEqual(@as(?usize, file_a1), sel.anchor);
+
+    // Backward range from same anchor re-anchors cleanly.
+    try sel.selectRange(gpa, &tree, dir_a, false);
+    try std.testing.expectEqualSlices(usize, &.{ dir_a, file_a1 }, sel.items.items);
+    try std.testing.expectEqual(@as(?usize, dir_a), sel.primary);
+    try std.testing.expectEqual(@as(?usize, file_a1), sel.anchor);
+
+    // Ctrl+click toggles items and updates primary when primary is toggled off.
+    try sel.toggle(gpa, file_c);
+    try std.testing.expectEqual(@as(usize, 3), sel.count());
+    try std.testing.expectEqual(@as(?usize, file_c), sel.primary);
+    try sel.toggle(gpa, file_c);
+    try std.testing.expectEqual(@as(usize, 2), sel.count());
+    try std.testing.expectEqual(@as(?usize, file_a1), sel.primary);
+
+    // Additive Ctrl+Shift range keeps existing selection and adds the new range.
+    try sel.selectRange(gpa, &tree, file_c, true);
+    try std.testing.expect(sel.contains(dir_a));
+    try std.testing.expect(sel.contains(file_a1));
+    try std.testing.expect(sel.contains(file_a2));
+    try std.testing.expect(sel.contains(file_b));
+    try std.testing.expect(sel.contains(file_c));
+
+    // Top-level visible deduplicates children when parent dir is also selected.
+    var top_level: std.ArrayList(usize) = .empty;
+    defer top_level.deinit(gpa);
+    try sel.collectTopLevelVisible(gpa, &tree, &top_level);
+    try std.testing.expectEqualSlices(usize, &.{ dir_a, file_b, file_c }, top_level.items);
+
+    // Collapsing dir_a prunes hidden children.
+    try tree.toggleDir(gpa, dir_a);
+    try sel.pruneHidden(gpa, &tree);
+    try std.testing.expectEqualSlices(usize, &.{ dir_a, file_b, file_c }, sel.items.items);
+
+    // Escape collapse-to-single keeps primary.
+    sel.collapseToSingle(gpa);
+    try std.testing.expectEqual(@as(usize, 1), sel.count());
+    try std.testing.expectEqual(sel.primary.?, sel.items.items[0]);
+
+    // Select all visible and remap after tree refresh.
+    try sel.selectAllVisible(gpa, &tree);
+    try std.testing.expectEqualSlices(usize, &.{ dir_a, file_b, file_c }, sel.items.items);
+
+    var next = FileTree.init();
+    defer next.deinit(gpa);
+    const n_added = try next.addNode(gpa, "0.zig", "C:\\p\\0.zig", "0.zig", false, 0, null);
+    const n_dir_a = try next.addNode(gpa, "a", "C:\\p\\a", "a", true, 0, null);
+    _ = try next.addNode(gpa, "a1.zig", "C:\\p\\a\\a1.zig", "a\\a1.zig", false, 1, n_dir_a);
+    // file_b removed in next; file_c retained.
+    const n_file_c = try next.addNode(gpa, "c.zig", "C:\\p\\c.zig", "c.zig", false, 0, null);
+    _ = try next.inheritView(gpa, &tree, sel.primary, null);
+    try sel.remapAfterRefresh(gpa, &tree, &next);
+    try std.testing.expect(!sel.contains(n_added));
+    try std.testing.expectEqualSlices(usize, &.{ n_dir_a, n_file_c }, sel.items.items);
 }

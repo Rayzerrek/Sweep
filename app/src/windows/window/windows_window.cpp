@@ -63,6 +63,7 @@ constexpr UINT kWorkspaceIndexDoneMessage = WM_APP + 7;
 constexpr UINT kWorkspaceTrustPromptMessage = WM_APP + 8;
 constexpr UINT kOpenFilesChangedMessage = WM_APP + 9;
 constexpr UINT kFileReloadDoneMessage = WM_APP + 10;
+constexpr UINT kProjectSearchDoneMessage = WM_APP + 11;
 constexpr UINT_PTR kWorkspaceIndexTimerId = 8;
 
 HWND mainHwnd = nullptr;
@@ -963,6 +964,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case kWorkspaceIndexDoneMessage:
         if (gCallbacks.workspace_index_wake) gCallbacks.workspace_index_wake(gCallbacks.context);
         return 0;
+    case kProjectSearchDoneMessage:
+        if (gCallbacks.project_search_done) gCallbacks.project_search_done(gCallbacks.context);
+        return 0;
     case kOpenFilesChangedMessage:
         if (gCallbacks.files_changed) gCallbacks.files_changed(gCallbacks.context, wp, static_cast<uint64_t>(lp));
         return 0;
@@ -1317,10 +1321,30 @@ extern "C" void sweep_window_post_workspace_index_done(void* target) {
     PostMessageW(static_cast<HWND>(target), kWorkspaceIndexDoneMessage, 0, 0);
 }
 
+extern "C" void* sweep_window_project_search_target() { return mainHwnd; }
+
+extern "C" void sweep_window_post_project_search_done(void* target) {
+    HWND hwnd = static_cast<HWND>(target);
+    while (!PostMessageW(hwnd, kProjectSearchDoneMessage, 0, 0) &&
+           GetLastError() == ERROR_NOT_ENOUGH_QUOTA && IsWindow(hwnd)) {
+        Sleep(1);
+    }
+}
+
 extern "C" void sweep_window_schedule_workspace_index_wake(bool pending) {
     if (!mainHwnd) return;
     if (pending) SetTimer(mainHwnd, kWorkspaceIndexTimerId, 16, nullptr);
     else KillTimer(mainHwnd, kWorkspaceIndexTimerId);
+}
+
+extern "C" void sweep_window_tool_status(SweepText report) {
+    wchar_t text[16384];
+    if (!mainHwnd || !report.bytes || report.length == 0 || report.length >= ARRAYSIZE(text)) return;
+    const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+        reinterpret_cast<const char*>(report.bytes), static_cast<int>(report.length), text, ARRAYSIZE(text) - 1);
+    if (count == 0) return;
+    text[count] = 0;
+    MessageBoxW(mainHwnd, text, L"Tools: Show Status", MB_OK | MB_ICONINFORMATION);
 }
 
 extern "C" void sweep_window_toast(uint32_t kind, const uint8_t* title, size_t title_len, const uint8_t* msg, size_t msg_len) {

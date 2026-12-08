@@ -12,6 +12,7 @@ test {
     _ = @import("editor/document.zig");
     _ = @import("app/snippet.zig");
     _ = @import("app/lsp.zig");
+    _ = @import("app/navigation_history.zig");
     _ = @import("app/formatter.zig");
     _ = @import("app/motion.zig");
     _ = @import("app/editor_view.zig");
@@ -22,6 +23,7 @@ test {
     _ = @import("workspace/settings.zig");
     _ = @import("workspace/commands.zig");
     _ = @import("workspace/file_tree.zig");
+    _ = @import("workspace/project_search.zig");
     _ = @import("workspace/pane_tree.zig");
     _ = @import("terminal/web_link.zig");
     _ = @import("terminal/wheel_rows.zig");

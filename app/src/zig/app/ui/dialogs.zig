@@ -13,6 +13,7 @@ const lifecycle_workspace = @import("../lifecycle/workspace.zig");
 const ui_commands = @import("commands.zig");
 const ui_layout = @import("layout.zig");
 const ui_lsp = @import("lsp_bridge.zig");
+const project_search = @import("project_search.zig");
 const ui_sidebar = @import("sidebar.zig");
 const input_pointer = @import("../input/pointer.zig");
 
@@ -29,7 +30,7 @@ pub fn makeUserSettingsStruct(app: *const App) platform.UserSettings {
     var us = std.mem.zeroes(platform.UserSettings);
     us.editor_font_size = app.settings.editor_font_size;
     us.terminal_font_size = app.settings.terminal_font_size;
-    us.tab_size = if (app.activeEditorDoc()) |d| d.tab_size else app.settings.tab_size;
+    us.tab_size = if (app.activeEditorDoc()) |d| lifecycle_workspace.effectiveTabSize(app, d.language) else app.settings.tab_size;
     us.insert_spaces = app.settings.insert_spaces;
     us.show_line_numbers = app.settings.show_line_numbers;
     us.highlight_active_line = app.settings.highlight_active_line;
@@ -96,6 +97,7 @@ pub fn prepareForModal(app: *App, close_existing_dialog: bool) void {
     ui_lsp.clearHover(app);
     app.context_menu.close();
     if (close_existing_dialog and app.active_dialog != .none) {
+        if (app.active_dialog == .project_search) project_search.cancel(app);
         app.active_dialog = .none;
         platform.c.sweep_dialog_close();
     }
@@ -128,6 +130,7 @@ pub fn request(
 
 pub fn openDialog(app: *App, dialog_kind: ActiveDialog, req: platform.c.SweepDialogRequest) void {
     prepareForModal(app, false);
+    if (app.active_dialog == .project_search) project_search.cancel(app);
     app.active_dialog = dialog_kind;
     if (platform.c.sweep_dialog_open(req) != 0) app.active_dialog = .none;
     platform.c.sweep_window_invalidate();
@@ -148,6 +151,15 @@ pub fn openQuickOpen(app: *App) void {
     req.items = if (app.dialog_items.items.len > 0) app.dialog_items.items.ptr else null;
     req.item_count = app.dialog_items.items.len;
     openDialog(app, .quick_open, req);
+}
+
+pub const openProjectSearch = project_search.open;
+
+pub fn closeProjectSearch(app: *App) void {
+    if (app.active_dialog != .project_search) return;
+    project_search.cancel(app);
+    app.active_dialog = .none;
+    platform.c.sweep_dialog_close();
 }
 
 pub fn updateQuickOpenItems(app: *App, query: []const u8) void {
@@ -228,6 +240,8 @@ pub fn onDialogEvent(
     switch (ev) {
         platform.c.SWEEP_DIALOG_EV_TRUST_FOLDER => ui_commands.acceptWorkspaceTrust(app, t1),
         platform.c.SWEEP_DIALOG_EV_CANCEL => {
+            if (app.active_dialog == .project_search) project_search.cancel(app);
+            if (app.active_dialog == .sidebar_confirm_delete) ui_sidebar.clearSidebarDeleteTargets(app);
             if (app.active_dialog == .find_replace) {
                 if (app.activeEditorDoc()) |d| d.search.clear();
             }
@@ -249,6 +263,8 @@ pub fn onDialogEvent(
                 app.quick_open_query.clearRetainingCapacity();
                 app.quick_open_query.appendSlice(app.gpa, t1) catch {};
                 updateQuickOpenItems(app, t1);
+            } else if (app.active_dialog == .project_search) {
+                project_search.updateQuery(app, t1);
             } else if (app.active_dialog == .find_replace) {
                 app.search_query.clearRetainingCapacity();
                 app.search_query.appendSlice(app.gpa, t1) catch {};
@@ -283,6 +299,7 @@ pub fn onDialogEvent(
                         }
                     }
                 },
+                .project_search => project_search.choose(app, value),
                 .goto_line => {
                     if (app.activeEditorDoc()) |doc| {
                         var it = std.mem.splitScalar(u8, std.mem.trim(u8, t1, " \t"), ':');
@@ -312,7 +329,7 @@ pub fn onDialogEvent(
             app.settings.editor_font_size = @intCast(std.math.clamp(us.editor_font_size, 9, 32));
             app.settings.terminal_font_size = @intCast(std.math.clamp(us.terminal_font_size, 9, 32));
             const new_tab_size: u8 = @intCast(std.math.clamp(us.tab_size, 2, 8));
-            const prev_shown_tab_size: u8 = if (app.activeEditorDoc()) |d| d.tab_size else app.settings.tab_size;
+            const prev_shown_tab_size: u8 = if (app.activeEditorDoc()) |d| lifecycle_workspace.effectiveTabSize(app, d.language) else app.settings.tab_size;
             if (new_tab_size != prev_shown_tab_size) {
                 app.tab_size_overridden = true;
                 app.settings.tab_size = new_tab_size;
@@ -399,30 +416,12 @@ pub fn onDialogEvent(
         platform.c.SWEEP_DIALOG_EV_SAVE_CLOSE, platform.c.SWEEP_DIALOG_EV_DISCARD_CLOSE => {
             const was_delete = app.active_dialog == .sidebar_confirm_delete;
             app.active_dialog = .none;
-            if (was_delete and ev == platform.c.SWEEP_DIALOG_EV_SAVE_CLOSE) {
-                const target = app.sidebar_target_path.items;
-                if (target.len > 0) {
-                    if (platform.c.sweep_delete_path(target.ptr, target.len)) {
-                        ui_sidebar.recordDeletedPath(app, target);
-                        var i: usize = app.docs.items.len;
-                        while (i > 0) {
-                            i -= 1;
-                            const d = app.docs.items[i];
-                            if (d.path) |dp| {
-                                const match = std.ascii.eqlIgnoreCase(dp, target) or
-                                    (app.sidebar_target_is_dir and dp.len > target.len and (dp[target.len] == '\\' or dp[target.len] == '/') and std.ascii.eqlIgnoreCase(dp[0..target.len], target));
-                                if (match and !d.isDirty()) {
-                                    lifecycle_workspace.closeDocById(app, d.id, true) catch {};
-                                }
-                            }
-                        }
-                        lifecycle_workspace.refreshFileTree(app, null) catch {};
-                        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_SUCCESS, "Deleted", app_mod.baseName(target));
-                    } else {
-                        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Delete Failed", app_mod.baseName(target));
-                    }
+            if (was_delete) {
+                if (ev == platform.c.SWEEP_DIALOG_EV_SAVE_CLOSE) {
+                    ui_sidebar.confirmSidebarDelete(app);
+                } else {
+                    ui_sidebar.clearSidebarDeleteTargets(app);
                 }
-                platform.c.sweep_window_invalidate();
                 return;
             }
             if (app.pending_close_doc_id) |did| {

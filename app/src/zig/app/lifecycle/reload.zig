@@ -227,6 +227,7 @@ fn warnConflict(app: *App, doc: *Document, reason: []const u8) void {
 fn install(app: *App, doc: *Document, loaded: Document) void {
     const pos = doc.table.offsetToLineCol(doc.cursors.primarySelection().head);
     var next = loaded;
+    next.editorconfig = doc.editorconfig;
     workspace.applyDocSettings(app, &next);
     next.table.revision = doc.table.revision +% 1;
     next.table.change_observer = doc.table.change_observer;

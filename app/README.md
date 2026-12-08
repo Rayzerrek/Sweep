@@ -21,3 +21,11 @@ zig build -Drelease
 zig build test
 zig build run
 ```
+
+## EditorConfig
+
+Sweep reads `.editorconfig` when a document is opened or gets a new path (including Save As). Reopen a file to pick up configuration changes. Sweep looks from the file's directory up to `root = true` or the filesystem root. Closer files and later matching sections take precedence; `unset` falls back to Sweep's normal settings.
+
+- Supports `indent_style` (`space` or `tab`), `indent_size` (1–16 or `tab`), and `tab_width` (1–16). Sweep uses one width: `indent_size` takes precedence for spaces, `tab_width` for tabs. Existing indentation is not rewritten.
+- Supports `end_of_line = lf` or `crlf` for new lines and normalizes existing line endings on save, after any formatter runs. `insert_final_newline = true` adds a missing newline; `false` leaves existing newlines alone. Save normalization skips files in large-file mode, leaves empty files empty, and preserves bare CR bytes.
+- Section patterns are case-sensitive and support literal names, `*`, `**`, and byte-wise `?`. Patterns without `/` match the basename at any depth; patterns with `/` match paths relative to the config directory. Character classes, braces, escapes, CR-only line endings, `charset`, and `trim_trailing_whitespace` are not supported. Config files are UTF-8 (optional BOM) and limited to 64 KiB; patterns are limited to 256 bytes. EditorConfig never launches tools or changes a file's encoding.

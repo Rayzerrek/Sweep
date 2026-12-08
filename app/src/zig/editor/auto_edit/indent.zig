@@ -48,7 +48,19 @@ pub fn computeNewlinePlan(
     tab_size: u8,
     insert_spaces: bool,
 ) NewlinePlan {
-    const eol = table.line_ending.bytes();
+    return computeNewlinePlanWithEnding(table, lang, start_state, sel_start, sel_end, tab_size, insert_spaces, table.line_ending.bytes());
+}
+
+pub fn computeNewlinePlanWithEnding(
+    table: *const PieceTable,
+    lang: Language,
+    start_state: LexState,
+    sel_start: usize,
+    sel_end: usize,
+    tab_size: u8,
+    insert_spaces: bool,
+    eol: []const u8,
+) NewlinePlan {
     const lc = table.offsetToLineCol(sel_start);
     const lr = table.lineRange(lc.line);
     const line_len = lr.end - lr.start;

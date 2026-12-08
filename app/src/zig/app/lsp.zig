@@ -134,6 +134,9 @@ const PendingDef = struct {
     token: u32,
     id: u31,
     explicit: bool,
+    doc_id: u32,
+    revision: u64,
+    head: usize,
 };
 
 const ReadyDoc = struct {
@@ -205,6 +208,20 @@ pub const Manager = struct {
         return out;
     }
 
+    pub fn sessionRootFor(self: *const Manager, doc: *const Document) ?[]const u8 {
+        const opened = self.findDocConst(doc) orelse return null;
+        const session = self.findSessionConst(opened.token) orelse return null;
+        return session.root;
+    }
+
+    pub fn serverPathFor(self: *const Manager, doc: *const Document, out: []u8) []const u8 {
+        if (builtin.is_test) return "";
+        const opened = self.findDocConst(doc) orelse return "";
+        const session = self.findSessionConst(opened.token) orelse return "";
+        const len = platform_mod.c.sweep_lsp_server_path(session.handle, out.ptr, out.len);
+        return out[0..len];
+    }
+
     pub fn diagnosticsFor(self: *const Manager, doc: *const Document) []const Diagnostic {
         const opened = self.findDocConst(doc) orelse return &.{};
         return opened.diagnostics.items;
@@ -254,6 +271,13 @@ pub const Manager = struct {
         self.def_result = null;
         _ = gpa;
         return res;
+    }
+
+    pub fn cancelDefinition(self: *Manager, gpa: Allocator) void {
+        if (self.pending_def) |pd| self.cancelRequest(gpa, pd.token, pd.id);
+        self.pending_def = null;
+        if (self.def_result) |*dr| dr.deinit(gpa);
+        self.def_result = null;
     }
 
     fn resetTransientState(self: *Manager, gpa: Allocator) void {
@@ -442,6 +466,9 @@ pub const Manager = struct {
         if (self.display_context != null and self.display_context.?.doc == doc) self.hide();
         if (self.sig_doc == doc or (self.pending_sig != null and self.pending_sig.?.doc == doc)) self.dismissSignatureHelp();
         if (self.hover_doc == doc or (self.pending_hover != null and self.pending_hover.?.doc == doc)) self.dismissHover();
+        if (self.pending_def) |pd| {
+            if (pd.doc_id == doc.id) self.cancelDefinition(gpa);
+        }
         for (self.docs.items, 0..) |opened, index| {
             if (opened.doc != doc) continue;
             _ = self.docs.swapRemove(index);
@@ -606,24 +633,27 @@ pub const Manager = struct {
     }
 
     pub fn requestDefinition(self: *Manager, gpa: Allocator, doc: *Document, workspace: ?[]const u8, offset: usize, explicit: bool) void {
+        self.cancelDefinition(gpa);
         const ready = self.prepareReadyDoc(gpa, doc, workspace, explicit) orelse return;
         if (ready.session.phase != .ready or !ready.session.caps.definition) {
             if (explicit) {
-                if (self.def_result) |*dr| dr.deinit(gpa);
                 self.def_result = .{ .path = &.{}, .line = 0, .character = 0, .empty_explicit = true };
             }
             return;
-        }
-        if (self.pending_def) |pd| {
-            self.cancelRequest(gpa, pd.token, pd.id);
-            self.pending_def = null;
         }
         const pos = uri_mod.positionAt(&doc.table, offset) orelse return;
         const id = self.sendDocRequest(gpa, ready, "textDocument/definition", .{
             .textDocument = .{ .uri = ready.opened.uri },
             .position = pos,
         }) orelse return;
-        self.pending_def = .{ .token = ready.opened.token, .id = id, .explicit = explicit };
+        self.pending_def = .{
+            .token = ready.opened.token,
+            .id = id,
+            .explicit = explicit,
+            .doc_id = doc.id,
+            .revision = doc.table.revision,
+            .head = doc.cursors.primarySelection().head,
+        };
     }
 
     pub fn receive(self: *Manager, gpa: Allocator, token: u32, bytes: ?[]const u8, active_doc: ?*Document) bool {
@@ -779,6 +809,9 @@ pub const Manager = struct {
         if (self.pending_def) |pd| {
             if (pd.token == token and id == pd.id) {
                 self.pending_def = null;
+                const doc = active_doc orelse return false;
+                if (pd.doc_id != doc.id or pd.revision != doc.table.revision or
+                    pd.head != doc.cursors.primarySelection().head) return false;
                 if (self.def_result) |*dr| dr.deinit(gpa);
                 self.def_result = null;
                 if (result_opt) |raw| {
@@ -965,6 +998,7 @@ pub const Manager = struct {
         const token = self.token;
         const handle = lspStart(@backingInt(kind), token, root, self.workspace_tools, self.search_paths[0..self.search_paths_len]) orelse return error.LanguageServerStartFailed;
         errdefer lspStop(handle);
+        // Let ZLS discover Zig from the environment prepared by the launch worker.
         const zig_exe = if (kind == .zig) try formatter.zigOverride(gpa) else null;
         defer if (zig_exe) |exe| gpa.free(exe);
         const InitOptions = struct {
@@ -1460,6 +1494,31 @@ test "LSP diagnostics preserve explicit source and fall back to server label" {
     allocator.free(mgr.sessions.items[0].root);
     allocator.free(mgr.sessions.items[0].root_uri);
     mgr.sessions.clearRetainingCapacity();
+}
+
+test "definition results are discarded after the source caret moves" {
+    const allocator = std.testing.allocator;
+    var doc = try Document.initFromFileBytes(allocator, 1, "C:\\proj\\main.zig", "const x = foo;\n");
+    defer doc.deinit(allocator);
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    var mgr: Manager = .{};
+    defer mgr.deinit(allocator);
+    var session: Session = .{ .kind = .zig, .token = 7, .handle = undefined, .root = undefined, .root_uri = undefined };
+    const def_json =
+        \\{"uri":"file:///C:/proj/lib.zig","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":3}}}
+    ;
+    mgr.pending_def = .{
+        .token = 7,
+        .id = 3,
+        .explicit = true,
+        .doc_id = doc.id,
+        .revision = doc.table.revision,
+        .head = doc.cursors.primarySelection().head,
+    };
+    try doc.cursors.setSingle(allocator, .{ .anchor = 6, .head = 6 });
+    try std.testing.expect(!mgr.handleReadyResponse(allocator, scratch.allocator(), &session, 7, 3, def_json, &doc));
+    try std.testing.expect(mgr.def_result == null);
 }
 
 test "untrusted documents cannot start automatic or explicit language server sessions" {

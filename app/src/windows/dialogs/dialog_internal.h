@@ -111,6 +111,8 @@ struct ItemData {
     wchar_t detail[256] = {};
 };
 
+constexpr int editTextCapacity = 512;
+
 struct DialogState {
     HWND owner = nullptr;
     HWND window = nullptr;
@@ -124,8 +126,8 @@ struct DialogState {
     uint32_t selected = 0;
     wchar_t title[128] = {};
     wchar_t description[SWEEP_WORKSPACE_TRUST_PATH_BYTES] = {};
-    wchar_t initialQuery[512] = {};
-    wchar_t replaceText[512] = {};
+    wchar_t initialQuery[editTextCapacity] = {};
+    wchar_t replaceText[editTextCapacity] = {};
     SweepChromePalette palette = {};
     SweepUserSettings settings = {};
     bool findReplaceMode = false;
@@ -190,7 +192,8 @@ inline int settingsFooterTop(int height) {
 }
 
 inline bool isPickerDialog() {
-    return state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN;
+    return state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN ||
+        state.kind == SWEEP_DIALOG_PROJECT_SEARCH;
 }
 
 inline bool isConfirmationDialog() {

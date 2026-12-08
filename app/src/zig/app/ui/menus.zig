@@ -29,9 +29,21 @@ pub fn openSidebarContextMenu(app: *App, x: f32, y: f32, target_node: ?usize) vo
     app.context_menu.target_node_idx = target_node;
     app.context_menu.target_doc_id = null;
     const has_target = target_node != null;
+    const multi = app.sidebar_selection.count() > 1 and
+        (if (target_node) |idx| app.sidebar_selection.contains(idx) else false);
 
     var items: [8]context_menu_mod.Item = undefined;
     var n: usize = 0;
+    if (multi) {
+        items[n] = .{ .action = .sb_delete, .label = "Delete Selected", .shortcut = "Del", .icon = .trash };
+        n += 1;
+        items[n] = .{ .action = .sb_copy_path, .label = "Copy Paths", .icon = .copy, .separator_before = true };
+        n += 1;
+        items[n] = .{ .action = .sb_collapse_all, .label = "Collapse All Folders", .icon = .collapse, .separator_before = true };
+        n += 1;
+        openMenu(app, x, y, items[0..n]);
+        return;
+    }
     items[n] = .{ .action = .sb_new_file, .label = "New File...", .icon = .plus };
     n += 1;
     items[n] = .{ .action = .sb_new_folder, .label = "New Folder...", .icon = .folder };
@@ -163,6 +175,8 @@ pub fn executeContextMenuAction(app: *App, action: context_menu_mod.Action) void
     const doc = if (tab_doc) |id| app.findDoc(id) else null;
     const path = if (entry) |e| e.full_path else if (doc) |d| d.path else null;
     const create_target: file_tree.CreateTarget = if (node) |idx| .{ .node = idx } else .root;
+    const multi = app.sidebar_selection.count() > 1 and
+        (if (node) |idx| app.sidebar_selection.contains(idx) else false);
     switch (action) {
         .sb_new_file => ui_sidebar.beginSidebarNewFile(app, create_target),
         .sb_new_folder => ui_sidebar.beginSidebarNewFolder(app, create_target),
@@ -170,10 +184,16 @@ pub fn executeContextMenuAction(app: *App, action: context_menu_mod.Action) void
             if (node) |idx| ui_sidebar.beginSidebarInlineRename(app, idx);
         },
         .sb_delete => {
-            if (entry) |e| ui_sidebar.beginSidebarDelete(app, e.full_path, e.is_dir);
+            if (multi) {
+                ui_sidebar.beginSidebarDeleteSelection(app);
+            } else if (entry) |e| {
+                ui_sidebar.beginSidebarDelete(app, e.full_path, e.is_dir);
+            }
         },
         .sb_copy_path, .tab_copy_path => {
-            if (path) |p| {
+            if (action == .sb_copy_path and multi) {
+                ui_sidebar.copySelectedPaths(app);
+            } else if (path) |p| {
                 platform.writeClipboard(p);
                 ui_layout.showToast(app, platform.c.SWEEP_NOTICE_INFO, "Copied Path", app_mod.baseName(p));
             }

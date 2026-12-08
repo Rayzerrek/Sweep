@@ -15,6 +15,7 @@ pub const NewlinePlan = indent.NewlinePlan;
 pub const ElectricOutdentPlan = indent.ElectricOutdentPlan;
 pub const scanContextBefore = context.scanContextBefore;
 pub const computeNewlinePlan = indent.computeNewlinePlan;
+pub const computeNewlinePlanWithEnding = indent.computeNewlinePlanWithEnding;
 pub const computeElectricOutdent = indent.computeElectricOutdent;
 
 pub const AutoCloseAction = union(enum) {

@@ -1,16 +1,26 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const workspace_trust = @import("workspace_trust.zig");
+const ServerKind = @import("lsp/types.zig").ServerKind;
 const Allocator = std.mem.Allocator;
 const Dir = std.Io.Dir;
 const paths = std.fs.path;
 
 pub const max_bytes = 8 * 1024 * 1024;
 
+extern fn sweep_resolve_installed_exe(kind: u32, stem: [*:0]const u8, skip_rustup: bool, out: [*]u8, cap: usize) usize;
+
 pub const Command = struct {
     argv: []const [:0]const u8,
     cwd: [:0]const u8,
     name: []const u8,
+    script: ?[]const u8 = null,
+};
+
+pub const Resolution = union(enum) {
+    selected: Command,
+    missing,
+    ambiguous,
 };
 
 pub fn supports(path: []const u8) bool {
@@ -21,20 +31,28 @@ pub fn supports(path: []const u8) bool {
 /// valid until it is reset. `path` and `ceiling` must be canonical absolute
 /// Windows paths, and discovery never ascends above `ceiling`.
 pub fn resolve(gpa: Allocator, io: std.Io, path: []const u8, ceiling: []const u8) !?Command {
-    if (builtin.os.tag != .windows) return null;
-    if (!absolute(path) or std.mem.indexOfScalar(u8, path, 0) != null) return null;
-    if (!absolute(ceiling) or std.mem.indexOfScalar(u8, ceiling, 0) != null) return null;
-    if (!workspace_trust.containsPath(ceiling, path)) return null;
-    const kind = fileKind(path) orelse return null;
-    const directory = paths.dirnameWindows(path) orelse return null;
+    return switch (try resolveDetailed(gpa, io, path, ceiling)) {
+        .selected => |command| command,
+        .missing, .ambiguous => null,
+    };
+}
+
+/// Same lifetime and trust boundary as `resolve`, reporting a runnable tie separately.
+pub fn resolveDetailed(gpa: Allocator, io: std.Io, path: []const u8, ceiling: []const u8) !Resolution {
+    if (builtin.os.tag != .windows) return .missing;
+    if (!absolute(path) or std.mem.indexOfScalar(u8, path, 0) != null) return .missing;
+    if (!absolute(ceiling) or std.mem.indexOfScalar(u8, ceiling, 0) != null) return .missing;
+    if (!workspace_trust.containsPath(ceiling, path)) return .missing;
+    const kind = fileKind(path) orelse return .missing;
+    const directory = paths.dirnameWindows(path) orelse return .missing;
     var search: Search = .{ .gpa = gpa, .io = io, .ceiling = ceiling };
 
     const exe = switch (kind) {
         .web => return resolveWeb(&search, directory, path),
-        .python => return resolvePython(&search, directory, path),
-        inline else => |native| (try nativeExecutable(&search, directory, native)) orelse return null,
+        .python => return if (try resolvePython(&search, directory, path)) |command| .{ .selected = command } else .missing,
+        inline else => |native| (try nativeExecutable(&search, directory, native)) orelse return .missing,
     };
-    return switch (kind) {
+    return .{ .selected = switch (kind) {
         .zig => try search.command(directory, "zig fmt", &.{ exe, "fmt", "--stdin" }),
         .zon => try search.command(directory, "zig fmt", &.{ exe, "fmt", "--stdin", "--zon" }),
         .go => try search.command(directory, "gofmt", &.{exe}),
@@ -47,7 +65,7 @@ pub fn resolve(gpa: Allocator, io: std.Io, path: []const u8, ceiling: []const u8
         .shell => try search.command(directory, "shfmt", &.{ exe, "--apply-ignore", "-filename", try gpa.dupeSentinel(u8, path, 0) }),
         .java => try search.command(directory, "google-java-format", &.{ exe, "-" }),
         else => unreachable,
-    };
+    } };
 }
 
 fn nativeExecutable(search: *Search, directory: []const u8, comptime kind: FileKind) !?[:0]const u8 {
@@ -57,18 +75,28 @@ fn nativeExecutable(search: *Search, directory: []const u8, comptime kind: FileK
             search.gpa.free(exe);
         }
     }
-    const name = switch (kind) {
-        .zig, .zon => "zig.exe",
-        .go => "gofmt.exe",
-        .rust => "rustfmt.exe",
-        .c_family => "clang-format.exe",
-        .lua => "stylua.exe",
-        .shell => "shfmt.exe",
-        .java => "google-java-format.exe",
+    const name: [:0]const u8 = switch (kind) {
+        .zig, .zon => "zig",
+        .go => "gofmt",
+        .rust => "rustfmt",
+        .c_family => "clang-format",
+        .lua => "stylua",
+        .shell => "shfmt",
+        .java => "google-java-format",
         else => unreachable,
     };
-    if (try search.resolveExe(directory, name, if (kind == .rust) directory else null)) |exe| return exe;
-    if (kind == .java) return search.pathExe("google-java-format_windows-x86-64.exe", null);
+    const family: ?ServerKind = switch (kind) {
+        .zig, .zon => .zig,
+        .go => .go,
+        // An arbitrary installed rustup toolchain might not be the project's.
+        .rust => null,
+        .c_family => .cpp,
+        .lua => .lua,
+        .java => .java,
+        else => null,
+    };
+    if (try search.resolveExe(directory, name, family, if (kind == .rust) directory else null)) |exe| return exe;
+    if (kind == .java) return search.installedExe(.java, "google-java-format_windows-x86-64", null);
     return null;
 }
 
@@ -187,10 +215,11 @@ const Search = struct {
         return try self.gpa.dupeSentinel(u8, path, 0);
     }
 
-    fn resolveExe(self: *Search, directory: []const u8, comptime name: []const u8, extra_dir: ?[]const u8) !?[:0]const u8 {
+    fn resolveExe(self: *Search, directory: []const u8, comptime stem: [:0]const u8, family: ?ServerKind, rust_directory: ?[]const u8) !?[:0]const u8 {
+        const name = stem ++ ".exe";
         if (try self.projectPixi(directory, name)) |exe| return exe;
-        if (try self.activePixi(name)) |exe| return exe;
-        return self.pathExe(name, extra_dir);
+        if (try self.activePixi(directory, name)) |exe| return exe;
+        return self.installedExe(family, stem, rust_directory);
     }
 
     fn read(self: *Search, root: []const u8, child: []const u8) !?[]const u8 {
@@ -215,27 +244,22 @@ const Search = struct {
         return windowsEnv(self.gpa, key);
     }
 
-    fn pathExe(self: *Search, name: []const u8, rust_directory: ?[]const u8) !?[:0]const u8 {
-        const path = try self.env("PATH") orelse return null;
-        var entries = std.mem.splitScalar(u8, path, ';');
-        while (entries.next()) |entry| {
-            var directory = std.mem.trim(u8, entry, " \t");
-            if (directory.len >= 2 and directory[0] == '"' and directory[directory.len - 1] == '"') {
-                directory = directory[1 .. directory.len - 1];
-            }
-            // No current directory, rooted paths, drive-relative paths, or shell wrappers.
-            if (!absolute(directory)) continue;
-            if (try self.executable(directory, name)) |exe| {
-                if (rust_directory) |project| {
-                    if (self.file(directory, "rustup.exe")) {
-                        if (try installedRustfmt(self, project)) |installed| return installed;
-                        continue;
-                    }
-                }
-                return exe;
-            }
+    fn installedExe(self: *Search, family: ?ServerKind, stem: [:0]const u8, rust_directory: ?[]const u8) !?[:0]const u8 {
+        if (builtin.is_test or builtin.os.tag != .windows) return null;
+        const kind = if (family) |known| @backingInt(known) else std.math.maxInt(u32);
+        const len = sweep_resolve_installed_exe(kind, stem.ptr, false, &self.scratch, self.scratch.len);
+        if (len == 0) return null;
+        const exe = try self.gpa.dupeSentinel(u8, self.scratch[0..len], 0);
+        if (rust_directory) |project| {
+            if (paths.dirnameWindows(exe)) |bin| if (self.file(bin, "rustup.exe")) {
+                self.gpa.free(exe);
+                if (try installedRustfmt(self, project)) |installed| return installed;
+                const next_len = sweep_resolve_installed_exe(kind, stem.ptr, true, &self.scratch, self.scratch.len);
+                if (next_len == 0) return null;
+                return try self.gpa.dupeSentinel(u8, self.scratch[0..next_len], 0);
+            };
         }
-        return null;
+        return exe;
     }
 
     fn projectPixi(self: *Search, start: []const u8, comptime name: []const u8) !?[:0]const u8 {
@@ -246,19 +270,18 @@ const Search = struct {
         return null;
     }
 
-    fn activePixi(self: *Search, comptime name: []const u8) !?[:0]const u8 {
-        const prefix = try self.env("PIXI_PROJECT_ROOT") orelse return null;
+    fn activePixi(self: *Search, directory: []const u8, comptime name: []const u8) !?[:0]const u8 {
+        const root = try self.env("PIXI_PROJECT_ROOT") orelse return null;
         const env_name = try self.env("PIXI_ENVIRONMENT_NAME") orelse return null;
-        if (try self.env("CONDA_PREFIX")) |active| {
-            if (absolute(active)) {
-                if (try self.pixi(active, "", name, false)) |exe| return exe;
-            }
-        }
-        if (absolute(prefix) and safeComponent(env_name)) {
-            const parent = try paths.join(self.gpa, &.{ prefix, ".pixi", "envs", env_name });
-            if (try self.pixi(parent, "", name, false)) |exe| return exe;
-        }
-        return null;
+        if (!absolute(root) or !safeComponent(env_name)) return null;
+        // Compare on-disk spellings without folding case-sensitive directory names.
+        var buffer: workspace_trust.PathBuffer = undefined;
+        const len = Dir.realPathFileAbsolute(self.io, root, &buffer) catch return null;
+        const project = buffer[0..len];
+        if (!workspace_trust.sameFolder(project, directory) and !workspace_trust.containsPath(project, directory)) return null;
+        // CONDA_PREFIX may refer to a different activation in the same shell.
+        const prefix = try paths.join(self.gpa, &.{ project, ".pixi", "envs", env_name });
+        return self.pixi(prefix, "", name, false);
     }
 
     fn pixi(self: *Search, root: []const u8, comptime prefix: []const u8, comptime name: []const u8, comptime project_local: bool) !?[:0]const u8 {
@@ -329,7 +352,7 @@ fn webSupports(tool: WebTool, ext: []const u8) bool {
     };
 }
 
-fn resolveWeb(search: *Search, directory: []const u8, path: []const u8) !?Command {
+fn resolveWeb(search: *Search, directory: []const u8, path: []const u8) !Resolution {
     const ext = paths.extension(paths.basenameWindows(path));
     var candidates: [web_tools.len]WebCandidate = @splat(.{});
     var project: ?[]const u8 = null;
@@ -362,7 +385,7 @@ fn resolveWeb(search: *Search, directory: []const u8, path: []const u8) !?Comman
 
     var best: usize = 0;
     for (candidates) |candidate| best = @max(best, candidate.evidence(project));
-    if (best == 0) return null;
+    if (best == 0) return .missing;
     var node: ?[:0]const u8 = null;
     var looked_for_node = false;
     var selected: ?Command = null;
@@ -372,7 +395,7 @@ fn resolveWeb(search: *Search, directory: []const u8, path: []const u8) !?Comman
         var script: ?[:0]const u8 = null;
         if (candidate.script) |bin| {
             if (!looked_for_node) {
-                node = try search.resolveExe(directory, "node.exe", null);
+                node = try search.resolveExe(directory, "node", null, null);
                 looked_for_node = true;
             }
             if (node) |exe| {
@@ -382,14 +405,14 @@ fn resolveWeb(search: *Search, directory: []const u8, path: []const u8) !?Comman
         }
         if (executable == null and candidate.configured != null) {
             executable = switch (tool) {
-                .biome => try search.pathExe("biome.exe", null),
-                .oxfmt => if (oneOf(ext, &(js ++ common_web))) try search.pathExe("oxfmt.exe", null) else null,
+                .biome => try search.installedExe(null, "biome", null),
+                .oxfmt => if (oneOf(ext, &(js ++ common_web))) try search.installedExe(null, "oxfmt", null) else null,
                 .prettier => null,
             };
         }
         const exe = executable orelse continue;
         // Two equally explicit and runnable tools are ambiguous, not a priority list.
-        if (selected != null) return null;
+        if (selected != null) return .ambiguous;
         const filename = try search.gpa.dupeSentinel(u8, path, 0);
         const args: []const [:0]const u8 = switch (tool) {
             .biome => &.{ "format", "--stdin-file-path", filename },
@@ -419,9 +442,11 @@ fn resolveWeb(search: *Search, directory: []const u8, path: []const u8) !?Comman
             };
             count += 4;
         }
-        selected = try search.command(cwd, @tagName(tool), argv_storage[0..count]);
+        var command = try search.command(cwd, @tagName(tool), argv_storage[0..count]);
+        command.script = script;
+        selected = command;
     }
-    return selected;
+    return if (selected) |command| .{ .selected = command } else .missing;
 }
 
 fn jsonField(value: std.json.Value, key: []const u8) ?std.json.Value {
@@ -522,12 +547,12 @@ fn resolvePython(search: *Search, directory: []const u8, path: []const u8) !?Com
     if (chosen) |installed| return try pythonCommand(search, directory, path, chosen_tool, installed.exe);
     inline for (python_tools) |tool| {
         if (preferred == null or preferred == tool) {
-            if (try search.activePixi(@tagName(tool) ++ ".exe")) |exe| return try pythonCommand(search, directory, path, tool, exe);
+            if (try search.activePixi(directory, @tagName(tool) ++ ".exe")) |exe| return try pythonCommand(search, directory, path, tool, exe);
         }
     }
     inline for (python_tools) |tool| {
         if (preferred == null or preferred == tool) {
-            if (try search.pathExe(@tagName(tool) ++ ".exe", null)) |exe| return try pythonCommand(search, directory, path, tool, exe);
+            if (try search.installedExe(.python, @tagName(tool), null)) |exe| return try pythonCommand(search, directory, path, tool, exe);
         }
     }
     return null;
@@ -723,8 +748,97 @@ test "parent formatter config outside the trusted subfolder is ignored" {
 
     var bounded: Search = .{ .gpa = gpa, .io = io, .ceiling = subdir };
     try std.testing.expect((try rustEdition(&bounded, nested)) == null);
-    try std.testing.expect((try resolveWeb(&bounded, nested, file_path)) == null);
+    try std.testing.expect((try resolveWeb(&bounded, nested, file_path)) == .missing);
 
     var parent_trusted: Search = .{ .gpa = gpa, .io = io, .ceiling = root };
     try std.testing.expectEqualStrings("2024", (try rustEdition(&parent_trusted, nested)).?);
+}
+
+test "detailed formatter resolution distinguishes tied runnable tools" {
+    if (builtin.os.tag != .windows) return;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, ".pixi\\envs\\default");
+    try tmp.dir.createDirPath(io, "node_modules\\oxfmt");
+    try tmp.dir.createDirPath(io, "node_modules\\@biomejs\\biome");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".pixi\\envs\\default\\node.exe", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "package.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".oxfmtrc.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "biome.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "node_modules\\oxfmt\\package.json", .data = "{\"name\":\"oxfmt\",\"bin\":\"cli.js\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "node_modules\\@biomejs\\biome\\package.json", .data = "{\"name\":\"@biomejs/biome\",\"bin\":\"cli.js\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "node_modules\\oxfmt\\cli.js", .data = "" });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const path = try paths.join(gpa, &.{ root, "index.ts" });
+    const unsupported = try paths.join(gpa, &.{ root, "notes.txt" });
+    try std.testing.expect((try resolveDetailed(gpa, io, unsupported, root)) == .missing);
+    const command = (try resolveDetailed(gpa, io, path, root)).selected;
+    try std.testing.expectEqualStrings("oxfmt", command.name);
+    try std.testing.expectEqualStrings(command.argv[1], command.script.?);
+    try tmp.dir.writeFile(io, .{ .sub_path = "node_modules\\@biomejs\\biome\\cli.js", .data = "" });
+    try std.testing.expect((try resolveDetailed(gpa, io, path, root)) == .ambiguous);
+    try std.testing.expect((try resolve(gpa, io, path, root)) == null);
+}
+
+test "the formatter can select the project Pixi Zig launcher" {
+    if (builtin.os.tag != .windows or builtin.cpu.arch != .x86_64) return;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const local_bin = ".pixi\\envs\\default\\Library\\bin";
+    const image = local_bin ++ "\\x86_64-w64-mingw32-zig.exe";
+    try tmp.dir.createDirPath(io, local_bin);
+    try tmp.dir.writeFile(io, .{ .sub_path = image, .data = "" });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const expected = try paths.join(gpa, &.{ root, image });
+    var search: Search = .{ .gpa = gpa, .io = io, .ceiling = root };
+    try std.testing.expectEqualStrings(expected, (try search.projectPixi(root, "zig.exe")).?);
+}
+
+extern "kernel32" fn SetEnvironmentVariableW([*:0]const u16, ?[*:0]const u16) callconv(.winapi) i32;
+
+test "the active Pixi formatter belongs to the project despite casing differences" {
+    @setEvalBranchQuota(3000);
+    if (builtin.os.tag != .windows) return;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "Project\\.pixi\\envs\\dev");
+    try tmp.dir.createDirPath(io, "Unrelated");
+    try tmp.dir.writeFile(io, .{ .sub_path = "Project\\.pixi\\envs\\dev\\gofmt.exe", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Unrelated\\gofmt.exe", .data = "" });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const project = try paths.join(gpa, &.{ root, "Project" });
+    const env_project = try paths.join(gpa, &.{ root, "project" });
+    const unrelated = try paths.join(gpa, &.{ root, "Unrelated" });
+    const keys = .{ "PIXI_PROJECT_ROOT", "PIXI_ENVIRONMENT_NAME", "CONDA_PREFIX" };
+    const values = .{ env_project, "dev", unrelated };
+    var previous: [keys.len]?[:0]const u16 = undefined;
+    inline for (keys, 0..) |key, i| {
+        previous[i] = if (try windowsEnv(gpa, key)) |value| try std.unicode.utf8ToUtf16LeAllocZ(gpa, value) else null;
+    }
+    defer inline for (keys, 0..) |key, i| {
+        _ = SetEnvironmentVariableW(std.unicode.utf8ToUtf16LeStringLiteral(key), if (previous[i]) |value| value.ptr else null);
+    };
+    inline for (keys, values) |key, value| {
+        const wide = try std.unicode.utf8ToUtf16LeAllocZ(gpa, value);
+        try std.testing.expect(SetEnvironmentVariableW(std.unicode.utf8ToUtf16LeStringLiteral(key), wide.ptr) != 0);
+    }
+    var search: Search = .{ .gpa = gpa, .io = io, .ceiling = project };
+    const exe = try search.activePixi(project, "gofmt.exe");
+    try std.testing.expect(exe != null);
+    try std.testing.expectEqualStrings(try paths.join(gpa, &.{ project, ".pixi\\envs\\dev\\gofmt.exe" }), exe.?);
+    try std.testing.expect((try search.activePixi(unrelated, "gofmt.exe")) == null);
 }

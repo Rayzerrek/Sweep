@@ -67,7 +67,8 @@ typedef enum {
     SWEEP_DIALOG_SETTINGS = 6,
     SWEEP_DIALOG_CONFIRM_CLOSE = 7,
     SWEEP_DIALOG_WORKSPACE_TRUST = 8,
-    SWEEP_DIALOG_CONFIRM_DELETE = 9
+    SWEEP_DIALOG_CONFIRM_DELETE = 9,
+    SWEEP_DIALOG_PROJECT_SEARCH = 10
 } SweepDialogKind;
 
 typedef enum {
@@ -156,6 +157,7 @@ typedef struct {
     // Optional; joins workspace loading before the first App callback.
     bool (*await_startup_state)(void* ctx);
     void (*workspace_index_wake)(void* ctx);
+    void (*project_search_done)(void* ctx);
     // Called when the watcher arms, batches a change, or fails to arm (rescan = false).
     void (*workspace_changed)(void* ctx, bool rescan);
     void (*workspace_trust_prompt)(void* ctx);
@@ -193,9 +195,12 @@ void sweep_window_stop_open_file_watch(void* stop);
 void sweep_window_post_file_reload_done(void* target);
 void* sweep_window_workspace_index_target(void);
 void sweep_window_post_workspace_index_done(void* target);
+void* sweep_window_project_search_target(void);
+void sweep_window_post_project_search_done(void* target);
 void* sweep_window_formatter_target(void);
 void sweep_window_post_formatter_done(void* target, void* job);
 void sweep_window_toast(uint32_t kind, const uint8_t* title, size_t title_len, const uint8_t* msg, size_t msg_len);
+void sweep_window_tool_status(SweepText report);
 void sweep_window_set_caption_drag_region(float drag_start_x_dip, float right_reserved_dip, float titlebar_height_dip);
 void sweep_window_set_transparent_background(bool enabled);
 bool sweep_window_has_backdrop(void);
@@ -219,6 +224,8 @@ void sweep_pop_clip(void);
 int sweep_dialog_open(SweepDialogRequest request);
 void sweep_dialog_update_items(const SweepDialogItem* items, size_t count, uint32_t selected);
 void sweep_dialog_update_match_status(uint32_t current, uint32_t total);
+void sweep_dialog_update_project_search_status(SweepText status);
+bool sweep_dialog_smoke_type_query(SweepText query);
 void sweep_dialog_set_palette(SweepChromePalette palette);
 void sweep_dialog_close(void);
 int sweep_theme_preference(void);
@@ -331,6 +338,7 @@ SweepLsp* sweep_lsp_start(uint32_t kind, uint32_t token, const uint8_t* root, si
 // Copies one UTF-8 JSON payload (up to 8 MiB); returns false if the queue is full or closed.
 bool sweep_lsp_send(SweepLsp* server, const uint8_t* json, size_t len);
 size_t sweep_lsp_server_name(SweepLsp* server, uint8_t* out_utf8, size_t cap);
+size_t sweep_lsp_server_path(SweepLsp* server, uint8_t* out_utf8, size_t cap);
 void sweep_lsp_stop(SweepLsp* server);
 
 #ifdef __cplusplus

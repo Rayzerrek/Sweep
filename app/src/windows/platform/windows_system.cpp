@@ -1,9 +1,11 @@
 #include "sweep_platform.h"
 #include "windows_com.h"
 #include <windows.h>
+#include <aclapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -264,25 +266,190 @@ extern "C" void sweep_free_buffer(uint8_t* ptr) {
     free(ptr);
 }
 
-extern "C" bool sweep_write_file(const uint8_t* path_utf8, size_t path_len, const uint8_t* bytes, size_t len) {
-    if (!path_utf8 || path_len == 0) return false;
-    wchar_t wpath[4096];
-    if (!utf8ToWide(path_utf8, path_len, wpath, ARRAYSIZE(wpath))) return false;
-    HANDLE file = CreateFileW(wpath, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
+namespace {
 
-    size_t written_total = 0;
-    while (written_total < len) {
-        DWORD chunk = static_cast<DWORD>(len - written_total > 0x40000000 ? 0x40000000 : (len - written_total));
-        DWORD wrote = 0;
-        if (!WriteFile(file, bytes + written_total, chunk, &wrote, nullptr) || wrote != chunk) {
+constexpr DWORD kDocumentShare = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+constexpr DWORD kUnsupportedSaveAttributes = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY |
+                                             FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_ENCRYPTED;
+
+struct DocumentVersion {
+    BY_HANDLE_FILE_INFORMATION info;
+    FILE_ID_INFO id = {};
+    FILE_BASIC_INFO basic;
+
+    bool read(HANDLE file) {
+        // Atomic replacement would split hard links or risk dropping EFS encryption.
+        if (GetFileType(file) != FILE_TYPE_DISK || !GetFileInformationByHandle(file, &info) ||
+            info.nNumberOfLinks != 1 || (info.dwFileAttributes & kUnsupportedSaveAttributes) ||
+            !GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic))) return false;
+        if (!GetFileInformationByHandleEx(file, FileIdInfo, &id, sizeof(id))) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_INVALID_PARAMETER && err != ERROR_INVALID_FUNCTION && err != ERROR_NOT_SUPPORTED) return false;
+            id = {};
+        }
+        return hasExtendedId() || ((info.nFileIndexHigh || info.nFileIndexLow) &&
+                                   (info.nFileIndexHigh != MAXDWORD || info.nFileIndexLow != MAXDWORD));
+    }
+
+    bool hasExtendedId() const {
+        constexpr FILE_ID_128 zero = {};
+        return memcmp(&id.FileId, &zero, sizeof(zero)) != 0;
+    }
+
+    bool sameIdentity(const DocumentVersion& other) const {
+        // Prefer 128-bit IDs for ReFS; older filesystems may only expose a 64-bit ID.
+        if (hasExtendedId() || other.hasExtendedId()) {
+            return id.VolumeSerialNumber == other.id.VolumeSerialNumber &&
+                   memcmp(&id.FileId, &other.id.FileId, sizeof(id.FileId)) == 0;
+        }
+        return info.dwVolumeSerialNumber == other.info.dwVolumeSerialNumber &&
+               info.nFileIndexHigh == other.info.nFileIndexHigh && info.nFileIndexLow == other.info.nFileIndexLow;
+    }
+
+    bool matches(const wchar_t* path, DWORD flags) const {
+        HANDLE file = CreateFileW(path, FILE_READ_ATTRIBUTES, kDocumentShare, nullptr, OPEN_EXISTING, flags, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        DocumentVersion current;
+        const bool same = current.read(file) && sameIdentity(current) &&
+            current.info.nFileSizeHigh == info.nFileSizeHigh && current.info.nFileSizeLow == info.nFileSizeLow &&
+            current.info.dwFileAttributes == info.dwFileAttributes &&
+            current.basic.LastWriteTime.QuadPart == basic.LastWriteTime.QuadPart &&
+            current.basic.ChangeTime.QuadPart == basic.ChangeTime.QuadPart;
+        CloseHandle(file);
+        return same;
+    }
+};
+
+} // namespace
+
+// The private callback lets the Windows integration test change the target after staging.
+bool sweep_write_file_impl(const uint8_t* path_utf8, size_t path_len, const uint8_t* bytes, size_t len,
+                           void (*beforeCommit)(const wchar_t*)) {
+    if (!path_utf8 || !path_len || path_len > INT_MAX || memchr(path_utf8, 0, path_len) || (!bytes && len)) return false;
+    wchar_t input[4096], fullPath[4096], resolved[4096];
+    if (!utf8ToWide(path_utf8, path_len, input, ARRAYSIZE(input))) return false;
+    const wchar_t* path = fullPath;
+    wchar_t* name = nullptr;
+    DWORD pathLen = GetFullPathNameW(input, ARRAYSIZE(fullPath), fullPath, &name);
+    if (!pathLen || pathLen >= ARRAYSIZE(fullPath) || !name || wcschr(name, L':')) return false;
+
+    const DWORD attrs = GetFileAttributesW(path);
+    const bool exists = attrs != INVALID_FILE_ATTRIBUTES;
+    if (!exists && GetLastError() != ERROR_FILE_NOT_FOUND) return false;
+    DocumentVersion originalVersion;
+    const auto& info = originalVersion.info;
+    struct OriginalHandle {
+        HANDLE value = INVALID_HANDLE_VALUE;
+        void close() {
+            if (value != INVALID_HANDLE_VALUE) CloseHandle(value);
+            value = INVALID_HANDLE_VALUE;
+        }
+        ~OriginalHandle() { close(); }
+    } original;
+    PACL dacl = nullptr;
+    struct SecurityDescriptor {
+        PSECURITY_DESCRIPTOR value = nullptr;
+        ~SecurityDescriptor() { if (value) LocalFree(value); }
+    } security;
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    if (exists) {
+        if (attrs & (kUnsupportedSaveAttributes & ~FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+        original.value = CreateFileW(path, GENERIC_WRITE | READ_CONTROL | FILE_READ_ATTRIBUTES,
+                                     kDocumentShare, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (original.value == INVALID_HANDLE_VALUE || !originalVersion.read(original.value)) return false;
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
+            // Save to the referent, not over the symbolic link itself.
+            pathLen = GetFinalPathNameByHandleW(original.value, resolved, ARRAYSIZE(resolved), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+            path = resolved;
+            name = pathLen && pathLen < ARRAYSIZE(resolved) ? wcsrchr(resolved, L'\\') : nullptr;
+            if (name) ++name;
+        }
+        const DWORD securityResult = GetSecurityInfo(original.value, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                                     nullptr, nullptr, &dacl, nullptr, &security.value);
+        DWORD revision;
+        const bool permissions = securityResult == ERROR_NOT_SUPPORTED ||
+                                 (securityResult == ERROR_SUCCESS && GetSecurityDescriptorControl(security.value, &control, &revision));
+        if (!permissions || !name || !*name || wcschr(name, L':')) return false;
+    }
+
+    wchar_t temp[ARRAYSIZE(fullPath) + kGuidChars + ARRAYSIZE(kTempSuffix)];
+    const size_t dirLen = name - path;
+    wmemcpy(temp, path, dirLen);
+    GUID guid;
+    if (FAILED(CoCreateGuid(&guid)) || StringFromGUID2(guid, temp + dirLen, kGuidChars) != kGuidChars) return false;
+    wmemcpy(temp + dirLen + kGuidChars - 1, kTempSuffix, ARRAYSIZE(kTempSuffix));
+
+    const DWORD access = GENERIC_WRITE | DELETE | (security.value ? WRITE_DAC : 0);
+    HANDLE file = CreateFileW(temp, access, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    // Apply permissions before writing any document data, and don't publish a less restrictive file on failure.
+    const bool permissions = !security.value || SetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION |
+        ((control & SE_DACL_PROTECTED) ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION),
+        nullptr, nullptr, dacl, nullptr) == ERROR_SUCCESS;
+    size_t written = 0;
+    while (permissions && written < len) {
+        constexpr DWORD kWriteChunk = 0x40000000;
+        const DWORD chunk = static_cast<DWORD>(len - written > kWriteChunk ? kWriteChunk : len - written);
+        DWORD count = 0;
+        if (!WriteFile(file, bytes + written, chunk, &count, nullptr) || count == 0) break;
+        written += count;
+    }
+
+    bool ready = permissions && written == len;
+    if (ready && exists) {
+        FILE_BASIC_INFO basic = {};
+        basic.CreationTime.LowPart = info.ftCreationTime.dwLowDateTime;
+        basic.CreationTime.HighPart = static_cast<LONG>(info.ftCreationTime.dwHighDateTime);
+        basic.FileAttributes = FILE_ATTRIBUTE_ARCHIVE | (info.dwFileAttributes &
+            (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED));
+        ready = SetFileInformationByHandle(file, FileBasicInfo, &basic, sizeof(basic)) != FALSE;
+    }
+    bool saved = false;
+    if (ready && FlushFileBuffers(file)) {
+        if (beforeCommit) beforeCommit(path);
+        // Commit in one rename; ReplaceFileW can move or remove the original on failure.
+        alignas(FILE_RENAME_INFO) uint8_t buffer[sizeof(FILE_RENAME_INFO) + sizeof(fullPath)] = {};
+        auto* rename = reinterpret_cast<FILE_RENAME_INFO*>(buffer);
+        rename->ReplaceIfExists = exists;
+        rename->RootDirectory = nullptr;
+        rename->FileNameLength = pathLen * sizeof(wchar_t);
+        wmemcpy(rename->FileName, path, pathLen + 1);
+        const auto unchanged = [&] {
+            return (path == fullPath || originalVersion.matches(fullPath, FILE_ATTRIBUTE_NORMAL)) &&
+                   originalVersion.matches(path, FILE_FLAG_OPEN_REPARSE_POINT);
+        };
+        // Keep the original open through validation to prevent file ID reuse. The rename
+        // takes a path, not an expected identity, so a change after validation can still win the race.
+        const bool mayReplace = !exists || unchanged();
+        original.close(); // A normal rename cannot replace a target held open by this handle.
+        if (mayReplace) saved = SetFileInformationByHandle(file, FileRenameInfo, rename,
+                                                           sizeof(FILE_RENAME_INFO) + rename->FileNameLength);
+        if (mayReplace && !saved && exists && GetLastError() == ERROR_ACCESS_DENIED && unchanged()) {
+            // A sharing reader can keep reading the old file after replacement.
+            constexpr DWORD kReplaceIfExists = 0x1;
+            constexpr DWORD kPosixSemantics = 0x2;
+            rename->Flags = kReplaceIfExists | kPosixSemantics;
+            saved = SetFileInformationByHandle(file, FileRenameInfoEx, rename,
+                                               sizeof(FILE_RENAME_INFO) + rename->FileNameLength);
+        }
+        // NTFS can replace the staged creation time with a cached one during the rename.
+        if (saved && exists) SetFileTime(file, &info.ftCreationTime, nullptr, nullptr);
+    }
+    if (!saved) {
+        // Delete through the still-open handle so cleanup doesn't depend on reopening the temp.
+        FILE_DISPOSITION_INFO dispose = {TRUE};
+        if (!SetFileInformationByHandle(file, FileDispositionInfo, &dispose, sizeof(dispose))) {
             CloseHandle(file);
+            DeleteFileW(temp);
             return false;
         }
-        written_total += wrote;
     }
     CloseHandle(file);
-    return true;
+    return saved;
+}
+
+extern "C" bool sweep_write_file(const uint8_t* path_utf8, size_t path_len, const uint8_t* bytes, size_t len) {
+    return sweep_write_file_impl(path_utf8, path_len, bytes, len, nullptr);
 }
 
 static int readUserFile(const wchar_t* name, size_t nameChars, size_t maxBytes, uint8_t** out_bytes, size_t* out_len) {

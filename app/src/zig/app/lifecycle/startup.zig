@@ -185,7 +185,7 @@ fn restoreTab(app: *App, tab: session_mod.Tab, id: u32, restore_workspace: bool)
                 doc.recovery_key = recovery.key;
                 doc.recovery_revision = doc.table.revision;
             }
-            lifecycle_workspace.applyDocSettings(app, doc);
+            lifecycle_workspace.resolveDocSettings(app, doc);
             restoreDocView(app, doc, tab.view());
             return doc;
         }

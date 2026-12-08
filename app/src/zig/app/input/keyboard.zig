@@ -65,6 +65,7 @@ fn toggleSidebarDir(app: *App, sel: usize) void {
     app.last_toggled_dir_idx = sel;
     app.dir_expand_start_ms = platform.timeMs();
     app.tree.toggleDir(app.gpa, sel) catch {};
+    app.sidebar_selection.pruneHidden(app.gpa, &app.tree) catch {};
 }
 
 fn sendToFocusedTerminal(app: *App, slice: []const u8) bool {
@@ -311,6 +312,7 @@ fn handleGlobalShortcut(app: *App, vk: u32, ctrl: bool, shift: bool, alt: bool) 
                 return true;
             },
             'O' => .open_folder,
+            'F' => .find_in_files,
             'S' => .save_file_as,
             'W' => .close_pane,
             'Q' => .kill_terminal,
@@ -333,7 +335,7 @@ fn handleGlobalShortcut(app: *App, vk: u32, ctrl: bool, shift: bool, alt: bool) 
             },
             'N' => {
                 if (app.sidebar_focused and app.tree.root_path != null) {
-                    ui_sidebar.beginSidebarNewFile(app, .{ .selection = app.selected_sidebar_node });
+                    ui_sidebar.beginSidebarNewFile(app, .{ .selection = app.sidebar_selection.primary });
                 } else {
                     ui_commands.executeCommand(app, .new_file);
                 }
@@ -394,6 +396,10 @@ fn handleGlobalShortcut(app: *App, vk: u32, ctrl: bool, shift: bool, alt: bool) 
             return true;
         }
     }
+    if (ctrl and alt and !shift and (vk == 0x25 or vk == 0x27)) {
+        ui_commands.executeCommand(app, if (vk == 0x25) .navigate_back else .navigate_forward);
+        return true;
+    }
     if (!ctrl and !alt and vk == 0x77) { // F8 / Shift+F8 next/prev diagnostic
         ui_commands.executeCommand(app, if (shift) .prev_problem else .next_problem);
         return true;
@@ -425,25 +431,53 @@ fn handleGlobalShortcut(app: *App, vk: u32, ctrl: bool, shift: bool, alt: bool) 
     return false;
 }
 
-fn handleSidebarKey(app: *App, vk: u32) bool {
-    if (vk == 0x2E) { // Delete in sidebar
+fn handleSidebarKey(app: *App, vk: u32, ctrl: bool, shift: bool) bool {
+    if (ctrl) {
+        if (!shift and vk == 'A') {
+            app.sidebar_selection.selectAllVisible(app.gpa, &app.tree) catch {};
+            platform.c.sweep_window_invalidate();
+            return true;
+        }
+        return false;
+    }
+    if (!shift and vk == 0x2E) { // Delete in sidebar
         ui_commands.executeCommand(app, .delete_file);
         return true;
     }
+    if (!shift and vk == 0x1B) { // Escape collapses multi-selection to single primary
+        if (app.sidebar_selection.count() > 1) {
+            app.sidebar_selection.collapseToSingle(app.gpa);
+            platform.c.sweep_window_invalidate();
+            return true;
+        }
+        return false;
+    }
     const vis = app.tree.visible_indices.items;
     if (vis.len == 0) return false;
-    if (vk == 0x26 or vk == 0x28) { // Up / Down
-        const cur_vis = if (app.selected_sidebar_node) |sel| std.mem.indexOfScalar(usize, vis, sel) else null;
-        const next_vis = if (cur_vis) |row|
-            (if (vk == 0x26) row -| 1 else @min(row + 1, vis.len - 1))
-        else
-            (if (vk == 0x26) vis.len - 1 else 0);
-        app.selected_sidebar_node = vis[next_vis];
+    if (vk == 0x26 or vk == 0x28 or vk == 0x24 or vk == 0x23) { // Up / Down / Home / End
+        const next_vis: usize = switch (vk) {
+            0x24 => 0,
+            0x23 => vis.len - 1,
+            0x26, 0x28 => blk: {
+                const cur_vis = if (app.sidebar_selection.primary) |sel| std.mem.indexOfScalar(usize, vis, sel) else null;
+                break :blk if (cur_vis) |row|
+                    (if (vk == 0x26) row -| 1 else @min(row + 1, vis.len - 1))
+                else
+                    (if (vk == 0x26) vis.len - 1 else 0);
+            },
+            else => unreachable,
+        };
+        if (shift) {
+            app.sidebar_selection.selectRange(app.gpa, &app.tree, vis[next_vis], false) catch {};
+        } else {
+            app.sidebar_selection.setSingle(app.gpa, vis[next_vis]) catch {};
+        }
         ui_sidebar.ensureSidebarVisRowVisible(app, next_vis);
         platform.c.sweep_window_invalidate();
         return true;
     }
-    const sel = app.selected_sidebar_node orelse return false;
+    if (shift) return false;
+    const sel = app.sidebar_selection.primary orelse return false;
     if (sel >= app.tree.nodes.items.len) return false;
     const node = app.tree.nodes.items[sel];
     switch (vk) {
@@ -451,7 +485,7 @@ fn handleSidebarKey(app: *App, vk: u32) bool {
             if (node.is_dir and node.expanded) {
                 toggleSidebarDir(app, sel);
             } else if (node.parent) |par| {
-                app.selected_sidebar_node = par;
+                app.sidebar_selection.setSingle(app.gpa, par) catch {};
                 if (std.mem.indexOfScalar(usize, vis, par)) |row| ui_sidebar.ensureSidebarVisRowVisible(app, row);
             }
         },
@@ -662,7 +696,7 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
 
     if (handleGlobalShortcut(app, vk, ctrl, shift, alt)) return true;
 
-    if (app.sidebar_focused) return !ctrl and !shift and !alt and handleSidebarKey(app, vk);
+    if (app.sidebar_focused) return !alt and handleSidebarKey(app, vk, ctrl, shift);
 
     // Route to focused terminal pane if active
     if (app.panes.focusedLeaf()) |leaf| {

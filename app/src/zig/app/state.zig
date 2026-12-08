@@ -103,6 +103,20 @@ pub const SidebarActionHit = struct {
 
 pub const CloseMode = enum { others, right };
 
+pub const DeleteTarget = struct {
+    path: []u8,
+    is_dir: bool,
+};
+
+pub const DeletedBatch = struct {
+    paths: std.ArrayList([]u8) = .empty,
+
+    pub fn deinit(self: *DeletedBatch, gpa: std.mem.Allocator) void {
+        for (self.paths.items) |p| gpa.free(p);
+        self.paths.deinit(gpa);
+    }
+};
+
 pub const CompletionWake = struct {
     doc_id: u32,
     revision: u64,
@@ -117,6 +131,7 @@ pub const ActiveDialog = enum {
     none,
     command_palette,
     quick_open,
+    project_search,
     goto_line,
     find_replace,
     settings,
@@ -164,7 +179,7 @@ pub const App = struct {
     sidebar_scroll: f32 = 0,
     target_sidebar_scroll: f32 = 0,
     hovered_sidebar_row: ?usize = null,
-    selected_sidebar_node: ?usize = null,
+    sidebar_selection: file_tree.Selection = .{},
     sidebar_focused: bool = false,
     hovered_sidebar_action: ?SidebarActionKind = null,
     pressed_sidebar_btn: ?SidebarActionHit = null,
@@ -206,6 +221,7 @@ pub const App = struct {
     workspace_index_pending: enum { none, automatic, manual } = .none,
     workspace_index_deferred: bool = false,
     quick_open_query: std.ArrayList(u8) = .empty,
+    project_search: @import("ui/project_search.zig").State = .{},
     startup_failed: bool = false,
     recovery_prune_pending: bool = true,
     startup_open_error: ?[]const u8 = null,
@@ -221,6 +237,7 @@ pub const App = struct {
     tab_bar: tab_bar_mod.TabBarState = .{},
     context_menu: context_menu_mod.ContextMenu = .{},
     lsp: lsp_mod.Manager = .{},
+    navigation_history: @import("navigation_history.zig").History = .{},
     trust: workspace_trust.Store = .{},
     trust_prompt_pending: bool = false,
     completion_wake: ?CompletionWake = null,
@@ -256,7 +273,8 @@ pub const App = struct {
     replace_query: std.ArrayList(u8) = .empty,
     sidebar_target_path: std.ArrayList(u8) = .empty,
     sidebar_target_is_dir: bool = false,
-    deleted_paths: std.ArrayList([]u8) = .empty,
+    sidebar_delete_targets: std.ArrayList(DeleteTarget) = .empty,
+    deleted_batches: std.ArrayList(DeletedBatch) = .empty,
 
     sidebar_inline_kind: SidebarInlineKind = .none,
     sidebar_inline_parent_node: ?usize = null,
@@ -275,8 +293,25 @@ pub const App = struct {
     }
 
     pub fn findDocByPath(self: *const App, path: []const u8) ?*Document {
+        var case_alias = false;
         for (self.docs.items) |doc| {
-            if (std.ascii.eqlIgnoreCase(doc.path orelse continue, path)) return doc;
+            const opened = doc.path orelse continue;
+            if (std.mem.eql(u8, opened, path)) return doc;
+            if (std.ascii.eqlIgnoreCase(opened, path)) case_alias = true;
+        }
+        if (!case_alias) return null;
+
+        // Case folding only finds candidates. A case-sensitive directory can contain both spellings.
+        var target: workspace_trust.PathBuffer = undefined;
+        var target_len: usize = 0;
+        if (platform.c.sweep_final_path(path.ptr, path.len, false, &target, target.len, &target_len) != 1) return null;
+        var candidate: workspace_trust.PathBuffer = undefined;
+        for (self.docs.items) |doc| {
+            const opened = doc.path orelse continue;
+            if (!std.ascii.eqlIgnoreCase(opened, path)) continue;
+            var candidate_len: usize = 0;
+            if (platform.c.sweep_final_path(opened.ptr, opened.len, false, &candidate, candidate.len, &candidate_len) != 1) continue;
+            if (std.mem.eql(u8, target[0..target_len], candidate[0..candidate_len])) return doc;
         }
         return null;
     }

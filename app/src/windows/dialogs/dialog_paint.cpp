@@ -167,7 +167,7 @@ void paintDialogBackground(HDC dc, RECT client) {
 
     if (isPickerDialog()) {
         drawEditFrame(dc, idQuery);
-        if (state.itemCount == 0) {
+        if (state.itemCount == 0 && state.kind != SWEEP_DIALOG_PROJECT_SEARCH) {
             RECT emptyRc = { px(20), px(64), client.right - px(20), px(110) };
             HGDIOBJ old = SelectObject(dc, state.font);
             SetTextColor(dc, muted);
@@ -181,7 +181,8 @@ void paintDialogBackground(HDC dc, RECT client) {
         RECT footRc = { px(18), client.bottom - px(34), client.right - px(18), client.bottom - px(6) };
         HGDIOBJ old = SelectObject(dc, state.smallFont);
         SetTextColor(dc, muted);
-        DrawTextW(dc, L"\u2191 \u2193  Navigate", -1, &footRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        const wchar_t* status = state.kind == SWEEP_DIALOG_PROJECT_SEARCH ? state.description : L"\u2191 \u2193  Navigate";
+        DrawTextW(dc, status, -1, &footRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         DrawTextW(dc, L"Enter  Select     Esc  Close", -1, &footRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(dc, old);
         return;
@@ -323,7 +324,8 @@ static void drawListItemRow(HDC dc, int idx, const RECT& itemRect) {
         } else {
             detail.left = detail.right - textW;
             SetTextColor(dc, toColorRef(state.palette.text_muted));
-            DrawTextW(dc, item.detail, -1, &detail, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS | DT_NOPREFIX);
+            const UINT ellipsis = state.kind == SWEEP_DIALOG_PROJECT_SEARCH ? DT_PATH_ELLIPSIS : DT_END_ELLIPSIS;
+            DrawTextW(dc, item.detail, -1, &detail, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | ellipsis | DT_NOPREFIX);
             label.right = detail.left - px(14);
         }
     }

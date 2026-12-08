@@ -127,8 +127,10 @@ static bool rebuildGdiResources() {
 
 void notifyEvent(uint32_t ev, uint32_t value, const wchar_t* t1, const wchar_t* t2) {
     if (!state.callbacks.dialog_event) return;
-    uint8_t b1[1024] = {};
-    uint8_t b2[1024] = {};
+    // A UTF-16 code unit can consume up to three UTF-8 bytes; leave room for the terminator.
+    constexpr size_t utf8Capacity = (editTextCapacity - 1) * 3 + 1;
+    uint8_t b1[utf8Capacity] = {};
+    uint8_t b2[utf8Capacity] = {};
     size_t l1 = 0, l2 = 0;
     if (t1) encodeUtf8(t1, b1, sizeof(b1), &l1);
     if (t2) encodeUtf8(t2, b2, sizeof(b2), &l2);
@@ -266,7 +268,7 @@ void acceptCurrentDialog() {
         if (sel < 0 && state.itemCount > 0) sel = 0;
         if (sel >= 0 && static_cast<size_t>(sel) < state.itemCount) {
             const uint32_t val = state.items[sel].value;
-            wchar_t q[512] = {};
+            wchar_t q[editTextCapacity] = {};
             if (HWND qh = GetDlgItem(state.window, idQuery)) GetWindowTextW(qh, q, ARRAYSIZE(q));
             closeDialogWindow(true);
             notifyEvent(SWEEP_DIALOG_EV_CHOOSE, val, q, nullptr);
@@ -289,6 +291,7 @@ static void computeDialogBounds(RECT& outRect) {
     switch (state.kind) {
     case SWEEP_DIALOG_COMMAND_PALETTE:
     case SWEEP_DIALOG_QUICK_OPEN:
+    case SWEEP_DIALOG_PROJECT_SEARCH:
         state.width = 580.0f;
         state.height = 424.0f;
         break;
@@ -327,7 +330,7 @@ static void computeDialogBounds(RECT& outRect) {
     if (state.kind == SWEEP_DIALOG_FIND_REPLACE) {
         left = ownerRc.right - px(18) - dw;
         top = ownerRc.top + px(48);
-    } else if (state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN || state.kind == SWEEP_DIALOG_QUICK_INPUT) {
+    } else if (isPickerDialog() || state.kind == SWEEP_DIALOG_QUICK_INPUT) {
         top = ownerRc.top + px(46);
     }
 
@@ -449,7 +452,7 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_MOUSEWHEEL:
-        if (state.kind == SWEEP_DIALOG_COMMAND_PALETTE || state.kind == SWEEP_DIALOG_QUICK_OPEN) {
+        if (isPickerDialog()) {
             if (HWND list = GetDlgItem(hwnd, idList)) {
                 SendMessageW(list, WM_MOUSEWHEEL, wp, lp);
                 return 0;
@@ -506,7 +509,7 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (id == idQuery && code == EN_CHANGE) {
-            wchar_t q[512] = {};
+            wchar_t q[editTextCapacity] = {};
             GetWindowTextW(GetDlgItem(hwnd, idQuery), q, ARRAYSIZE(q));
             notifyEvent(SWEEP_DIALOG_EV_QUERY, 0, q, nullptr);
             return 0;
@@ -951,6 +954,26 @@ extern "C" void sweep_dialog_update_match_status(uint32_t current, uint32_t tota
     if (total == 0) wcscpy(buf, L"No results");
     else swprintf(buf, ARRAYSIZE(buf), L"%u of %u", current, total);
     SetWindowTextW(badge, buf);
+}
+
+extern "C" void sweep_dialog_update_project_search_status(SweepText status) {
+    using namespace sweep::dialog;
+    if (!state.active || state.kind != SWEEP_DIALOG_PROJECT_SEARCH) return;
+    decodeUtf8(status, state.description, ARRAYSIZE(state.description));
+    InvalidateRect(state.window, nullptr, FALSE);
+}
+
+extern "C" bool sweep_dialog_smoke_type_query(SweepText query) {
+    using namespace sweep::dialog;
+    if (!state.active || state.kind != SWEEP_DIALOG_PROJECT_SEARCH) return false;
+    const HWND edit = GetDlgItem(state.window, idQuery);
+    if (!edit) return false;
+    wchar_t text[ARRAYSIZE(state.initialQuery)] = {};
+    decodeUtf8(query, text, ARRAYSIZE(text));
+    if (!text[0]) return false;
+    SendMessageW(edit, EM_SETSEL, 0, -1);
+    SendMessageW(edit, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(text));
+    return GetWindowTextLengthW(edit) == static_cast<int>(wcslen(text));
 }
 
 extern "C" void sweep_dialog_set_palette(SweepChromePalette palette) {

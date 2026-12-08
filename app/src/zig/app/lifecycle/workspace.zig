@@ -2,6 +2,7 @@ const std = @import("std");
 const platform = @import("../../windows/platform.zig");
 const doc_mod = @import("../../editor/document.zig");
 const syntax = @import("../../editor/syntax.zig");
+const editorconfig = @import("../../workspace/editorconfig.zig");
 const file_tree = @import("../../workspace/file_tree.zig");
 const pane_tree = @import("../../workspace/pane_tree.zig");
 const file_index = @import("../file_index.zig");
@@ -29,10 +30,18 @@ pub fn effectiveTabSize(app: *const App, lang: syntax.Language) u8 {
 }
 
 pub fn applyDocSettings(app: *const App, doc: *Document) void {
-    doc.tab_size = effectiveTabSize(app, doc.language);
-    doc.insert_spaces = app.settings.insert_spaces;
+    doc.applyIndentSettings(effectiveTabSize(app, doc.language), app.settings.insert_spaces);
     doc.auto_closing_brackets = app.settings.auto_closing_brackets;
     doc.auto_indent = app.settings.auto_indent;
+}
+
+pub fn resolveDocSettings(app: *const App, doc: *Document) void {
+    doc.editorconfig = if (doc.path) |path| blk: {
+        var io: std.Io.Threaded = .init_single_threaded;
+        defer io.deinit();
+        break :blk editorconfig.resolve(app.gpa, io.io(), path);
+    } else .{};
+    applyDocSettings(app, doc);
 }
 
 pub fn readNamedDoc(app: *const App, id: u32, path: []const u8) !Document {
@@ -40,7 +49,7 @@ pub fn readNamedDoc(app: *const App, id: u32, path: []const u8) !Document {
     errdefer app.gpa.free(bytes);
     var doc = try Document.initFromOwnedFileBytes(app.gpa, id, path, bytes);
     doc.disk_digest = session_mod.digest(bytes);
-    applyDocSettings(app, &doc);
+    resolveDocSettings(app, &doc);
     return doc;
 }
 
@@ -74,6 +83,10 @@ pub fn newScratchDoc(app: *App) !*Document {
 }
 
 pub fn openFile(app: *App, path: []const u8) !void {
+    _ = try openFileDocument(app, path);
+}
+
+pub fn openFileDocument(app: *App, path: []const u8) !?*Document {
     // Focus existing tab if already open.
     if (app.findDocByPath(path)) |doc| {
         app.sidebar_focused = false;
@@ -82,12 +95,12 @@ pub fn openFile(app: *App, path: []const u8) !void {
             ui_layout.updateWindowTitle(app);
             platform.c.sweep_window_invalidate();
         }
-        return;
+        return doc;
     }
 
     var loaded = readNamedDoc(app, app.next_doc_id, path) catch |err| {
         reportOpenError(app, err);
-        return;
+        return null;
     };
     errdefer loaded.deinit(app.gpa);
     const doc = try app.gpa.create(Document);
@@ -116,9 +129,11 @@ pub fn openFile(app: *App, path: []const u8) !void {
         ui_layout.resetCursorBlink(app);
         platform.c.sweep_window_invalidate();
     }
+    return doc;
 }
 
 fn resetSidebarState(app: *App) void {
+    ui_dialogs.closeProjectSearch(app);
     ui_commands.dismissWorkspaceTrustPrompt(app);
     cancelWorkspaceIndex(app);
     if (app.sidebar_inline_kind != .none) ui_sidebar.cancelSidebarInline(app);
@@ -128,7 +143,8 @@ fn resetSidebarState(app: *App) void {
     app.last_toggled_dir_idx = null;
     app.hovered_sidebar_row = null;
     app.hovered_sidebar_action = null;
-    app.selected_sidebar_node = null;
+    app.sidebar_selection.clear();
+    ui_sidebar.clearSidebarDeleteTargets(app);
     app.sidebar_scroll = 0;
     app.target_sidebar_scroll = 0;
     lifecycle_startup.scheduleSession(app);
@@ -172,7 +188,8 @@ pub fn refreshFileTree(app: *App, extra_expand_rel: ?[]const u8) !void {
 }
 
 fn installFileTree(app: *App, next: *FileTree, extra_expand_rel: ?[]const u8) !void {
-    app.selected_sidebar_node = try next.inheritView(app.gpa, &app.tree, app.selected_sidebar_node, extra_expand_rel);
+    _ = try next.inheritView(app.gpa, &app.tree, app.sidebar_selection.primary, extra_expand_rel);
+    try app.sidebar_selection.remapAfterRefresh(app.gpa, &app.tree, next);
     std.mem.swap(FileTree, &app.tree, next);
     app.hovered_sidebar_row = null;
     app.hovered_sidebar_action = null;
@@ -306,7 +323,7 @@ pub fn setDocumentPath(app: *App, doc: *Document, path: []const u8) !void {
     lifecycle_reload.detach(app, doc);
     lifecycle_reload.attach(app, doc);
     if (lifecycle_save.findSaveJob(app, doc.id)) |job| job.repeat_revision = null;
-    doc.tab_size = effectiveTabSize(app, doc.language);
+    resolveDocSettings(app, doc);
     lifecycle_startup.scheduleSession(app);
 }
 

@@ -86,6 +86,8 @@ struct SweepLsp {
     FrameQueue incoming;
     char resolvedName[24];
     uint8_t resolvedNameLen;
+    char* resolvedPath;
+    size_t resolvedPathLen;
     bool stopping;
     bool exited;
     bool terminal;
@@ -108,6 +110,7 @@ void release(SweepLsp* server) {
     if (InterlockedDecrement(&server->refs) == 0) {
         server->incoming.clear();
         server->outgoing.clear();
+        free(server->resolvedPath);
         free(server);
     }
 }
@@ -434,8 +437,9 @@ bool readRegistryPath(HKEY rootKey, const wchar_t* subkey, wchar_t (&out)[kComma
 struct LaunchEnvironment {
     wchar_t* source = GetEnvironmentStringsW();
     wchar_t* block = nullptr;
-    wchar_t userRegPath[kCommandChars] = {};
-    wchar_t machineRegPath[kCommandChars] = {};
+    wchar_t userRegPath[kCommandChars];
+    wchar_t machineRegPath[kCommandChars];
+    bool registryLoaded = false;
 
     ~LaunchEnvironment() {
         free(block);
@@ -457,6 +461,8 @@ struct LaunchEnvironment {
     }
 
     void loadRegistryPaths() {
+        if (registryLoaded) return;
+        registryLoaded = true;
         readRegistryPath(HKEY_CURRENT_USER, L"Environment", userRegPath);
         readRegistryPath(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", machineRegPath);
     }
@@ -566,27 +572,37 @@ wchar_t* joinDirectory(wchar_t* out, const wchar_t* base, size_t len, const wcha
     return end;
 }
 
-bool findLauncher(const wchar_t* base, size_t len, const wchar_t* relative, const wchar_t* binary, wchar_t* image, bool* cmd) {
+bool findLauncher(const wchar_t* base, size_t len, const wchar_t* relative, const wchar_t* binary,
+    wchar_t* image, bool* cmd, bool skipRustup = false) {
     const size_t nameLen = wcslen(binary);
-    if (len + wcslen(relative) + nameLen + 8 >= kCommandChars) return false;
+    const size_t suffixLen = nameLen < 6 ? 6 : nameLen;
+    if (len + wcslen(relative) + suffixLen + 8 >= kCommandChars) return false;
     wchar_t* out = joinDirectory(image, base, len, relative);
     if (!out) return false;
     if (!separator(out[-1])) *out++ = L'\\';
+    wchar_t* stem = out;
     out = LaunchEnvironment::copy(out, binary, nameLen);
     constexpr const wchar_t* extensions[] = { L".exe", L".cmd", L".bat" };
-    for (size_t i = 0; i < ARRAYSIZE(extensions); ++i) {
+    const size_t count = cmd ? ARRAYSIZE(extensions) : 1;
+    for (size_t i = 0; i < count; ++i) {
         memcpy(out, extensions[i], 5 * sizeof(wchar_t));
         if (fileExists(image)) {
-            *cmd = i != 0;
+            if (skipRustup) {
+                memcpy(stem, L"rustup.exe", sizeof(L"rustup.exe"));
+                if (fileExists(image)) return false;
+                LaunchEnvironment::copy(stem, binary, nameLen);
+                memcpy(out, extensions[i], 5 * sizeof(wchar_t));
+            }
+            if (cmd) *cmd = i != 0;
             return true;
         }
     }
     return false;
 }
 
-bool findInPixiEnvDir(const wchar_t* envDir, size_t len, const wchar_t* binary, wchar_t* image, bool* cmd) {
+bool findInPixiEnvDir(const wchar_t* envDir, size_t len, const wchar_t* binary, wchar_t* image, bool* cmd, bool skipRustup = false) {
     for (const wchar_t* suffix : prefixBins) {
-        if (findLauncher(envDir, len, *suffix ? suffix + 1 : suffix, binary, image, cmd)) return true;
+        if (findLauncher(envDir, len, *suffix ? suffix + 1 : suffix, binary, image, cmd, skipRustup)) return true;
     }
     return false;
 }
@@ -604,6 +620,15 @@ bool containsDirectory(const wchar_t* base, const wchar_t* path, size_t len) {
         (len == baseLen || separator(path[baseLen]));
 }
 
+bool validPixiEnvironmentName(const wchar_t* name) {
+    if (!name || !*name) return false;
+    const wchar_t* p = name;
+    for (; *p; ++p) {
+        if (*p < 32 || wcschr(L"\\/:*?\"<>|;", *p)) return false;
+    }
+    return p[-1] != L'.' && p[-1] != L' ';
+}
+
 bool resolveOverride(const wchar_t* overridePath, wchar_t* path, bool* cmd) {
     const size_t len = wcslen(overridePath);
     if (len >= kCommandChars || len < 4 || !absolutePath(overridePath, len)) return false;
@@ -614,17 +639,21 @@ bool resolveOverride(const wchar_t* overridePath, wchar_t* path, bool* cmd) {
     return fileExists(path);
 }
 
-bool resolveFromPathString(const wchar_t* pathList, const wchar_t* binary, wchar_t* image, bool* cmd) {
+bool resolveFromPathString(const wchar_t* pathList, const wchar_t* binary, wchar_t* image, bool* cmd, bool skipRustup = false) {
     if (!pathList) return false;
     for (const wchar_t* part = pathList; *part;) {
         const wchar_t* end = wcschr(part, L';');
         size_t len = end ? static_cast<size_t>(end - part) : wcslen(part);
         const wchar_t* dir = part;
+        if (!cmd) {
+            while (len && (*dir == L' ' || *dir == L'\t')) { ++dir; --len; }
+            while (len && (dir[len - 1] == L' ' || dir[len - 1] == L'\t')) --len;
+        }
         if (len >= 2 && dir[0] == L'"' && dir[len - 1] == L'"') {
             ++dir;
             len -= 2;
         }
-        if (len && findLauncher(dir, len, L"", binary, image, cmd)) return true;
+        if (len && findLauncher(dir, len, L"", binary, image, cmd, skipRustup)) return true;
         if (!end) break;
         part = end + 1;
     }
@@ -632,7 +661,7 @@ bool resolveFromPathString(const wchar_t* pathList, const wchar_t* binary, wchar
 }
 
 bool searchSubdirsDepth(const wchar_t* dir, const wchar_t* subRel, const wchar_t* namePrefix,
-    const wchar_t* binary, wchar_t* image, bool* cmd, int depth) {
+    const wchar_t* binary, wchar_t* image, bool* cmd, int depth, bool skipRustup) {
     if (!dirExists(dir)) return false;
     wchar_t pattern[kPathChars];
     const size_t dlen = wcslen(dir);
@@ -657,11 +686,11 @@ bool searchSubdirsDepth(const wchar_t* dir, const wchar_t* subRel, const wchar_t
         wchar_t child[kPathChars];
         if (!joinDirectory(child, dir, dlen, fd.cFileName, ARRAYSIZE(child))) continue;
         if (depth <= 1) {
-            if (findLauncher(child, wcslen(child), subRel, binary, image, cmd)) {
+            if (findLauncher(child, wcslen(child), subRel, binary, image, cmd, skipRustup)) {
                 found = true;
                 break;
             }
-        } else if (searchSubdirsDepth(child, subRel, nullptr, binary, image, cmd, depth - 1)) {
+        } else if (searchSubdirsDepth(child, subRel, nullptr, binary, image, cmd, depth - 1, skipRustup)) {
             found = true;
             break;
         }
@@ -681,17 +710,8 @@ bool resolveWorkspace(const SweepLsp& server, const LaunchEnvironment& env, cons
     root[count] = L'\0';
     size_t len = count;
 
-    if (const wchar_t* active = env.get(L"PIXI_PROJECT_ROOT"); active && containsDirectory(active, root, len)) {
-        if (const wchar_t* conda = env.get(L"CONDA_PREFIX"); conda && !wcschr(conda, L';')) {
-            for (size_t i = 0; i < kindSpec.candidateCount; ++i) {
-                if (findPixiLauncher(conda, kindSpec.candidates[i].binary, image, cmd)) {
-                    *copyPath(prefix, conda, wcslen(conda)) = L'\0';
-                    *matchedIdx = i;
-                    return true;
-                }
-            }
-        }
-    }
+    const wchar_t* active = env.get(L"PIXI_PROJECT_ROOT");
+    const bool activeMatches = active && containsDirectory(active, root, len);
 
     // Single-file opens start at the file's parent. Stop at the drive/share root.
     for (unsigned depth = 0; depth < 32 && absolutePath(root, len); ++depth) {
@@ -728,22 +748,36 @@ bool resolveWorkspace(const SweepLsp& server, const LaunchEnvironment& env, cons
         *last = L'\0';
         len = last - root;
     }
+    // The named environment is project-specific; CONDA_PREFIX may not be.
+    if (activeMatches) {
+        const wchar_t* name = env.get(L"PIXI_ENVIRONMENT_NAME");
+        if (validPixiEnvironmentName(name) && joinDirectory(root, active, wcslen(active), L".pixi\\envs") &&
+            joinDirectory(prefix, root, wcslen(root), name) && !wcschr(prefix, L';')) {
+            for (size_t i = 0; i < kindSpec.candidateCount; ++i) {
+                if (findPixiLauncher(prefix, kindSpec.candidates[i].binary, image, cmd)) {
+                    *matchedIdx = i;
+                    return true;
+                }
+            }
+        }
+    }
     *prefix = L'\0';
     return false;
 }
 
-bool resolveInstalledCandidate(const LaunchEnvironment& env, uint32_t kind, const wchar_t* binary,
-    wchar_t* prefix, wchar_t* image, bool* cmd) {
-    if (resolveFromPathString(env.get(L"PATH"), binary, image, cmd)) return true;
-    if (resolveFromPathString(env.userRegPath, binary, image, cmd)) return true;
-    if (resolveFromPathString(env.machineRegPath, binary, image, cmd)) return true;
+bool resolveInstalledCandidate(LaunchEnvironment& env, uint32_t kind, const wchar_t* binary,
+    wchar_t* prefix, wchar_t* image, bool* cmd, bool skipRustup = false) {
+    if (resolveFromPathString(env.get(L"PATH"), binary, image, cmd, skipRustup)) return true;
+    env.loadRegistryPaths();
+    if (resolveFromPathString(env.userRegPath, binary, image, cmd, skipRustup)) return true;
+    if (resolveFromPathString(env.machineRegPath, binary, image, cmd, skipRustup)) return true;
 
     auto checkEnvLoc = [&](const wchar_t* envKey, const wchar_t* rel) -> bool {
         const wchar_t* base = env.get(envKey);
-        return base && findLauncher(base, wcslen(base), rel, binary, image, cmd);
+        return base && findLauncher(base, wcslen(base), rel, binary, image, cmd, skipRustup);
     };
     auto checkAbsLoc = [&](const wchar_t* absDir, const wchar_t* rel) -> bool {
-        return findLauncher(absDir, wcslen(absDir), rel, binary, image, cmd);
+        return findLauncher(absDir, wcslen(absDir), rel, binary, image, cmd, skipRustup);
     };
 
     // Universal user & package manager install locations.
@@ -766,8 +800,6 @@ bool resolveInstalledCandidate(const LaunchEnvironment& env, uint32_t kind, cons
         { L"UV_TOOL_BIN_DIR", L"" },
         { L"USERPROFILE", L".local\\bin" },
         { L"PIPX_BIN_DIR", L"" },
-        { L"CONDA_PREFIX", L"Scripts" },
-        { L"CONDA_PREFIX", L"Library\\bin" },
         { L"LOCALAPPDATA", L"Microsoft\\WinGet\\Links" },
         { L"SCOOP", L"shims" },
         { L"USERPROFILE", L"scoop\\shims" },
@@ -806,8 +838,8 @@ bool resolveInstalledCandidate(const LaunchEnvironment& env, uint32_t kind, cons
             if (++visited > 64) break;
             wchar_t child[kPathChars];
             if (!joinDirectory(child, envsDir, wcslen(envsDir), fd.cFileName, ARRAYSIZE(child))) continue;
-            if (findInPixiEnvDir(child, wcslen(child), binary, image, cmd)) {
-                *copyPath(prefix, child, wcslen(child)) = L'\0';
+            if (findInPixiEnvDir(child, wcslen(child), binary, image, cmd, skipRustup)) {
+                if (prefix) *copyPath(prefix, child, wcslen(child)) = L'\0';
                 found = true;
                 break;
             }
@@ -868,7 +900,7 @@ bool resolveInstalledCandidate(const LaunchEnvironment& env, uint32_t kind, cons
         const wchar_t* base = env.get(probe.envKey);
         if (!base) continue;
         if (joinDirectory(probeDir, base, wcslen(base), probe.relDir, ARRAYSIZE(probeDir)) &&
-            searchSubdirsDepth(probeDir, probe.subRel, probe.namePrefix, binary, image, cmd, probe.depth)) {
+            searchSubdirsDepth(probeDir, probe.subRel, probe.namePrefix, binary, image, cmd, probe.depth, skipRustup)) {
             return true;
         }
     }
@@ -949,7 +981,6 @@ struct Child {
         const uint32_t kind = server->kind;
         LaunchEnvironment env;
         if (!env.source) return false;
-        env.loadRegistryPaths();
         const ServerKindSpec& kindSpec = servers[kind];
         wchar_t image[kCommandChars];
         wchar_t prefix[kCommandChars] = {};
@@ -1016,9 +1047,10 @@ struct Child {
         } else {
             resolvedDir[0] = L'\0';
         }
+        env.loadRegistryPaths();
         if (!env.build(*server, resolvedDir, prefix)) return false;
 
-        // Publish resolved server short name for UI status chip.
+        // Publish the launcher image, not its interpreter, for Tools status.
         {
             char nameBuf[sizeof(server->resolvedName)] = {};
             size_t nlen = 0;
@@ -1034,9 +1066,20 @@ struct Child {
                     : 0;
                 nlen = utf8Len > 0 ? static_cast<size_t>(utf8Len) : 0;
             }
+            const int imageChars = static_cast<int>(wcslen(image));
+            const int pathBytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, image, imageChars,
+                nullptr, 0, nullptr, nullptr);
+            auto* path = pathBytes ? static_cast<char*>(malloc(pathBytes)) : nullptr;
+            if (path && !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, image, imageChars,
+                path, pathBytes, nullptr, nullptr)) {
+                free(path);
+                path = nullptr;
+            }
             AcquireSRWLockExclusive(&queueLock);
             memcpy(server->resolvedName, nameBuf, nlen);
             server->resolvedNameLen = static_cast<uint8_t>(nlen);
+            server->resolvedPath = path;
+            server->resolvedPathLen = path ? static_cast<size_t>(pathBytes) : 0;
             ReleaseSRWLockExclusive(&queueLock);
         }
 
@@ -1406,6 +1449,26 @@ void CALLBACK runServer(PTP_CALLBACK_INSTANCE instance, void* context) {
 
 } // namespace
 
+extern "C" size_t sweep_resolve_installed_exe(uint32_t kind, const char* stem, bool skip_rustup, uint8_t* out_utf8, size_t cap) {
+    if (!stem || !out_utf8 || !cap) return 0;
+    wchar_t binary[64];
+    size_t len = 0;
+    for (; stem[len]; ++len) {
+        const char c = stem[len];
+        if (len + 1 == ARRAYSIZE(binary) || !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_')) return 0;
+        binary[len] = c;
+    }
+    if (!len) return 0;
+    binary[len] = L'\0';
+    LaunchEnvironment env;
+    wchar_t image[kCommandChars];
+    if (!resolveInstalledCandidate(env, kind, binary, nullptr, image, nullptr, skip_rustup)) return 0;
+    const int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, image, static_cast<int>(wcslen(image)),
+        reinterpret_cast<char*>(out_utf8), static_cast<int>(cap < kCommandChars * 4 ? cap : kCommandChars * 4), nullptr, nullptr);
+    return bytes > 0 ? static_cast<size_t>(bytes) : 0;
+}
+
 extern "C" SweepLsp* sweep_lsp_start(uint32_t kind, uint32_t token, const uint8_t* root, size_t root_len, bool workspace_tools,
     const uint8_t* search_paths, size_t search_paths_len) {
     const HWND window = sweep_native_window();
@@ -1463,6 +1526,15 @@ extern "C" size_t sweep_lsp_server_name(SweepLsp* server, uint8_t* out_utf8, siz
     AcquireSRWLockShared(&queueLock);
     const size_t len = server->resolvedNameLen < cap ? server->resolvedNameLen : cap;
     if (len) memcpy(out_utf8, server->resolvedName, len);
+    ReleaseSRWLockShared(&queueLock);
+    return len;
+}
+
+extern "C" size_t sweep_lsp_server_path(SweepLsp* server, uint8_t* out_utf8, size_t cap) {
+    if (!server || !out_utf8 || !cap) return 0;
+    AcquireSRWLockShared(&queueLock);
+    const size_t len = server->resolvedPathLen <= cap ? server->resolvedPathLen : 0;
+    if (len) memcpy(out_utf8, server->resolvedPath, len);
     ReleaseSRWLockShared(&queueLock);
     return len;
 }

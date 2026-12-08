@@ -54,6 +54,7 @@ pub fn executeCommand(app: *App, cmd: CommandId) void {
         .goto_line => ui_dialogs.openGoToLine(app),
         .find => ui_dialogs.openFindReplace(app, false),
         .find_replace => ui_dialogs.openFindReplace(app, true),
+        .find_in_files => ui_dialogs.openProjectSearch(app),
         .toggle_sidebar => {
             ui_layout.startSidebarToggle(app, !app.settings.show_sidebar);
         },
@@ -167,12 +168,15 @@ pub fn executeCommand(app: *App, cmd: CommandId) void {
         .new_file_in_workspace => ui_sidebar.beginSidebarNewFile(app, ui_sidebar.sidebarCreateTarget(app)),
         .new_folder_in_workspace => ui_sidebar.beginSidebarNewFolder(app, ui_sidebar.sidebarCreateTarget(app)),
         .rename_file => {
+            if (app.sidebar_focused and app.sidebar_selection.count() > 1) return;
             if (ui_sidebar.currentSelectedOrActiveTarget(app)) |tgt| {
                 ui_sidebar.beginSidebarRename(app, tgt.path, tgt.is_dir);
             }
         },
         .delete_file => {
-            if (ui_sidebar.currentSelectedOrActiveTarget(app)) |tgt| {
+            if (app.sidebar_focused and app.sidebar_selection.count() > 1) {
+                ui_sidebar.beginSidebarDeleteSelection(app);
+            } else if (ui_sidebar.currentSelectedOrActiveTarget(app)) |tgt| {
                 ui_sidebar.beginSidebarDelete(app, tgt.path, tgt.is_dir);
             }
         },
@@ -217,10 +221,16 @@ pub fn executeCommand(app: *App, cmd: CommandId) void {
                 }
             }
         },
+        .navigate_back => ui_lsp.navigateHistory(app, .back),
+        .navigate_forward => ui_lsp.navigateHistory(app, .forward),
         .next_problem => ui_lsp.jumpDiagnostic(app, true),
         .prev_problem => ui_lsp.jumpDiagnostic(app, false),
         .toggle_line_ending => {
             if (doc_opt) |d| {
+                if (d.editorconfig.lineEnding() != null) {
+                    ui_layout.showToast(app, platform.c.SWEEP_NOTICE_INFO, "Line Endings", "This file's line endings are set by .editorconfig.");
+                    return;
+                }
                 const next_eol: doc_mod.LineEnding = if (d.table.line_ending == .lf) .crlf else .lf;
                 d.convertLineEndings(app.gpa, next_eol, now) catch {};
                 ui_lsp.markDocChanged(app, d);
@@ -231,6 +241,7 @@ pub fn executeCommand(app: *App, cmd: CommandId) void {
         .trust_workspace => workspaceTrustAction(app, doc_opt, true),
         .revoke_workspace_trust => workspaceTrustAction(app, doc_opt, false),
         .workspace_trust_status => workspaceTrustAction(app, doc_opt, null),
+        .tool_status => lifecycle_save.showToolStatus(app, doc_opt),
         .restart_lsp => {
             if (app.lsp_enabled) {
                 resetLanguageServers(app);
@@ -390,11 +401,13 @@ pub fn cycleRegionFocus(app: *App, reverse: bool) void {
     const next_slot = if (reverse) (if (current_slot == 0) total - 1 else current_slot - 1) else ((current_slot + 1) % total);
     if (has_sidebar and next_slot == 0) {
         app.sidebar_focused = true;
-        app.selected_sidebar_node = app.tree.visibleSelection(ui_sidebar.activeSidebarNode(app));
-        if (app.selected_sidebar_node == null and app.tree.visible_indices.items.len > 0) {
-            app.selected_sidebar_node = app.tree.visible_indices.items[0];
+        app.sidebar_selection.pruneHidden(app.gpa, &app.tree) catch {};
+        if (app.sidebar_selection.isEmpty()) {
+            const initial = app.tree.visibleSelection(ui_sidebar.activeSidebarNode(app)) orelse
+                (if (app.tree.visible_indices.items.len > 0) app.tree.visible_indices.items[0] else null);
+            ui_sidebar.setSingleSidebarSelection(app, initial);
         }
-        if (app.selected_sidebar_node) |idx| {
+        if (app.sidebar_selection.primary) |idx| {
             if (std.mem.indexOfScalar(usize, app.tree.visible_indices.items, idx)) |row| {
                 ui_sidebar.ensureSidebarVisRowVisible(app, row);
             }

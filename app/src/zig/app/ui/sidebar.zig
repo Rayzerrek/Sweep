@@ -16,6 +16,19 @@ pub fn setSidebarTarget(app: *App, path: []const u8, is_dir: bool) void {
     app.sidebar_target_is_dir = is_dir;
 }
 
+pub fn setSingleSidebarSelection(app: *App, node_idx: ?usize) void {
+    if (node_idx) |idx| {
+        app.sidebar_selection.setSingle(app.gpa, idx) catch {};
+    } else {
+        app.sidebar_selection.clear();
+    }
+}
+
+pub fn clearSidebarDeleteTargets(app: *App) void {
+    for (app.sidebar_delete_targets.items) |t| app.gpa.free(t.path);
+    app.sidebar_delete_targets.clearRetainingCapacity();
+}
+
 pub fn findNodeByPath(app: *const App, path: []const u8) ?usize {
     for (app.tree.nodes.items, 0..) |n, idx| {
         if (std.ascii.eqlIgnoreCase(n.full_path, path)) return idx;
@@ -29,7 +42,7 @@ pub fn activeSidebarNode(app: *const App) ?usize {
 }
 
 pub fn sidebarCreateTarget(app: *const App) file_tree.CreateTarget {
-    return .{ .selection = if (app.sidebar_focused) app.selected_sidebar_node else activeSidebarNode(app) };
+    return .{ .selection = if (app.sidebar_focused) app.sidebar_selection.primary else activeSidebarNode(app) };
 }
 
 fn relativeToRoot(root: []const u8, path: []const u8) ?[]const u8 {
@@ -167,10 +180,10 @@ pub fn renamePath(app: *App, old_path: []const u8, raw_name: []const u8, is_dir:
             }
         }
     }
-    const was_selected = app.selected_sidebar_node != null and app.selected_sidebar_node == findNodeByPath(app, old_path);
+    const was_selected = app.sidebar_selection.primary != null and app.sidebar_selection.primary == findNodeByPath(app, old_path);
     ui_layout.updateWindowTitle(app);
     lifecycle_workspace.refreshFileTree(app, null) catch {};
-    if (was_selected) app.selected_sidebar_node = findNodeByPath(app, new_path);
+    if (was_selected) setSingleSidebarSelection(app, findNodeByPath(app, new_path));
     ui_layout.showToast(app, platform.c.SWEEP_NOTICE_SUCCESS, "Renamed", app_mod.baseName(new_path));
 }
 
@@ -233,7 +246,7 @@ pub fn commitSidebarInline(app: *App) void {
             }
         }
         lifecycle_workspace.refreshFileTree(app, expand_rel) catch {};
-        app.selected_sidebar_node = findNodeByPath(app, full_path);
+        setSingleSidebarSelection(app, findNodeByPath(app, full_path));
         lifecycle_workspace.openFile(app, full_path) catch {};
         ui_layout.showToast(app, platform.c.SWEEP_NOTICE_SUCCESS, "Created File", app_mod.baseName(full_path));
     } else if (kind == .new_folder) {
@@ -241,7 +254,7 @@ pub fn commitSidebarInline(app: *App) void {
             cancelSidebarInline(app);
             const expand_rel: ?[]const u8 = if (app.tree.root_path) |root| relativeToRoot(root, full_path) else null;
             lifecycle_workspace.refreshFileTree(app, expand_rel) catch {};
-            app.selected_sidebar_node = findNodeByPath(app, full_path);
+            setSingleSidebarSelection(app, findNodeByPath(app, full_path));
             ui_layout.showToast(app, platform.c.SWEEP_NOTICE_SUCCESS, "Created Folder", app_mod.baseName(full_path));
         } else {
             ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Create Folder Failed", raw_text);
@@ -437,7 +450,12 @@ pub fn beginSidebarRename(app: *App, path: []const u8, is_dir: bool) void {
 }
 
 pub fn beginSidebarDelete(app: *App, path: []const u8, is_dir: bool) void {
-    setSidebarTarget(app, path, is_dir);
+    clearSidebarDeleteTargets(app);
+    const copy = app.gpa.dupe(u8, path) catch return;
+    app.sidebar_delete_targets.append(app.gpa, .{ .path = copy, .is_dir = is_dir }) catch {
+        app.gpa.free(copy);
+        return;
+    };
     var msg_buf: [512]u8 = undefined;
     const name = app_mod.baseName(path);
     const title = if (is_dir) "Delete Folder" else "Delete File";
@@ -450,54 +468,228 @@ pub fn beginSidebarDelete(app: *App, path: []const u8, is_dir: bool) void {
     ));
 }
 
-pub fn clearDeletedPaths(app: *App) void {
-    for (app.deleted_paths.items) |p| app.gpa.free(p);
-    app.deleted_paths.clearRetainingCapacity();
+pub fn beginSidebarDeleteSelection(app: *App) void {
+    var targets: std.ArrayList(usize) = .empty;
+    defer targets.deinit(app.gpa);
+    app.sidebar_selection.collectTopLevelVisible(app.gpa, &app.tree, &targets) catch return;
+    if (targets.items.len == 0) return;
+    if (targets.items.len == 1) {
+        const node = app.tree.nodes.items[targets.items[0]];
+        beginSidebarDelete(app, node.full_path, node.is_dir);
+        return;
+    }
+
+    clearSidebarDeleteTargets(app);
+    for (targets.items) |idx| {
+        const node = app.tree.nodes.items[idx];
+        const copy = app.gpa.dupe(u8, node.full_path) catch {
+            clearSidebarDeleteTargets(app);
+            return;
+        };
+        app.sidebar_delete_targets.append(app.gpa, .{ .path = copy, .is_dir = node.is_dir }) catch {
+            app.gpa.free(copy);
+            clearSidebarDeleteTargets(app);
+            return;
+        };
+    }
+
+    var msg_buf: [128]u8 = undefined;
+    const desc = std.fmt.bufPrint(&msg_buf, "Move {d} items to the Recycle Bin?", .{app.sidebar_delete_targets.items.len}) catch "Move selected items to Recycle Bin?";
+    ui_dialogs.openDialog(app, .sidebar_confirm_delete, ui_dialogs.request(
+        app,
+        platform.c.SWEEP_DIALOG_CONFIRM_DELETE,
+        "Delete Items",
+        desc,
+    ));
 }
 
-pub fn recordDeletedPath(app: *App, path: []const u8) void {
-    if (path.len == 0) return;
-    if (app.deleted_paths.items.len >= 64) {
-        app.gpa.free(app.deleted_paths.orderedRemove(0));
+pub fn confirmSidebarDelete(app: *App) void {
+    defer clearSidebarDeleteTargets(app);
+    if (app.sidebar_delete_targets.items.len == 0) return;
+
+    var batch: app_mod.DeletedBatch = .{};
+    errdefer batch.deinit(app.gpa);
+
+    var deleted_count: usize = 0;
+    var failed_count: usize = 0;
+    var last_deleted_buf: [256]u8 = undefined;
+    var last_deleted_len: usize = 0;
+    var last_failed_buf: [256]u8 = undefined;
+    var last_failed_len: usize = 0;
+
+    for (app.sidebar_delete_targets.items) |target| {
+        if (platform.c.sweep_delete_path(target.path.ptr, target.path.len)) {
+            deleted_count += 1;
+            const name = app_mod.baseName(target.path);
+            last_deleted_len = @min(name.len, last_deleted_buf.len);
+            @memcpy(last_deleted_buf[0..last_deleted_len], name[0..last_deleted_len]);
+
+            if (app.gpa.dupe(u8, target.path)) |copy| {
+                batch.paths.append(app.gpa, copy) catch app.gpa.free(copy);
+            } else |_| {}
+
+            var i: usize = app.docs.items.len;
+            while (i > 0) {
+                i -= 1;
+                const d = app.docs.items[i];
+                if (d.path) |dp| {
+                    const match = std.ascii.eqlIgnoreCase(dp, target.path) or
+                        (target.is_dir and dp.len > target.path.len and (dp[target.path.len] == '\\' or dp[target.path.len] == '/') and std.ascii.eqlIgnoreCase(dp[0..target.path.len], target.path));
+                    if (match and !d.isDirty()) {
+                        lifecycle_workspace.closeDocById(app, d.id, true) catch {};
+                    }
+                }
+            }
+        } else {
+            failed_count += 1;
+            const name = app_mod.baseName(target.path);
+            last_failed_len = @min(name.len, last_failed_buf.len);
+            @memcpy(last_failed_buf[0..last_failed_len], name[0..last_failed_len]);
+        }
     }
-    const copy = app.gpa.dupe(u8, path) catch return;
-    app.deleted_paths.append(app.gpa, copy) catch {
-        app.gpa.free(copy);
-    };
+
+    if (batch.paths.items.len > 0) {
+        if (app.deleted_batches.items.len >= 64) {
+            var oldest = app.deleted_batches.orderedRemove(0);
+            oldest.deinit(app.gpa);
+        }
+        app.deleted_batches.append(app.gpa, batch) catch batch.deinit(app.gpa);
+    } else {
+        batch.deinit(app.gpa);
+    }
+
+    if (deleted_count > 0) {
+        lifecycle_workspace.refreshFileTree(app, null) catch {};
+    }
+
+    var toast_buf: [128]u8 = undefined;
+    if (deleted_count > 0 and failed_count == 0) {
+        const msg = if (deleted_count == 1)
+            last_deleted_buf[0..last_deleted_len]
+        else
+            std.fmt.bufPrint(&toast_buf, "{d} items", .{deleted_count}) catch "Selected items";
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_SUCCESS, "Deleted", msg);
+    } else if (deleted_count > 0 and failed_count > 0) {
+        const msg = std.fmt.bufPrint(&toast_buf, "{d} deleted, {d} failed", .{ deleted_count, failed_count }) catch "Some items could not be deleted.";
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_WARNING, "Partially Deleted", msg);
+    } else if (failed_count > 0) {
+        const msg = if (failed_count == 1)
+            last_failed_buf[0..last_failed_len]
+        else
+            std.fmt.bufPrint(&toast_buf, "{d} items", .{failed_count}) catch "Selected items";
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Delete Failed", msg);
+    }
+    platform.c.sweep_window_invalidate();
+}
+
+pub fn copySelectedPaths(app: *App) void {
+    var selected: std.ArrayList(usize) = .empty;
+    defer selected.deinit(app.gpa);
+    app.sidebar_selection.collectVisible(app.gpa, &app.tree, &selected) catch return;
+    if (selected.items.len == 0) return;
+
+    if (selected.items.len == 1) {
+        const p = app.tree.nodes.items[selected.items[0]].full_path;
+        platform.writeClipboard(p);
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_INFO, "Copied Path", app_mod.baseName(p));
+        return;
+    }
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(app.gpa);
+    for (selected.items, 0..) |idx, i| {
+        if (i > 0) buf.appendSlice(app.gpa, "\r\n") catch return;
+        buf.appendSlice(app.gpa, app.tree.nodes.items[idx].full_path) catch return;
+    }
+    platform.writeClipboard(buf.items);
+    var msg_buf: [64]u8 = undefined;
+    const msg = std.fmt.bufPrint(&msg_buf, "{d} items", .{selected.items.len}) catch "Selected items";
+    ui_layout.showToast(app, platform.c.SWEEP_NOTICE_INFO, "Copied Paths", msg);
+}
+
+pub fn clearDeletedPaths(app: *App) void {
+    for (app.deleted_batches.items) |*b| b.deinit(app.gpa);
+    app.deleted_batches.clearRetainingCapacity();
 }
 
 pub fn undoDelete(app: *App) void {
-    const path = app.deleted_paths.getLastOrNull() orelse return;
-    const name = app_mod.baseName(path);
+    const batch_ptr = if (app.deleted_batches.items.len > 0)
+        &app.deleted_batches.items[app.deleted_batches.items.len - 1]
+    else
+        return;
 
-    if (platform.c.sweep_path_exists(path.ptr, path.len)) {
+    var restored_paths: std.ArrayList([]u8) = .empty;
+    defer {
+        for (restored_paths.items) |p| app.gpa.free(p);
+        restored_paths.deinit(app.gpa);
+    }
+    var collision_count: usize = 0;
+    var failed_count: usize = 0;
+    var last_failed_buf: [256]u8 = undefined;
+    var last_failed_len: usize = 0;
+
+    for (batch_ptr.paths.items) |path| {
+        if (platform.c.sweep_path_exists(path.ptr, path.len)) {
+            collision_count += 1;
+            continue;
+        }
+        if (platform.c.sweep_restore_deleted_path(path.ptr, path.len)) {
+            if (app.gpa.dupe(u8, path)) |copy| {
+                restored_paths.append(app.gpa, copy) catch app.gpa.free(copy);
+            } else |_| {}
+        } else {
+            failed_count += 1;
+            const name = app_mod.baseName(path);
+            last_failed_len = @min(name.len, last_failed_buf.len);
+            @memcpy(last_failed_buf[0..last_failed_len], name[0..last_failed_len]);
+        }
+    }
+
+    if (restored_paths.items.len == 0 and failed_count == 0 and collision_count > 0) {
         ui_layout.showToast(app, platform.c.SWEEP_NOTICE_WARNING, "Cannot Restore", "A file or folder already exists at that path.");
         platform.c.sweep_window_invalidate();
         return;
     }
 
-    _ = app.deleted_paths.pop();
-    defer app.gpa.free(path);
-    if (platform.c.sweep_restore_deleted_path(path.ptr, path.len)) {
+    var popped = app.deleted_batches.pop().?;
+    popped.deinit(app.gpa);
+
+    if (restored_paths.items.len > 0) {
         var expand_rel: ?[]const u8 = null;
         if (app.tree.root_path) |root| {
-            if (relativeToRoot(root, path)) |rel| {
+            if (relativeToRoot(root, restored_paths.items[0])) |rel| {
                 expand_rel = std.fs.path.dirname(rel);
             }
         }
         lifecycle_workspace.refreshFileTree(app, expand_rel) catch {};
-        app.selected_sidebar_node = findNodeByPath(app, path);
-        if (app.selected_sidebar_node) |nidx| {
-            for (app.tree.visible_indices.items, 0..) |vid, vi| {
-                if (vid == nidx) {
-                    ensureSidebarVisRowVisible(app, vi);
-                    break;
+        app.sidebar_selection.clear();
+        var first_vis: ?usize = null;
+        for (restored_paths.items) |p| {
+            if (findNodeByPath(app, p)) |nidx| {
+                if (app.tree.nodes.items[nidx].parent) |pid| {
+                    app.tree.expandAncestors(app.gpa, pid) catch {};
+                }
+                app.sidebar_selection.add(app.gpa, nidx) catch {};
+                if (first_vis == null) {
+                    first_vis = std.mem.indexOfScalar(usize, app.tree.visible_indices.items, nidx);
                 }
             }
         }
-        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_SUCCESS, "Restored", name);
-    } else {
-        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Restore Failed", name);
+        if (first_vis) |vi| ensureSidebarVisRowVisible(app, vi);
+
+        var toast_buf: [64]u8 = undefined;
+        const msg = if (restored_paths.items.len == 1)
+            app_mod.baseName(restored_paths.items[0])
+        else
+            std.fmt.bufPrint(&toast_buf, "{d} items", .{restored_paths.items.len}) catch "Selected items";
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_SUCCESS, "Restored", msg);
+    } else if (failed_count > 0) {
+        var toast_buf: [64]u8 = undefined;
+        const msg = if (failed_count == 1)
+            last_failed_buf[0..last_failed_len]
+        else
+            std.fmt.bufPrint(&toast_buf, "{d} items", .{failed_count}) catch "Selected items";
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Restore Failed", msg);
     }
     platform.c.sweep_window_invalidate();
 }
@@ -511,7 +703,7 @@ pub fn collapseAllFolders(app: *App) void {
     app.last_toggled_dir_idx = null;
     app.hovered_sidebar_row = null;
     app.hovered_sidebar_action = null;
-    app.selected_sidebar_node = app.tree.visibleSelection(app.selected_sidebar_node);
+    app.sidebar_selection.pruneHidden(app.gpa, &app.tree) catch {};
     app.sidebar_scroll = 0;
     app.target_sidebar_scroll = 0;
     platform.c.sweep_window_invalidate();
@@ -521,7 +713,7 @@ pub const SelectedTarget = struct { path: []const u8, is_dir: bool };
 
 pub fn currentSelectedOrActiveTarget(app: *const App) ?SelectedTarget {
     if (app.sidebar_focused) {
-        const idx = app.selected_sidebar_node orelse return null;
+        const idx = app.sidebar_selection.primary orelse return null;
         if (app.tree.visibleSelection(idx) != idx) return null;
         const n = app.tree.nodes.items[idx];
         return .{ .path = n.full_path, .is_dir = n.is_dir };
