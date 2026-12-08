@@ -41,18 +41,28 @@ pub const TerminalButton = enum {
     kill,
     close,
 
+    pub fn pillBounds(pane: Rect) ?Rect {
+        if (pane.width < 90 or pane.height < 34) return null;
+        return .{
+            .x = pane.x + pane.width - 66.0 - 12.0,
+            .y = pane.y + 6.0,
+            .width = 66.0,
+            .height = 22.0,
+        };
+    }
+
     pub fn bounds(self: TerminalButton, pane: Rect) ?Rect {
-        if (pane.width < 68 or pane.height < terminal_header_h) return null;
-        const offset_from_right: f32 = switch (self) {
-            .close => 23,
-            .kill => 44,
-            .profiles => 65,
+        const pill = pillBounds(pane) orelse return null;
+        const idx: f32 = switch (self) {
+            .profiles => 0.0,
+            .kill => 1.0,
+            .close => 2.0,
         };
         return .{
-            .x = pane.x + pane.width - offset_from_right,
-            .y = pane.y + 2,
-            .width = 20,
-            .height = terminal_header_h - 4,
+            .x = pill.x + 3.0 + idx * 20.0,
+            .y = pill.y + 2.0,
+            .width = 20.0,
+            .height = 18.0,
         };
     }
 
@@ -72,9 +82,9 @@ pub const TerminalLinkHit = struct {
     viewport_revision: u64,
     link: term_sess.Link,
 };
-pub const terminal_header_h: f32 = 22;
-pub const terminal_pad_x: f32 = 7;
-pub const terminal_pad_y: f32 = 3;
+pub const terminal_header_h: f32 = 0;
+pub const terminal_pad_x: f32 = 8;
+pub const terminal_pad_y: f32 = 6;
 
 pub const SidebarInlineKind = enum {
     none,
@@ -160,9 +170,17 @@ pub const App = struct {
     shell_profiles_omitted: bool = false,
     terminal_hover: ?TerminalButtonHit = null,
     terminal_press: ?TerminalButtonHit = null,
+    terminal_hovered_pane: ?u32 = null,
     terminal_link_hover: ?TerminalLinkHit = null,
     terminal_link_press: ?TerminalLinkHit = null,
     terminal_link_uri: [web_link.max_bytes]u8 = undefined,
+    selecting_terminal_pane: ?u32 = null,
+    terminal_drag_x: f32 = 0,
+    terminal_drag_y: f32 = 0,
+    terminal_drag_alt: bool = false,
+    terminal_autoscroll_last_ms: i64 = 0,
+    terminal_mouse_captured_pane: ?u32 = null,
+    terminal_mouse_button: u32 = 0,
 
     client_w: f32 = 1280,
     client_h: f32 = 800,

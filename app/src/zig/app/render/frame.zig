@@ -5,6 +5,7 @@ const settings_mod = @import("../../workspace/settings.zig");
 const pane_tree = @import("../../workspace/pane_tree.zig");
 const intellisense_ui = @import("../intellisense_ui.zig");
 const app_mod = @import("../state.zig");
+const lifecycle_terminal = @import("../lifecycle/terminal.zig");
 const ui_layout = @import("../ui/layout.zig");
 const ui_lsp = @import("../ui/lsp_bridge.zig");
 const render_sidebar = @import("sidebar.zig");
@@ -23,6 +24,7 @@ pub fn render(app: *App) void {
 
     if (app.panes.focused_pane_id != app.pane_focus_last_id) {
         app.pane_focus_last_id = app.panes.focused_pane_id;
+        lifecycle_terminal.syncTerminalFocus(app);
         if (platform.c.sweep_animations_enabled()) {
             app.pane_focus_t = 0.0;
             platform.c.sweep_window_request_animation_frame();
@@ -181,7 +183,7 @@ fn renderPointerTooltip(app: *const App, cp: theme.ChromePalette) void {
         const row = hit.link.cells.start / term.snapshot_cols;
         drawPointerTooltip(app, .{
             .x = pane.bounds.x + app_mod.terminal_pad_x + @as(f32, @floatFromInt(col)) * app.term_cell_w,
-            .y = pane.bounds.y + app_mod.terminal_header_h + app_mod.terminal_pad_y + @as(f32, @floatFromInt(row)) * app.term_cell_h,
+            .y = pane.bounds.y + app_mod.terminal_pad_y + @as(f32, @floatFromInt(row)) * app.term_cell_h,
             .width = app.term_cell_w,
             .height = app.term_cell_h,
         }, app.terminal_link_uri[0..hit.link.uri_len], "", cp, 520);

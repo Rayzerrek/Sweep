@@ -2,6 +2,7 @@ const std = @import("std");
 const platform = @import("../windows/platform.zig");
 const file_tree = @import("../workspace/file_tree.zig");
 const pane_tree = @import("../workspace/pane_tree.zig");
+const ghostty_api = @import("../terminal/ghostty_api.zig");
 const term_sess = @import("../terminal/terminal_session.zig");
 const motion = @import("motion.zig");
 const intellisense_ui = @import("intellisense_ui.zig");
@@ -128,6 +129,7 @@ pub fn run(app: *App, smoke_test: bool) !i32 {
     if (smoke_test) {
         const api = lifecycle_terminal.ensureGhostty(app) orelse return error.TerminalUnavailable;
         try term_sess.smokeTestLinks(app.gpa, api, ui_layout.currentAppearance(app).terminal);
+        try term_sess.smokeTestSelectionAndPaste(app.gpa, api, ui_layout.currentAppearance(app).terminal);
     }
 
     const callbacks = platform.WindowCallbacks{
@@ -418,6 +420,29 @@ fn onTick(ctx: ?*anyopaque) callconv(.c) void {
             any_anim = true;
         } else {
             app.last_toggled_dir_idx = null;
+        }
+    }
+
+    if (app.selecting_terminal_pane) |pid| {
+        if (app.panes.findLeaf(pid)) |leaf| {
+            if (leaf.kind == .terminal) {
+                if (app.findTerminal(leaf.terminal_id orelse 0)) |term| {
+                    const dir = term.autoscrollDirection();
+                    if (dir != ghostty_api.c.GHOSTTY_SELECTION_GESTURE_AUTOSCROLL_NONE) {
+                        any_anim = true;
+                        if (now - app.terminal_autoscroll_last_ms >= 40) {
+                            app.terminal_autoscroll_last_ms = now;
+                            if (lifecycle_terminal.terminalCellAt(app, leaf, term, app.terminal_drag_x, app.terminal_drag_y, true)) |pos| {
+                                const screen_h: u32 = @intFromFloat(@max(1.0, leaf.bounds.height * (app.dpi / 96.0)));
+                                const pad_left: u32 = @intFromFloat(@max(0.0, state.terminal_pad_x * (app.dpi / 96.0)));
+                                if (term.autoscrollSelectionTick(pos.col, pos.row, pos.local_x, pos.local_y, app.terminal_drag_alt, screen_h, pad_left)) {
+                                    platform.c.sweep_window_invalidate();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

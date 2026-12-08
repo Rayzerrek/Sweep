@@ -7,6 +7,7 @@ const commands = @import("../../workspace/commands.zig");
 const lsp_mod = @import("../lsp.zig");
 const app_mod = @import("../state.zig");
 const lifecycle_startup = @import("../lifecycle/startup.zig");
+const lifecycle_terminal = @import("../lifecycle/terminal.zig");
 const lifecycle_workspace = @import("../lifecycle/workspace.zig");
 const ui_commands = @import("../ui/commands.zig");
 const ui_dialogs = @import("../ui/dialogs.zig");
@@ -68,11 +69,19 @@ fn toggleSidebarDir(app: *App, sel: usize) void {
     app.sidebar_selection.pruneHidden(app.gpa, &app.tree) catch {};
 }
 
-fn sendToFocusedTerminal(app: *App, slice: []const u8) bool {
+fn sendToFocusedTerminal(app: *App, slice: []const u8, is_paste: bool) bool {
     const leaf = app.panes.focusedLeaf() orelse return false;
     if (leaf.kind != .terminal) return false;
     if (leaf.terminal_id) |tid| {
-        if (app.findTerminal(tid)) |term| term.sendBytes(slice);
+        if (app.findTerminal(tid)) |term| {
+            if (is_paste) {
+                term.pasteText(app.gpa, slice);
+            } else {
+                term.prepareForTextInput();
+                term.sendBytes(slice);
+            }
+            platform.c.sweep_window_invalidate();
+        }
     }
     return true;
 }
@@ -144,6 +153,10 @@ fn handleEditorShortcut(app: *App, doc: *Document, vk: u32, ctrl: bool, shift: b
             0xDC => {
                 ui_layout.rememberCursor(app, doc);
                 doc.cursors.jumpToBracket(&doc.table);
+            },
+            0x26, 0x28 => {
+                ui_commands.executeCommand(app, if (vk == 0x26) .copy_line_up else .duplicate_line);
+                return true;
             },
             else => return false,
         }
@@ -440,17 +453,19 @@ fn handleSidebarKey(app: *App, vk: u32, ctrl: bool, shift: bool) bool {
         }
         return false;
     }
-    if (!shift and vk == 0x2E) { // Delete in sidebar
+    if (vk == 0x2E) { // Delete or Shift+Delete in sidebar
         ui_commands.executeCommand(app, .delete_file);
         return true;
     }
-    if (!shift and vk == 0x1B) { // Escape collapses multi-selection to single primary
+    if (!shift and vk == 0x1B) { // Escape collapses multi-selection, or returns focus to editor
         if (app.sidebar_selection.count() > 1) {
             app.sidebar_selection.collapseToSingle(app.gpa);
-            platform.c.sweep_window_invalidate();
-            return true;
+        } else {
+            app.sidebar_focused = false;
+            lifecycle_terminal.syncTerminalFocus(app);
         }
-        return false;
+        platform.c.sweep_window_invalidate();
+        return true;
     }
     const vis = app.tree.visible_indices.items;
     if (vis.len == 0) return false;
@@ -497,6 +512,8 @@ fn handleSidebarKey(app: *App, vk: u32, ctrl: bool, shift: bool) bool {
                 toggleSidebarDir(app, sel);
             } else {
                 lifecycle_workspace.openFile(app, node.full_path) catch {};
+                if (vk == 0x20) app.sidebar_focused = true;
+                lifecycle_terminal.syncTerminalFocus(app);
             }
         },
         else => return false,
@@ -701,12 +718,67 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
     // Route to focused terminal pane if active
     if (app.panes.focusedLeaf()) |leaf| {
         if (leaf.kind == .terminal) {
-            if (ctrl and shift and vk == 'V') {
-                platform.c.sweep_window_paste_clipboard();
-                return true;
-            }
             if (leaf.terminal_id) |tid| {
                 if (app.findTerminal(tid)) |term| {
+                    if (term.exited and !ctrl and !shift and !alt and vk == 0x0D) {
+                        lifecycle_terminal.restartTerminalPane(app, leaf.id);
+                        return true;
+                    }
+                    if (((ctrl and shift and !alt and vk == 'V') or (!ctrl and shift and !alt and vk == 0x2D))) {
+                        platform.c.sweep_window_paste_clipboard();
+                        return true;
+                    }
+                    if (((ctrl and shift and !alt and vk == 'C') or (ctrl and !shift and !alt and vk == 0x2D))) {
+                        if (lifecycle_terminal.copyFocusedTerminalSelection(app)) {
+                            term.clearSelection();
+                            platform.c.sweep_window_invalidate();
+                        }
+                        return true;
+                    }
+                    if (ctrl and !shift and !alt and vk == 'C' and term.hasSelection()) {
+                        if (lifecycle_terminal.copyFocusedTerminalSelection(app)) {
+                            term.clearSelection();
+                            platform.c.sweep_window_invalidate();
+                        }
+                        return true;
+                    }
+                    if (ctrl and shift and !alt and vk == 'A') {
+                        lifecycle_terminal.selectAllFocusedTerminal(app);
+                        return true;
+                    }
+                    if (!ctrl and shift and !alt) {
+                        switch (vk) {
+                            0x21 => { // Shift+PageUp
+                                term.scrollPage(-1);
+                                app.scrollbars.notifyScroll(platform.tickMs());
+                                platform.c.sweep_window_request_animation_frame();
+                                platform.c.sweep_window_invalidate();
+                                return true;
+                            },
+                            0x22 => { // Shift+PageDown
+                                term.scrollPage(1);
+                                app.scrollbars.notifyScroll(platform.tickMs());
+                                platform.c.sweep_window_request_animation_frame();
+                                platform.c.sweep_window_invalidate();
+                                return true;
+                            },
+                            0x24 => { // Shift+Home
+                                term.scrollToTop();
+                                app.scrollbars.notifyScroll(platform.tickMs());
+                                platform.c.sweep_window_request_animation_frame();
+                                platform.c.sweep_window_invalidate();
+                                return true;
+                            },
+                            0x23 => { // Shift+End
+                                term.scrollToBottom();
+                                app.scrollbars.notifyScroll(platform.tickMs());
+                                platform.c.sweep_window_request_animation_frame();
+                                platform.c.sweep_window_invalidate();
+                                return true;
+                            },
+                            else => {},
+                        }
+                    }
                     if (term.sendKey(vk, mods, down)) return true;
                 }
             }
@@ -732,7 +804,7 @@ pub fn onText(ctx: ?*anyopaque, utf8: [*c]const u8, len: usize) callconv(.c) voi
         ui_sidebar.inlineInsertText(app, slice);
         return;
     }
-    if (app.sidebar_focused or sendToFocusedTerminal(app, slice)) return;
+    if (app.sidebar_focused or sendToFocusedTerminal(app, slice, false)) return;
 
     const doc = app.activeEditorDoc() orelse return;
     const prev_rev = doc.table.revision;
@@ -763,7 +835,7 @@ pub fn onPaste(ctx: ?*anyopaque, utf8: [*c]const u8, len: usize) callconv(.c) vo
         ui_sidebar.inlineInsertText(app, slice);
         return;
     }
-    if (app.sidebar_focused or sendToFocusedTerminal(app, slice)) return;
+    if (app.sidebar_focused or sendToFocusedTerminal(app, slice, true)) return;
 
     const doc = app.activeEditorDoc() orelse return;
     doc.pasteText(app.gpa, slice, platform.tickMs()) catch return;

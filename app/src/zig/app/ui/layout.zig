@@ -284,6 +284,18 @@ pub fn sidebarScrollMetrics(app: *const App, hover_t: f32) scrollbar_mod.Metrics
     return scrollbar_mod.computeVertical(vp, rows * 24.0 + 8.0, app.sidebar_scroll, hover_t, false);
 }
 
+pub fn terminalViewportRect(pane: *const PaneSlot) Rect {
+    return pane.bounds;
+}
+
+pub fn terminalVMetrics(app: *const App, leaf: *const PaneSlot, term: *const term_sess.TerminalSession, hover_t: f32) scrollbar_mod.Metrics {
+    const vp = terminalViewportRect(leaf);
+    const sb = term.scrollbar;
+    const content_len = @as(f32, @floatFromInt(sb.total)) * app.term_cell_h;
+    const scroll = @as(f32, @floatFromInt(sb.offset)) * app.term_cell_h;
+    return scrollbar_mod.computeVertical(vp, content_len, scroll, hover_t, false);
+}
+
 pub fn scrollInfoFor(app: *const App, t: scrollbar_mod.Target) ?ScrollInfo {
     switch (t) {
         .none => return null,
@@ -298,6 +310,11 @@ pub fn scrollInfoFor(app: *const App, t: scrollbar_mod.Target) ?ScrollInfo {
             const doc = docForLeaf(app, leaf) orelse return null;
             return .{ .m = editorHMetrics(app, leaf, doc, 0), .o = .horizontal };
         },
+        .terminal_v => |pid| {
+            const leaf = app.panes.findLeaf(pid) orelse return null;
+            const term = app.findTerminal(leaf.terminal_id orelse return null) orelse return null;
+            return .{ .m = terminalVMetrics(app, leaf, term, 0), .o = .vertical };
+        },
     }
 }
 
@@ -309,8 +326,23 @@ pub fn setScrollForTarget(app: *App, t: scrollbar_mod.Target, value: f32, mode: 
         else => {},
     }
     const info = scrollInfoFor(app, t) orelse return;
+    if (t == .terminal_v) {
+        const pid = t.terminal_v;
+        const leaf = app.panes.findLeaf(pid) orelse return;
+        const term = app.findTerminal(leaf.terminal_id orelse return) orelse return;
+        const current_scroll = @as(f32, @floatFromInt(term.scrollbar.offset)) * app.term_cell_h;
+        const pos = switch (mode) {
+            .absolute => value,
+            .page, .wheel => current_scroll + value,
+            .hold => current_scroll,
+        };
+        const v = std.math.clamp(pos, 0, info.m.max_scroll);
+        const row: usize = @intFromFloat(@round(v / @max(app.term_cell_h, 1.0)));
+        term.scrollToRow(row);
+        return;
+    }
     const offsets: struct { current: *f32, target: *f32 } = switch (t) {
-        .none => return,
+        .none, .terminal_v => return,
         .sidebar_v => .{ .current = &app.sidebar_scroll, .target = &app.target_sidebar_scroll },
         .editor_v, .editor_h => |pid| blk: {
             const leaf = app.panes.findLeaf(pid) orelse return;
@@ -345,6 +377,13 @@ pub fn scrollbarHitAt(app: *const App, x: f32, y: f32) ?ScrollbarHit {
     }
     if (app.panes.hitTestPane(x, y)) |pid| {
         const leaf = app.panes.findLeaf(pid) orelse return null;
+        if (leaf.kind == .terminal) {
+            const term = app.findTerminal(leaf.terminal_id orelse return null) orelse return null;
+            const tm = terminalVMetrics(app, leaf, term, 0);
+            const th = scrollbar_mod.hitTest(tm, .vertical, x, y);
+            if (th.part != .none) return .{ .target = .{ .terminal_v = pid }, .info = .{ .m = tm, .o = .vertical }, .hit = th };
+            return null;
+        }
         if (leaf.kind != .editor) return null;
         const doc = docForLeaf(app, leaf) orelse return null;
         const vm = editorVMetrics(app, leaf, doc, 0);
@@ -404,7 +443,7 @@ pub fn layoutWorkspaceImpl(app: *App, resize_pty: bool) void {
 
 pub fn terminalGrid(app: *const App, bounds: Rect) term_sess.Grid {
     const usable_w = bounds.width - app_mod.terminal_pad_x * 2;
-    const usable_h = bounds.height - app_mod.terminal_header_h - app_mod.terminal_pad_y * 2;
+    const usable_h = bounds.height - app_mod.terminal_pad_y * 2;
     const scale = app.dpi / 96.0;
     return .{
         .cols = @intFromFloat(std.math.clamp(@floor(usable_w / app.term_cell_w), 2, 32767)),

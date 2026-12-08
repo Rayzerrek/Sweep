@@ -88,9 +88,14 @@ pub fn openEditorContextMenu(app: *App, x: f32, y: f32) void {
 pub fn openTerminalContextMenu(app: *App, x: f32, y: f32) void {
     app.context_menu.target_doc_id = null;
     app.context_menu.target_node_idx = null;
+    const has_sel = if (lifecycle_terminal.focusedTerminal(app)) |t| t.hasSelection() else false;
     const items = [_]context_menu_mod.Item{
+        .{ .action = .term_copy, .label = "Copy", .shortcut = "Ctrl+Shift+C", .icon = .copy, .enabled = has_sel },
         .{ .action = .term_paste, .label = "Paste", .shortcut = "Ctrl+Shift+V", .icon = .paste },
-        .{ .action = .term_split, .label = "New Terminal Split", .shortcut = "Ctrl+Shift+`", .icon = .terminal, .separator_before = true },
+        .{ .action = .term_select_all, .label = "Select All", .shortcut = "Ctrl+Shift+A", .icon = .select_all, .separator_before = true },
+        .{ .action = .term_clear, .label = "Clear Terminal", .icon = .collapse },
+        .{ .action = .term_restart, .label = "Restart Terminal", .icon = .terminal, .separator_before = true },
+        .{ .action = .term_split, .label = "New Terminal Split", .shortcut = "Ctrl+Shift+`", .icon = .terminal },
         .{ .action = .term_profiles, .label = "New Terminal with Profile...", .icon = .terminal },
         .{ .action = .term_hide, .label = "Hide Terminal", .shortcut = "Ctrl+`", .icon = .close, .separator_before = true },
         .{ .action = .term_kill, .label = "Kill Terminal Session", .shortcut = "Ctrl+Shift+Q", .icon = .trash },
@@ -102,10 +107,10 @@ fn terminalMenuAnchor(app: *const App) struct { x: f32, y: f32 } {
     if (app.panes.focusedLeaf()) |leaf| {
         if (leaf.kind == .terminal) {
             if (TerminalButton.profiles.bounds(leaf.bounds)) |button| {
-                return .{ .x = button.x, .y = leaf.bounds.y + app_mod.terminal_header_h };
+                return .{ .x = button.x, .y = button.y + button.height + 4.0 };
             }
         }
-        return .{ .x = leaf.bounds.x + 8, .y = leaf.bounds.y + app_mod.terminal_header_h };
+        return .{ .x = leaf.bounds.x + 8, .y = leaf.bounds.y + app_mod.terminal_pad_y };
     }
     return .{ .x = 8, .y = app.settings.metrics().titlebar_height + 4 };
 }
@@ -233,6 +238,12 @@ pub fn executeContextMenuAction(app: *App, action: context_menu_mod.Action) void
                 lifecycle_startup.scheduleSession(app);
                 ui_layout.layoutWorkspace(app);
             }
+        },
+        .term_copy => _ = lifecycle_terminal.copyFocusedTerminalSelection(app),
+        .term_select_all => lifecycle_terminal.selectAllFocusedTerminal(app),
+        .term_clear => lifecycle_terminal.clearFocusedTerminal(app),
+        .term_restart => if (app.panes.focusedLeaf()) |leaf| {
+            if (leaf.kind == .terminal) lifecycle_terminal.restartTerminalPane(app, leaf.id);
         },
         .term_split => lifecycle_terminal.openNewTerminalSplit(app, null),
         .term_profiles => openShellMenu(app, false),

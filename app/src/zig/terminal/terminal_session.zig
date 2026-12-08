@@ -30,7 +30,21 @@ pub const CursorInfo = struct {
     col: u16 = 0,
     row: u16 = 0,
     visible: bool = false,
+    blinking: bool = true,
+    wide_tail: bool = false,
     style: u32 = 0, // 0=bar, 1=block, 2=underline, 3=hollow
+};
+
+pub const RowSelection = struct {
+    start_x: u16 = 0,
+    end_x: u16 = 0,
+    active: bool = false,
+};
+
+pub const ScrollbarInfo = struct {
+    total: u64 = 0,
+    offset: u64 = 0,
+    len: u64 = 0,
 };
 
 pub const Grid = struct {
@@ -51,6 +65,14 @@ pub const TerminalSession = struct {
     row_cells: std.meta.Child(c.GhosttyRenderStateRowCells),
     key_encoder: std.meta.Child(c.GhosttyKeyEncoder),
     key_event: std.meta.Child(c.GhosttyKeyEvent),
+    selection_gesture: std.meta.Child(c.GhosttySelectionGesture),
+    gesture_press_event: std.meta.Child(c.GhosttySelectionGestureEvent),
+    gesture_drag_event: std.meta.Child(c.GhosttySelectionGestureEvent),
+    gesture_release_event: std.meta.Child(c.GhosttySelectionGestureEvent),
+    gesture_autoscroll_event: std.meta.Child(c.GhosttySelectionGestureEvent),
+    mouse_encoder: std.meta.Child(c.GhosttyMouseEncoder),
+    mouse_event: std.meta.Child(c.GhosttyMouseEvent),
+    formatter: std.meta.Child(c.GhosttyFormatter),
     pty: ?*platform.Pty,
     grid: Grid,
     starting: bool,
@@ -58,12 +80,17 @@ pub const TerminalSession = struct {
     exit_code: u32,
     cells: std.ArrayList(Cell),
     row_wraps: std.ArrayList(bool) = .empty,
+    row_selections: std.ArrayList(RowSelection) = .empty,
     viewport_revision: u64 = 0,
     wheel_rows: @import("wheel_rows.zig") = .{},
     graphemes: std.ArrayList(u8),
     snapshot_cols: u16 = 0,
     snapshot_rows: u16 = 0,
     force_full_snapshot: bool = true,
+    has_selection: bool = false,
+    selection_dirty: bool = false,
+    scrollbar: ScrollbarInfo = .{},
+    last_focused: bool = false,
     cursor: CursorInfo,
     default_fg: u32,
     default_bg: u32,
@@ -143,6 +170,46 @@ pub const TerminalSession = struct {
         const key_event = kev orelse return error.TerminalNullHandle;
         errdefer api.key_event_free(key_event);
 
+        var sg: c.GhosttySelectionGesture = null;
+        try check(api.selection_gesture_new(null, &sg));
+        const selection_gesture = sg orelse return error.TerminalNullHandle;
+        errdefer api.selection_gesture_free(selection_gesture, handle);
+
+        var gp: c.GhosttySelectionGestureEvent = null;
+        try check(api.selection_gesture_event_new(null, &gp, c.GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_PRESS));
+        const gesture_press_event = gp orelse return error.TerminalNullHandle;
+        errdefer api.selection_gesture_event_free(gesture_press_event);
+
+        var gd: c.GhosttySelectionGestureEvent = null;
+        try check(api.selection_gesture_event_new(null, &gd, c.GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_DRAG));
+        const gesture_drag_event = gd orelse return error.TerminalNullHandle;
+        errdefer api.selection_gesture_event_free(gesture_drag_event);
+
+        var gr: c.GhosttySelectionGestureEvent = null;
+        try check(api.selection_gesture_event_new(null, &gr, c.GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_RELEASE));
+        const gesture_release_event = gr orelse return error.TerminalNullHandle;
+        errdefer api.selection_gesture_event_free(gesture_release_event);
+
+        var ga: c.GhosttySelectionGestureEvent = null;
+        try check(api.selection_gesture_event_new(null, &ga, c.GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_AUTOSCROLL_TICK));
+        const gesture_autoscroll_event = ga orelse return error.TerminalNullHandle;
+        errdefer api.selection_gesture_event_free(gesture_autoscroll_event);
+
+        var me: c.GhosttyMouseEncoder = null;
+        try check(api.mouse_encoder_new(null, &me));
+        const mouse_encoder = me orelse return error.TerminalNullHandle;
+        errdefer api.mouse_encoder_free(mouse_encoder);
+
+        var mev: c.GhosttyMouseEvent = null;
+        try check(api.mouse_event_new(null, &mev));
+        const mouse_event = mev orelse return error.TerminalNullHandle;
+        errdefer api.mouse_event_free(mouse_event);
+
+        var fmt: c.GhosttyFormatter = null;
+        try check(api.formatter_terminal_new(null, &fmt, handle));
+        const formatter = fmt orelse return error.TerminalNullHandle;
+        errdefer api.formatter_free(formatter);
+
         var sess = TerminalSession{
             .id = id,
             .pane_id = pane_id,
@@ -154,6 +221,14 @@ pub const TerminalSession = struct {
             .row_cells = row_cells,
             .key_encoder = key_encoder,
             .key_event = key_event,
+            .selection_gesture = selection_gesture,
+            .gesture_press_event = gesture_press_event,
+            .gesture_drag_event = gesture_drag_event,
+            .gesture_release_event = gesture_release_event,
+            .gesture_autoscroll_event = gesture_autoscroll_event,
+            .mouse_encoder = mouse_encoder,
+            .mouse_event = mouse_event,
+            .formatter = formatter,
             .pty = null,
             .grid = grid,
             .starting = false,
@@ -184,11 +259,20 @@ pub const TerminalSession = struct {
         self.deinitEmulator();
         self.cells.deinit(gpa);
         self.row_wraps.deinit(gpa);
+        self.row_selections.deinit(gpa);
         self.graphemes.deinit(gpa);
         self.* = undefined;
     }
 
     fn deinitEmulator(self: *TerminalSession) void {
+        self.api.formatter_free(self.formatter);
+        self.api.mouse_event_free(self.mouse_event);
+        self.api.mouse_encoder_free(self.mouse_encoder);
+        self.api.selection_gesture_event_free(self.gesture_autoscroll_event);
+        self.api.selection_gesture_event_free(self.gesture_release_event);
+        self.api.selection_gesture_event_free(self.gesture_drag_event);
+        self.api.selection_gesture_event_free(self.gesture_press_event);
+        self.api.selection_gesture_free(self.selection_gesture, self.handle);
         self.api.key_event_free(self.key_event);
         self.api.key_encoder_free(self.key_encoder);
         self.api.render_state_row_cells_free(self.row_cells);
@@ -223,6 +307,7 @@ pub const TerminalSession = struct {
         if (size_changed) {
             if (self.pty) |pty| _ = platform.c.sweep_pty_resize(pty, grid.cols, grid.rows);
             self.force_full_snapshot = true;
+            self.selection_dirty = true;
         }
         self.dirty = true;
     }
@@ -230,6 +315,10 @@ pub const TerminalSession = struct {
     pub fn feedOutput(self: *TerminalSession, bytes: []const u8) void {
         if (bytes.len == 0) return;
         self.api.terminal_vt_write(self.handle, bytes.ptr, bytes.len);
+        if (self.has_selection) {
+            self.has_selection = self.hasSelection();
+            self.selection_dirty = true;
+        }
         self.viewport_revision +%= 1;
         self.dirty = true;
     }
@@ -254,8 +343,410 @@ pub const TerminalSession = struct {
             .value = .{ .delta = delta_rows },
         };
         _ = self.api.terminal_scroll_viewport(self.handle, behav);
+        self.selection_dirty = true;
         self.viewport_revision +%= 1;
         self.dirty = true;
+    }
+
+    pub fn scrollToRow(self: *TerminalSession, row: usize) void {
+        const behav: c.GhosttyTerminalScrollViewport = .{
+            .tag = c.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW,
+            .value = .{ .row = row },
+        };
+        _ = self.api.terminal_scroll_viewport(self.handle, behav);
+        self.scrollbar = self.scrollbarInfo();
+        self.selection_dirty = true;
+        self.viewport_revision +%= 1;
+        self.dirty = true;
+    }
+
+    pub fn scrollToTop(self: *TerminalSession) void {
+        const behav: c.GhosttyTerminalScrollViewport = .{
+            .tag = c.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP,
+            .value = .{ .delta = 0 },
+        };
+        _ = self.api.terminal_scroll_viewport(self.handle, behav);
+        self.scrollbar = self.scrollbarInfo();
+        self.selection_dirty = true;
+        self.viewport_revision +%= 1;
+        self.dirty = true;
+    }
+
+    pub fn scrollToBottom(self: *TerminalSession) void {
+        const behav: c.GhosttyTerminalScrollViewport = .{
+            .tag = c.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM,
+            .value = .{ .delta = 0 },
+        };
+        _ = self.api.terminal_scroll_viewport(self.handle, behav);
+        self.scrollbar = self.scrollbarInfo();
+        self.selection_dirty = true;
+        self.viewport_revision +%= 1;
+        self.dirty = true;
+    }
+
+    pub fn scrollPage(self: *TerminalSession, delta_pages: i32) void {
+        const page: i32 = @max(@as(i32, 1), @as(i32, self.grid.rows) - 1);
+        self.scrollLines(delta_pages * page);
+    }
+
+    pub fn isViewportActive(self: *const TerminalSession) bool {
+        var active: bool = true;
+        if (self.api.terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE, &active) == c.GHOSTTY_SUCCESS) {
+            return active;
+        }
+        return true;
+    }
+
+    pub fn scrollbarInfo(self: *const TerminalSession) ScrollbarInfo {
+        var sb: c.GhosttyTerminalScrollbar = .{ .total = 0, .offset = 0, .len = 0 };
+        if (self.api.terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_SCROLLBAR, &sb) == c.GHOSTTY_SUCCESS) {
+            return .{ .total = sb.total, .offset = sb.offset, .len = sb.len };
+        }
+        return .{};
+    }
+
+    pub fn isModeEnabled(self: *const TerminalSession, num: u16, ansi: bool) bool {
+        var cfg: c.GhosttyTerminalModeConfig = .{
+            .mode = c.ghostty_mode_new(num, ansi),
+            .value = false,
+        };
+        if (self.api.terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_MODE, &cfg) == c.GHOSTTY_SUCCESS) {
+            return cfg.value;
+        }
+        return false;
+    }
+
+    pub fn isMouseTracking(self: *const TerminalSession) bool {
+        var tracking: bool = false;
+        if (self.api.terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, &tracking) == c.GHOSTTY_SUCCESS) {
+            return tracking;
+        }
+        return false;
+    }
+
+    pub fn isAlternateScreen(self: *const TerminalSession) bool {
+        var screen: c.GhosttyTerminalScreen = c.GHOSTTY_TERMINAL_SCREEN_PRIMARY;
+        if (self.api.terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen) == c.GHOSTTY_SUCCESS) {
+            return screen == c.GHOSTTY_TERMINAL_SCREEN_ALTERNATE;
+        }
+        return false;
+    }
+
+    fn viewportGridRef(self: *const TerminalSession, col: u16, row: u16) ?c.GhosttyGridRef {
+        if (self.grid.cols == 0 or self.grid.rows == 0) return null;
+        const point: c.GhosttyPoint = .{
+            .tag = c.GHOSTTY_POINT_TAG_VIEWPORT,
+            .value = .{
+                .coordinate = .{
+                    .x = @min(col, self.grid.cols - 1),
+                    .y = @min(row, self.grid.rows - 1),
+                },
+            },
+        };
+        var ref: c.GhosttyGridRef = std.mem.zeroes(c.GhosttyGridRef);
+        if (self.api.terminal_grid_ref(self.handle, point, &ref) != c.GHOSTTY_SUCCESS) return null;
+        return ref;
+    }
+
+    fn installSelection(self: *TerminalSession, sel: ?*const c.GhosttySelection) void {
+        if (sel == null and !self.has_selection) return;
+        _ = self.api.terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_SELECTION, sel);
+        self.has_selection = (sel != null);
+        self.selection_dirty = true;
+        self.dirty = true;
+    }
+
+    pub fn hasSelection(self: *const TerminalSession) bool {
+        var sel: c.GhosttySelection = std.mem.zeroes(c.GhosttySelection);
+        return self.api.terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_SELECTION, &sel) == c.GHOSTTY_SUCCESS;
+    }
+
+    pub fn clearSelection(self: *TerminalSession) void {
+        self.api.selection_gesture_reset(self.selection_gesture, self.handle);
+        self.installSelection(null);
+    }
+
+    pub fn selectAll(self: *TerminalSession) void {
+        var sel: c.GhosttySelection = std.mem.zeroes(c.GhosttySelection);
+        if (self.api.terminal_select_all(self.handle, &sel) == c.GHOSTTY_SUCCESS) {
+            self.installSelection(&sel);
+        }
+    }
+
+    pub fn beginSelectionGesture(
+        self: *TerminalSession,
+        col: u16,
+        row: u16,
+        local_x: f32,
+        local_y: f32,
+        time_ns: u64,
+        shift_extend: bool,
+    ) void {
+        const ref = self.viewportGridRef(col, row) orelse return;
+        if (shift_extend) {
+            var sel: c.GhosttySelection = std.mem.zeroes(c.GhosttySelection);
+            if (self.api.terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_SELECTION, &sel) == c.GHOSTTY_SUCCESS) {
+                sel.end = ref;
+                self.installSelection(&sel);
+                return;
+            }
+            var anchor: c.GhosttyGridRef = std.mem.zeroes(c.GhosttyGridRef);
+            if (self.api.selection_gesture_get(self.selection_gesture, self.handle, c.GHOSTTY_SELECTION_GESTURE_DATA_ANCHOR, &anchor) == c.GHOSTTY_SUCCESS) {
+                sel.start = anchor;
+                sel.end = ref;
+                sel.rectangle = false;
+                self.installSelection(&sel);
+                return;
+            }
+        }
+
+        const pos: c.GhosttySurfacePosition = .{ .x = @floatCast(local_x), .y = @floatCast(local_y) };
+        var repeat_ns: u64 = 500_000_000;
+        var repeat_dist: f64 = 6.0;
+        var t_ns = time_ns;
+        _ = self.api.selection_gesture_event_set(self.gesture_press_event, c.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF, &ref);
+        _ = self.api.selection_gesture_event_set(self.gesture_press_event, c.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_POSITION, &pos);
+        _ = self.api.selection_gesture_event_set(self.gesture_press_event, c.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_TIME_NS, &t_ns);
+        _ = self.api.selection_gesture_event_set(self.gesture_press_event, c.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REPEAT_INTERVAL_NS, &repeat_ns);
+        _ = self.api.selection_gesture_event_set(self.gesture_press_event, c.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REPEAT_DISTANCE, &repeat_dist);
+
+        var sel: c.GhosttySelection = std.mem.zeroes(c.GhosttySelection);
+        if (self.api.selection_gesture_event(self.selection_gesture, self.handle, self.gesture_press_event, &sel) == c.GHOSTTY_SUCCESS) {
+            self.installSelection(&sel);
+        } else {
+            self.installSelection(null);
+        }
+    }
+
+    pub fn dragSelectionGesture(
+        self: *TerminalSession,
+        col: u16,
+        row: u16,
+        local_x: f32,
+        local_y: f32,
+        rect_mode: bool,
+        screen_h: u32,
+        pad_left: u32,
+    ) void {
+        const ref = self.viewportGridRef(col, row) orelse return;
+        const pos: c.GhosttySurfacePosition = .{ .x = @floatCast(local_x), .y = @floatCast(local_y) };
+        var rect = rect_mode;
+        const geom: c.GhosttySelectionGestureGeometry = .{
+            .columns = @max(@as(u32, 1), self.grid.cols),
+            .cell_width = @max(@as(u32, 1), self.grid.cell_w_px),
+            .padding_left = pad_left,
+            .screen_height = @max(@as(u32, 1), screen_h),
+        };
+        _ = self.api.selection_gesture_event_set(self.gesture_drag_event, c.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF, &ref);
+        _ = self.api.selection_gesture_event_set(self.gesture_drag_event, c.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_POSITION, &pos);
+        _ = self.api.selection_gesture_event_set(self.gesture_drag_event, c.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_RECTANGLE, &rect);
+        _ = self.api.selection_gesture_event_set(self.gesture_drag_event, c.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_GEOMETRY, &geom);
+
+        var sel: c.GhosttySelection = std.mem.zeroes(c.GhosttySelection);
+        if (self.api.selection_gesture_event(self.selection_gesture, self.handle, self.gesture_drag_event, &sel) == c.GHOSTTY_SUCCESS) {
+            self.installSelection(&sel);
+        }
+    }
+
+    pub fn endSelectionGesture(self: *TerminalSession, col_opt: ?u16, row_opt: ?u16) bool {
+        if (col_opt) |col| {
+            if (row_opt) |row| {
+                if (self.viewportGridRef(col, row)) |ref| {
+                    _ = self.api.selection_gesture_event_set(self.gesture_release_event, c.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF, &ref);
+                } else {
+                    _ = self.api.selection_gesture_event_set(self.gesture_release_event, c.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF, null);
+                }
+            } else {
+                _ = self.api.selection_gesture_event_set(self.gesture_release_event, c.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF, null);
+            }
+        } else {
+            _ = self.api.selection_gesture_event_set(self.gesture_release_event, c.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF, null);
+        }
+        _ = self.api.selection_gesture_event(self.selection_gesture, self.handle, self.gesture_release_event, null);
+        var dragged: bool = false;
+        _ = self.api.selection_gesture_get(self.selection_gesture, self.handle, c.GHOSTTY_SELECTION_GESTURE_DATA_DRAGGED, &dragged);
+        return dragged;
+    }
+
+    pub fn autoscrollDirection(self: *const TerminalSession) c.GhosttySelectionGestureAutoscroll {
+        var dir: c.GhosttySelectionGestureAutoscroll = c.GHOSTTY_SELECTION_GESTURE_AUTOSCROLL_NONE;
+        if (self.api.selection_gesture_get(self.selection_gesture, self.handle, c.GHOSTTY_SELECTION_GESTURE_DATA_AUTOSCROLL, &dir) == c.GHOSTTY_SUCCESS) {
+            return dir;
+        }
+        return c.GHOSTTY_SELECTION_GESTURE_AUTOSCROLL_NONE;
+    }
+
+    pub fn autoscrollSelectionTick(
+        self: *TerminalSession,
+        col: u16,
+        row: u16,
+        local_x: f32,
+        local_y: f32,
+        rect_mode: bool,
+        screen_h: u32,
+        pad_left: u32,
+    ) bool {
+        if (self.grid.cols == 0 or self.grid.rows == 0) return false;
+        const coord: c.GhosttyPointCoordinate = .{
+            .x = @min(col, self.grid.cols - 1),
+            .y = @min(row, self.grid.rows - 1),
+        };
+        const pos: c.GhosttySurfacePosition = .{ .x = @floatCast(local_x), .y = @floatCast(local_y) };
+        var rect = rect_mode;
+        const geom: c.GhosttySelectionGestureGeometry = .{
+            .columns = @max(@as(u32, 1), self.grid.cols),
+            .cell_width = @max(@as(u32, 1), self.grid.cell_w_px),
+            .padding_left = pad_left,
+            .screen_height = @max(@as(u32, 1), screen_h),
+        };
+        _ = self.api.selection_gesture_event_set(self.gesture_autoscroll_event, c.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_VIEWPORT, &coord);
+        _ = self.api.selection_gesture_event_set(self.gesture_autoscroll_event, c.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_POSITION, &pos);
+        _ = self.api.selection_gesture_event_set(self.gesture_autoscroll_event, c.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_RECTANGLE, &rect);
+        _ = self.api.selection_gesture_event_set(self.gesture_autoscroll_event, c.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_GEOMETRY, &geom);
+
+        var sel: c.GhosttySelection = std.mem.zeroes(c.GhosttySelection);
+        if (self.api.selection_gesture_event(self.selection_gesture, self.handle, self.gesture_autoscroll_event, &sel) == c.GHOSTTY_SUCCESS) {
+            self.installSelection(&sel);
+            self.scrollbar = self.scrollbarInfo();
+            self.viewport_revision +%= 1;
+            return true;
+        }
+        return false;
+    }
+
+    pub fn copySelection(self: *TerminalSession, gpa: std.mem.Allocator) !?[]u8 {
+        var sel: c.GhosttySelection = std.mem.zeroes(c.GhosttySelection);
+        if (self.api.terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_SELECTION, &sel) != c.GHOSTTY_SUCCESS) {
+            return null;
+        }
+        var unwrap_val: bool = true;
+        var trim_val: bool = true;
+        try check(self.api.formatter_set(self.formatter, c.GHOSTTY_FORMATTER_OPT_UNWRAP, &unwrap_val));
+        try check(self.api.formatter_set(self.formatter, c.GHOSTTY_FORMATTER_OPT_TRIM, &trim_val));
+        try check(self.api.formatter_set(self.formatter, c.GHOSTTY_FORMATTER_OPT_SELECTION, &sel));
+        defer _ = self.api.formatter_set(self.formatter, c.GHOSTTY_FORMATTER_OPT_SELECTION, null);
+
+        var ptr: [*c]u8 = null;
+        var len: usize = 0;
+        try check(self.api.formatter_format_alloc(self.formatter, null, &ptr, &len));
+        defer self.api.free(null, ptr, len);
+        if (ptr == null or len == 0) return null;
+        return try gpa.dupe(u8, ptr[0..len]);
+    }
+
+    pub fn pasteText(self: *TerminalSession, gpa: std.mem.Allocator, bytes: []const u8) void {
+        if (self.exited or bytes.len == 0) return;
+        if (self.hasSelection()) self.clearSelection();
+        if (!self.isViewportActive()) self.scrollToBottom();
+        const bracketed = self.isModeEnabled(2004, false);
+
+        var stack_in: [4096]u8 = undefined;
+        var heap_in: ?[]u8 = null;
+        defer if (heap_in) |b| gpa.free(b);
+        const in_buf: []u8 = if (bytes.len <= stack_in.len) stack_in[0..bytes.len] else blk: {
+            const alloc = gpa.alloc(u8, bytes.len) catch return;
+            heap_in = alloc;
+            break :blk alloc;
+        };
+        @memcpy(in_buf, bytes);
+
+        var stack_out: [4128]u8 = undefined;
+        var needed: usize = 0;
+        const res = self.api.paste_encode(in_buf.ptr, in_buf.len, bracketed, &stack_out, stack_out.len, &needed);
+        if (res == c.GHOSTTY_SUCCESS) {
+            self.sendBytes(stack_out[0..needed]);
+            return;
+        }
+        if (res == c.GHOSTTY_OUT_OF_SPACE and needed > 0) {
+            const out_buf = gpa.alloc(u8, needed) catch return;
+            defer gpa.free(out_buf);
+            var written: usize = 0;
+            if (self.api.paste_encode(in_buf.ptr, in_buf.len, bracketed, out_buf.ptr, out_buf.len, &written) == c.GHOSTTY_SUCCESS) {
+                self.sendBytes(out_buf[0..written]);
+            }
+        }
+    }
+
+    pub fn clearTerminal(self: *TerminalSession) void {
+        self.clearSelection();
+        const clear_seq = "\x1b[2J\x1b[3J\x1b[H";
+        self.api.terminal_vt_write(self.handle, clear_seq.ptr, clear_seq.len);
+        if (!self.exited) self.sendBytes("\x0c");
+        self.scrollbar = self.scrollbarInfo();
+        self.force_full_snapshot = true;
+        self.viewport_revision +%= 1;
+        self.dirty = true;
+    }
+
+    pub fn notifyFocus(self: *TerminalSession, focused: bool) void {
+        if (focused == self.last_focused) return;
+        self.last_focused = focused;
+        if (self.exited or !self.isModeEnabled(1004, false)) return;
+        var out: [16]u8 = undefined;
+        var len: usize = 0;
+        const ev: c.GhosttyFocusEvent = if (focused) c.GHOSTTY_FOCUS_GAINED else c.GHOSTTY_FOCUS_LOST;
+        if (self.api.focus_encode(ev, &out, out.len, &len) == c.GHOSTTY_SUCCESS and len > 0) {
+            self.sendBytes(out[0..len]);
+        }
+    }
+
+    pub fn sendMouseEvent(
+        self: *TerminalSession,
+        action: c.GhosttyMouseAction,
+        button_opt: ?c.GhosttyMouseButton,
+        mods: u32,
+        any_pressed: bool,
+        local_x: f32,
+        local_y: f32,
+        surface_w: u32,
+        surface_h: u32,
+        pad_x: u32,
+        pad_y: u32,
+    ) bool {
+        if (self.exited or !self.isMouseTracking()) return false;
+        _ = self.api.mouse_encoder_set_from_terminal(self.mouse_encoder, self.handle);
+        const size_ctx: c.GhosttyMouseEncoderSize = .{
+            .size = @sizeOf(c.GhosttyMouseEncoderSize),
+            .screen_width = @max(@as(u32, 1), surface_w),
+            .screen_height = @max(@as(u32, 1), surface_h),
+            .cell_width = @max(@as(u32, 1), self.grid.cell_w_px),
+            .cell_height = @max(@as(u32, 1), self.grid.cell_h_px),
+            .padding_top = pad_y,
+            .padding_bottom = pad_y,
+            .padding_right = pad_x,
+            .padding_left = pad_x,
+        };
+        var any_btn = any_pressed;
+        var track_last = true;
+        _ = self.api.mouse_encoder_set(self.mouse_encoder, c.GHOSTTY_MOUSE_ENCODER_OPT_SIZE, &size_ctx);
+        _ = self.api.mouse_encoder_set(self.mouse_encoder, c.GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED, &any_btn);
+        _ = self.api.mouse_encoder_set(self.mouse_encoder, c.GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL, &track_last);
+
+        _ = self.api.mouse_event_set_action(self.mouse_event, action);
+        if (button_opt) |btn| {
+            _ = self.api.mouse_event_set_button(self.mouse_event, btn);
+        } else {
+            _ = self.api.mouse_event_clear_button(self.mouse_event);
+        }
+        var gmods: c.GhosttyMods = 0;
+        if ((mods & platform.c.SWEEP_MOD_SHIFT) != 0) gmods |= c.GHOSTTY_MODS_SHIFT;
+        if ((mods & platform.c.SWEEP_MOD_CTRL) != 0) gmods |= c.GHOSTTY_MODS_CTRL;
+        if ((mods & platform.c.SWEEP_MOD_ALT) != 0) gmods |= c.GHOSTTY_MODS_ALT;
+        _ = self.api.mouse_event_set_mods(self.mouse_event, gmods);
+        _ = self.api.mouse_event_set_position(self.mouse_event, .{ .x = local_x, .y = local_y });
+
+        var out: [128]u8 = undefined;
+        var len: usize = 0;
+        if (self.api.mouse_encoder_encode(self.mouse_encoder, self.mouse_event, &out, out.len, &len) == c.GHOSTTY_SUCCESS and len > 0) {
+            self.sendBytes(out[0..len]);
+            return true;
+        }
+        return false;
+    }
+
+    pub fn prepareForTextInput(self: *TerminalSession) void {
+        if (self.hasSelection()) self.clearSelection();
+        if (!self.isViewportActive()) self.scrollToBottom();
     }
 
     pub fn sendKey(self: *TerminalSession, vk: u32, mods: u32, down: bool) bool {
@@ -266,11 +757,13 @@ pub const TerminalSession = struct {
 
         // Direct Ctrl+A..Z control byte handling for instant responsiveness.
         if (is_ctrl and !is_alt and !is_shift and vk >= 'A' and vk <= 'Z') {
+            self.prepareForTextInput();
             const ctrl_byte = [1]u8{@intCast(vk - 'A' + 1)};
             self.sendBytes(&ctrl_byte);
             return true;
         }
         if (vk == 0x1B) { // Escape
+            self.prepareForTextInput();
             self.sendBytes("\x1b");
             return true;
         }
@@ -293,6 +786,7 @@ pub const TerminalSession = struct {
         var out: [64]u8 = undefined;
         var len: usize = 0;
         if (self.api.key_encoder_encode(self.key_encoder, self.key_event, &out, out.len, &len) == c.GHOSTTY_SUCCESS and len > 0) {
+            self.prepareForTextInput();
             self.sendBytes(out[0..len]);
             return true;
         }
@@ -302,6 +796,7 @@ pub const TerminalSession = struct {
     pub fn updateSnapshot(self: *TerminalSession, gpa: std.mem.Allocator) !void {
         if (!self.dirty) return;
         try check(self.api.render_state_update(self.render_state, self.handle));
+        self.scrollbar = self.scrollbarInfo();
 
         var cols: u16 = 0;
         var rows: u16 = 0;
@@ -324,10 +819,13 @@ pub const TerminalSession = struct {
             .col = raw_cursor.viewport_x,
             .row = raw_cursor.viewport_y,
             .visible = raw_cursor.visible and raw_cursor.viewport_has_value,
+            .blinking = raw_cursor.blinking,
+            .wide_tail = raw_cursor.wide_tail,
             .style = @intCast(raw_cursor.visual_style),
         };
         if (cols == 0 or rows == 0) {
             _ = self.api.render_state_clean(self.render_state);
+            self.selection_dirty = false;
             self.dirty = false;
             return;
         }
@@ -340,7 +838,7 @@ pub const TerminalSession = struct {
             dirty_state == c.GHOSTTY_RENDER_STATE_DIRTY_FULL or
             self.graphemes.items.len > 16384;
 
-        if (!full_rebuild and dirty_state == c.GHOSTTY_RENDER_STATE_DIRTY_FALSE) {
+        if (!full_rebuild and !self.selection_dirty and dirty_state == c.GHOSTTY_RENDER_STATE_DIRTY_FALSE) {
             _ = self.api.render_state_clean(self.render_state);
             self.dirty = false;
             return;
@@ -351,10 +849,15 @@ pub const TerminalSession = struct {
             try self.cells.resize(gpa, total_cells);
             try self.row_wraps.resize(gpa, rows);
             @memset(self.row_wraps.items, false);
+            try self.row_selections.resize(gpa, rows);
+            @memset(self.row_selections.items, .{});
             self.graphemes.clearRetainingCapacity();
             self.snapshot_cols = cols;
             self.snapshot_rows = rows;
             self.force_full_snapshot = false;
+        } else if (self.row_selections.items.len != rows) {
+            try self.row_selections.resize(gpa, rows);
+            @memset(self.row_selections.items, .{});
         }
 
         var iter: c.GhosttyRenderStateRowIterator = self.row_iterator;
@@ -364,7 +867,7 @@ pub const TerminalSession = struct {
 
         const default_fg_packed = packRgb(fg);
         const default_bg_packed = packRgb(bg);
-        const incremental_dirty = !full_rebuild and dirty_state == c.GHOSTTY_RENDER_STATE_DIRTY_PARTIAL;
+        const incremental_dirty = !full_rebuild and !self.selection_dirty and dirty_state == c.GHOSTTY_RENDER_STATE_DIRTY_PARTIAL;
 
         var seq_row_idx: u16 = 0;
         var dirty_row_y: u16 = 0;
@@ -379,6 +882,23 @@ pub const TerminalSession = struct {
                 break :blk idx;
             };
             if (row_idx >= rows) continue;
+
+            var row_sel = c.GhosttyRenderStateRowSelection{
+                .size = @sizeOf(c.GhosttyRenderStateRowSelection),
+                .start_x = 0,
+                .end_x = 0,
+            };
+            if (self.api.render_state_row_get(self.row_iterator, c.GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION, &row_sel) == c.GHOSTTY_SUCCESS) {
+                self.row_selections.items[row_idx] = .{ .start_x = row_sel.start_x, .end_x = row_sel.end_x, .active = true };
+            } else {
+                self.row_selections.items[row_idx] = .{};
+            }
+
+            if (!full_rebuild and !incremental_dirty) {
+                var row_dirty: bool = false;
+                _ = self.api.render_state_row_get(self.row_iterator, c.GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY, &row_dirty);
+                if (!row_dirty) continue;
+            }
 
             var raw_row: c.GhosttyRow = 0;
             var raw_cells: c.GhosttyCellsView = .{ .ptr = null, .len = 0 };
@@ -501,6 +1021,7 @@ pub const TerminalSession = struct {
         }
 
         _ = self.api.render_state_clean(self.render_state);
+        self.selection_dirty = false;
         self.dirty = false;
     }
 
@@ -721,4 +1242,44 @@ pub fn smokeTestLinks(gpa: std.mem.Allocator, api: *const ghostty.Api, active_th
         osc.cells.start != 2 * cols or osc.cells.end != 2 * cols + "Open dashboard".len or
         term.linkAt(3 * cols + 3, &uri) != null)
         return error.OscTerminalLinkInvalid;
+}
+
+pub fn smokeTestSelectionAndPaste(gpa: std.mem.Allocator, api: *const ghostty.Api, active_theme: theme.Theme) !void {
+    var term = try TerminalSession.initEmulator(0, null, 0, api, .{
+        .cols = 32,
+        .rows = 6,
+        .cell_w_px = 8,
+        .cell_h_px = 16,
+    }, .{ .builtin = .auto }, active_theme);
+    defer term.deinit(gpa);
+
+    term.feedOutput("hello terminal\r\nsecond line\r\n");
+    try term.updateSnapshot(gpa);
+
+    term.selectAll();
+    if (!term.hasSelection()) return error.TerminalSelectAllFailed;
+    try term.updateSnapshot(gpa);
+    if (!term.row_selections.items[0].active) return error.TerminalRowSelectionMissing;
+
+    const copied = (try term.copySelection(gpa)) orelse return error.TerminalCopyEmpty;
+    defer gpa.free(copied);
+    if (std.mem.indexOf(u8, copied, "hello terminal") == null or
+        std.mem.indexOf(u8, copied, "second line") == null)
+    {
+        return error.TerminalCopyMismatch;
+    }
+
+    term.clearSelection();
+    if (term.hasSelection()) return error.TerminalClearSelectionFailed;
+
+    var paste_in = "echo\nhi".*;
+    var paste_out: [64]u8 = undefined;
+    var written: usize = 0;
+    try check(api.paste_encode(&paste_in, paste_in.len, true, &paste_out, paste_out.len, &written));
+    if (!std.mem.eql(u8, paste_out[0..written], "\x1b[200~echo\nhi\x1b[201~")) {
+        return error.TerminalBracketedPasteInvalid;
+    }
+
+    const sb = term.scrollbarInfo();
+    if (sb.len != 6 or sb.total < 6) return error.TerminalScrollbarInvalid;
 }

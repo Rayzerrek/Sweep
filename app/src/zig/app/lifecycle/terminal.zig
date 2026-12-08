@@ -64,6 +64,7 @@ fn restoreHiddenTerminals(app: *App) !bool {
     }
     if (restored) {
         ui_layout.layoutWorkspace(app);
+        syncTerminalFocus(app);
         platform.c.sweep_window_invalidate();
     }
     return restored;
@@ -188,7 +189,104 @@ fn spawnTerminal(app: *App, profile: shell_profiles.Profile) !void {
     sess.* = try TerminalSession.init(tid, pane_id, tok, api_ptr, ui_layout.terminalGrid(app, pane.bounds), profile, app.tree.root_path, ui_layout.currentAppearance(app).terminal);
     ui_layout.resizeTerminalPanes(app);
     app.terminals.appendAssumeCapacity(sess);
+    syncTerminalFocus(app);
     platform.c.sweep_window_invalidate();
+}
+
+pub fn restartTerminalPane(app: *App, pid: u32) void {
+    const leaf = app.panes.findLeaf(pid) orelse return;
+    if (leaf.kind != .terminal) return;
+    const old_tid = leaf.terminal_id orelse return;
+    var old_idx: ?usize = null;
+    for (app.terminals.items, 0..) |t, i| {
+        if (t.id == old_tid) {
+            old_idx = i;
+            break;
+        }
+    }
+    const idx = old_idx orelse return;
+    const old_term = app.terminals.items[idx];
+    const api_ptr = ensureGhostty(app) orelse return;
+    const new_tid = app.next_term_id;
+    app.next_term_id += 1;
+    const new_tok = app.next_pty_token;
+    app.next_pty_token += 1;
+    const sess = app.gpa.create(TerminalSession) catch return;
+    sess.* = TerminalSession.init(new_tid, pid, new_tok, api_ptr, ui_layout.terminalGrid(app, leaf.bounds), old_term.profile, app.tree.root_path, ui_layout.currentAppearance(app).terminal) catch {
+        app.gpa.destroy(sess);
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Could not restart terminal", old_term.profile.label());
+        return;
+    };
+    clearTerminalPointerForPane(app, pid);
+    app.terminals.items[idx] = sess;
+    leaf.terminal_id = new_tid;
+    old_term.deinit(app.gpa);
+    app.gpa.destroy(old_term);
+    syncTerminalFocus(app);
+    platform.c.sweep_window_invalidate();
+}
+
+pub fn focusedTerminal(app: *const App) ?*TerminalSession {
+    if (app.sidebar_focused) return null;
+    const leaf = app.panes.focusedLeaf() orelse return null;
+    if (leaf.kind != .terminal) return null;
+    return app.findTerminal(leaf.terminal_id orelse return null);
+}
+
+pub fn copyFocusedTerminalSelection(app: *App) bool {
+    const term = focusedTerminal(app) orelse return false;
+    const txt = (term.copySelection(app.gpa) catch return false) orelse return false;
+    defer app.gpa.free(txt);
+    platform.writeClipboard(txt);
+    return true;
+}
+
+pub fn selectAllFocusedTerminal(app: *App) void {
+    const term = focusedTerminal(app) orelse return;
+    term.selectAll();
+    platform.c.sweep_window_invalidate();
+}
+
+pub fn clearFocusedTerminal(app: *App) void {
+    const term = focusedTerminal(app) orelse return;
+    term.clearTerminal();
+    platform.c.sweep_window_invalidate();
+}
+
+pub fn syncTerminalFocus(app: *App) void {
+    for (app.terminals.items) |term| {
+        const is_focused = !app.sidebar_focused and term.pane_id != null and term.pane_id.? == app.panes.focused_pane_id;
+        term.notifyFocus(is_focused);
+    }
+}
+
+pub const TerminalCellPos = struct {
+    col: u16,
+    row: u16,
+    local_x: f32,
+    local_y: f32,
+};
+
+pub fn terminalCellAt(app: *const App, pane: *const PaneSlot, term: *const TerminalSession, x: f32, y: f32, clamp_to_grid: bool) ?TerminalCellPos {
+    if (term.grid.cols == 0 or term.grid.rows == 0) return null;
+    const scale = app.dpi / 96.0;
+    const raw_local_x = x - pane.bounds.x;
+    const raw_local_y = y - pane.bounds.y;
+    const raw_col = @floor((raw_local_x - app_mod.terminal_pad_x) / @max(app.term_cell_w, 1.0));
+    const raw_row = @floor((raw_local_y - app_mod.terminal_pad_y) / @max(app.term_cell_h, 1.0));
+    if (!clamp_to_grid) {
+        if (raw_col < 0 or raw_row < 0 or raw_col >= @as(f32, @floatFromInt(term.grid.cols)) or raw_row >= @as(f32, @floatFromInt(term.grid.rows))) {
+            return null;
+        }
+    }
+    const max_col: f32 = @floatFromInt(term.grid.cols - 1);
+    const max_row: f32 = @floatFromInt(term.grid.rows - 1);
+    return .{
+        .col = @intFromFloat(std.math.clamp(raw_col, 0.0, max_col)),
+        .row = @intFromFloat(std.math.clamp(raw_row, 0.0, max_row)),
+        .local_x = raw_local_x * scale,
+        .local_y = raw_local_y * scale,
+    };
 }
 
 fn destroyTerminalById(app: *App, tid: u32) void {
@@ -208,6 +306,15 @@ fn clearTerminalPointerForPane(app: *App, pid: u32) void {
     }
     if (app.terminal_press) |p| {
         if (p.pane_id == pid) app.terminal_press = null;
+    }
+    if (app.terminal_hovered_pane == pid) app.terminal_hovered_pane = null;
+    if (app.selecting_terminal_pane == pid) app.selecting_terminal_pane = null;
+    if (app.terminal_mouse_captured_pane == pid) app.terminal_mouse_captured_pane = null;
+    if (app.terminal_link_hover) |lh| {
+        if (lh.pane_id == pid) app.terminal_link_hover = null;
+    }
+    if (app.terminal_link_press) |lp| {
+        if (lp.pane_id == pid) app.terminal_link_press = null;
     }
 }
 
@@ -297,7 +404,9 @@ pub fn hitTerminalButton(app: *const App, x: f32, y: f32) ?TerminalButtonHit {
 }
 
 pub fn terminalButtonAt(pane: *const PaneSlot, x: f32, y: f32) ?TerminalButtonHit {
-    if (pane.kind != .terminal or y >= pane.bounds.y + app_mod.terminal_header_h) return null;
+    if (pane.kind != .terminal) return null;
+    const pill = TerminalButton.pillBounds(pane.bounds) orelse return null;
+    if (!pill.contains(x, y)) return null;
     inline for (.{ TerminalButton.profiles, TerminalButton.kill, TerminalButton.close }) |button| {
         if (button.bounds(pane.bounds)) |r| {
             if (r.contains(x, y)) return .{ .pane_id = pane.id, .button = button };
@@ -312,6 +421,12 @@ pub fn setTerminalHover(app: *App, hit: ?TerminalButtonHit) void {
     platform.c.sweep_window_invalidate();
 }
 
+pub fn setTerminalPaneHover(app: *App, pane_id: ?u32) void {
+    if (app.terminal_hovered_pane == pane_id) return;
+    app.terminal_hovered_pane = pane_id;
+    platform.c.sweep_window_invalidate();
+}
+
 pub fn clearTerminalLinkHover(app: *App) void {
     if (app.terminal_link_hover == null) return;
     app.terminal_link_hover = null;
@@ -323,7 +438,7 @@ fn terminalLinkAt(app: *App, pane: *const PaneSlot, x: f32, y: f32) ?TerminalLin
     const term = app.findTerminal(pane.terminal_id orelse return null) orelse return null;
     if (term.starting or term.dirty) return null;
     const col = @floor((x - pane.bounds.x - app_mod.terminal_pad_x) / app.term_cell_w);
-    const row = @floor((y - pane.bounds.y - app_mod.terminal_header_h - app_mod.terminal_pad_y) / app.term_cell_h);
+    const row = @floor((y - pane.bounds.y - app_mod.terminal_pad_y) / app.term_cell_h);
     if (col < 0 or col >= @as(f32, @floatFromInt(term.snapshot_cols)) or
         row < 0 or row >= @as(f32, @floatFromInt(term.snapshot_rows))) return null;
     const index = @as(usize, @intFromFloat(row)) * term.snapshot_cols + @as(usize, @intFromFloat(col));

@@ -16,6 +16,7 @@ pub const Target = union(enum) {
     sidebar_v,
     editor_v: u32,
     editor_h: u32,
+    terminal_v: u32,
 
     pub fn eql(a: Target, b: Target) bool {
         return std.meta.eql(a, b);

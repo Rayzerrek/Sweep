@@ -3,6 +3,8 @@ const platform = @import("../../windows/platform.zig");
 const theme = @import("../../workspace/theme.zig");
 const settings_mod = @import("../../workspace/settings.zig");
 const pane_tree = @import("../../workspace/pane_tree.zig");
+const scrollbar_mod = @import("../scrollbar.zig");
+const ui_layout = @import("../ui/layout.zig");
 const app_mod = @import("../state.zig");
 
 const App = app_mod.App;
@@ -24,36 +26,30 @@ pub fn render(
     const pane_rad: f32 = if (m.pane_gap > 1) 6 else 0;
     platform.drawRoundedRect(b.x, b.y, b.width, b.height, pane_rad, 0, cp.pane_bg, 255);
 
-    const header_h = @min(app_mod.terminal_header_h, b.height);
-    platform.pushClip(b.x, b.y, b.width, header_h);
-    platform.drawRoundedRect(b.x, b.y, b.width, header_h + pane_rad, pane_rad, 0, cp.pane_header_bg, 255);
-    const label_w = b.width - 74;
-    if (label_w > 0) {
-        platform.drawTextUi(b.x + app_mod.terminal_pad_x, b.y + (header_h - 18) * 0.5, label_w, 18, term.profile.label(), 4, if (focused) cp.text_primary else cp.text_muted, 255);
-    }
-    inline for (.{ TerminalButton.profiles, TerminalButton.kill, TerminalButton.close }) |button| {
-        if (button.bounds(b)) |r| drawTerminalButton(app, pane.id, button, r, cp);
-    }
-    platform.popClip();
-    platform.drawLine(b.x, b.y + header_h - 0.5, b.x + b.width, b.y + header_h - 0.5, 1.0, false, cp.border, 120);
+    platform.pushClip(b.x, b.y, b.width, b.height);
+    defer platform.popClip();
 
     if (term.starting) {
         const width = b.width - app_mod.terminal_pad_x * 2;
-        if (width > 0 and b.height >= header_h + 18) {
-            platform.drawTextUi(b.x + app_mod.terminal_pad_x, b.y + header_h + app_mod.terminal_pad_y, width, 16, "Starting shell...", 4, cp.text_muted, 255);
+        if (width > 0 and b.height >= 24) {
+            platform.drawTextUi(b.x + app_mod.terminal_pad_x, b.y + app_mod.terminal_pad_y, width, 16, "Starting shell...", 4, cp.text_muted, 255);
         }
+        renderFloatingPill(app, pane, focused, cp);
         return;
     }
 
-    term.updateSnapshot(app.gpa) catch return;
+    term.updateSnapshot(app.gpa) catch {
+        renderFloatingPill(app, pane, focused, cp);
+        return;
+    };
 
+    const appearance = ui_layout.currentAppearance(app);
+    const sel_bg = appearance.terminal.selection_background;
     const gx = b.x + app_mod.terminal_pad_x;
-    const gy = b.y + header_h + app_mod.terminal_pad_y;
-    platform.pushClip(b.x, b.y + header_h, b.width, @max(b.height - header_h, 0));
-    defer platform.popClip();
+    const gy = b.y + app_mod.terminal_pad_y;
 
     const cols: usize = term.grid.cols;
-    if (term.cells.items.len >= cols * term.grid.rows) {
+    if (cols > 0 and term.cells.items.len >= cols * term.grid.rows) {
         // Pre-reserve once per paint so ASCII run batching never checks capacity per cell.
         app.line_buf.ensureTotalCapacity(app.gpa, cols) catch return;
         for (0..term.grid.rows) |r| {
@@ -74,6 +70,20 @@ pub fn render(
                 const bw = @as(f32, @floatFromInt(bg_end - bg_c)) * app.term_cell_w;
                 platform.drawRect(bx, ry, bw, app.term_cell_h, bg_col, 255);
                 bg_c = bg_end;
+            }
+
+            // Draw merged per-row selection highlight before text.
+            if (r < term.row_selections.items.len) {
+                const rsel = term.row_selections.items[r];
+                if (rsel.active and rsel.start_x < cols) {
+                    const sx: usize = rsel.start_x;
+                    const ex: usize = @min(@as(usize, rsel.end_x), cols - 1);
+                    if (ex >= sx) {
+                        const sel_x = gx + @as(f32, @floatFromInt(sx)) * app.term_cell_w;
+                        const sel_w = @as(f32, @floatFromInt(ex - sx + 1)) * app.term_cell_w;
+                        platform.drawRect(sel_x, ry, sel_w, app.term_cell_h, sel_bg, 185);
+                    }
+                }
             }
 
             // Batch contiguous same-style ASCII runs while preserving exact grid placement for wide/Unicode cells.
@@ -133,7 +143,7 @@ pub fn render(
     }
 
     if (app.terminal_link_hover) |hit| {
-        if (hit.pane_id == pane.id and hit.terminal_id == tid and hit.viewport_revision == term.viewport_revision) {
+        if (hit.pane_id == pane.id and hit.terminal_id == tid and hit.viewport_revision == term.viewport_revision and cols > 0) {
             const range = hit.link.cells;
             for (range.start / cols..(range.end - 1) / cols + 1) |row| {
                 const first = range.start -| (row * cols);
@@ -144,15 +154,76 @@ pub fn render(
         }
     }
 
-    if (focused and term.cursor.visible and app.cursor_visible) {
+    if (!term.exited and term.cursor.visible and cols > 0 and term.cursor.row < term.grid.rows and term.cursor.col < cols) {
         const cx = gx + @as(f32, @floatFromInt(term.cursor.col)) * app.term_cell_w;
         const cy = gy + @as(f32, @floatFromInt(term.cursor.row)) * app.term_cell_h;
-        if (term.cursor.style == 1) {
-            platform.drawRect(cx, cy, app.term_cell_w, app.term_cell_h, cp.accent, 140);
+        const idx = @as(usize, term.cursor.row) * cols + term.cursor.col;
+        const is_wide = idx < term.cells.items.len and term.cells.items[idx].wide == 1;
+        const cw = app.term_cell_w * (if (is_wide) @as(f32, 2.0) else 1.0);
+        const cur_col = appearance.terminal.cursor;
+        const pane_active = focused and !app.sidebar_focused;
+        if (pane_active) {
+            const blink_ok = !app.settings.cursor_blink or !term.cursor.blinking or app.cursor_visible;
+            if (blink_ok) {
+                switch (term.cursor.style) {
+                    1 => platform.drawRect(cx, cy, cw, app.term_cell_h, cur_col, 145),
+                    2 => platform.drawRect(cx, cy + app.term_cell_h - 2.0, cw, 2.0, cur_col, 255),
+                    3 => platform.drawRoundedRect(cx + 0.5, cy + 0.5, cw - 1.0, app.term_cell_h - 1.0, 1.0, 1.0, cur_col, 210),
+                    else => platform.drawRect(cx, cy + 1.0, 2.0, app.term_cell_h - 2.0, cur_col, 255),
+                }
+            }
         } else {
-            platform.drawRect(cx, cy + 1, 2.0, app.term_cell_h - 2, cp.accent, 255);
+            platform.drawRoundedRect(cx + 0.5, cy + 0.5, cw - 1.0, app.term_cell_h - 1.0, 1.0, 1.0, cur_col, 110);
         }
     }
+
+    if (term.scrollbar.total > term.scrollbar.len) {
+        const target = scrollbar_mod.Target{ .terminal_v = pane.id };
+        const hover_t = app.scrollbars.hoverFor(target);
+        const sb_metrics = ui_layout.terminalVMetrics(app, pane, term, hover_t);
+        scrollbar_mod.render(sb_metrics, .vertical, cp, hover_t, app.scrollbars.isDragging(target), app.scrollbars.activity_t);
+    }
+
+    if (term.exited) {
+        renderExitedPill(b, term.exit_code, cp);
+    }
+    renderFloatingPill(app, pane, focused, cp);
+}
+
+fn renderFloatingPill(app: *const App, pane: *const PaneSlot, focused: bool, cp: theme.ChromePalette) void {
+    const pill = TerminalButton.pillBounds(pane.bounds) orelse return;
+    const pane_hovered = app.terminal_hovered_pane == pane.id;
+    const btn_hovered = if (app.terminal_hover) |h| h.pane_id == pane.id else false;
+    const btn_pressed = if (app.terminal_press) |p| p.pane_id == pane.id else false;
+    const elevated = pane_hovered or btn_hovered or btn_pressed or (focused and !app.sidebar_focused);
+
+    const bg = theme.mix(cp.pane_bg, cp.text_primary, if (elevated) 0.075 else 0.04);
+    const bg_alpha: u8 = if (pane_hovered or btn_hovered or btn_pressed) 242 else if (elevated) 205 else 145;
+    const border_alpha: u8 = if (pane_hovered or btn_hovered or btn_pressed) 155 else if (elevated) 105 else 55;
+    platform.drawRoundedRect(pill.x, pill.y, pill.width, pill.height, 6.0, 0, bg, bg_alpha);
+    platform.drawRoundedRect(pill.x + 0.5, pill.y + 0.5, pill.width - 1.0, pill.height - 1.0, 5.5, 1.0, cp.border, border_alpha);
+
+    inline for (.{ TerminalButton.profiles, TerminalButton.kill, TerminalButton.close }) |button| {
+        if (button.bounds(pane.bounds)) |r| drawTerminalButton(app, pane.id, button, r, cp, elevated);
+    }
+}
+
+fn renderExitedPill(bounds: Rect, exit_code: u32, cp: theme.ChromePalette) void {
+    if (bounds.width < 180 or bounds.height < 64) return;
+    var msg_buf: [64]u8 = undefined;
+    const msg = if (exit_code == 0)
+        "Exited \u{00B7} Enter to restart"
+    else
+        std.fmt.bufPrint(&msg_buf, "Exited ({d}) \u{00B7} Enter to restart", .{exit_code}) catch "Exited \u{00B7} Enter to restart";
+    const text_w = platform.measureTextUi(msg, 4);
+    const w = @min(bounds.width - 16.0, text_w + 18.0);
+    const h: f32 = 22.0;
+    const x = bounds.x + bounds.width - w - 8.0;
+    const y = bounds.y + bounds.height - h - 8.0;
+    const bg = theme.mix(cp.pane_bg, cp.text_primary, 0.07);
+    platform.drawRoundedRect(x, y, w, h, 5.0, 0, bg, 235);
+    platform.drawRoundedRect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 4.5, 1.0, cp.border, 150);
+    platform.drawTextUi(x + 9.0, y + 3.0, w - 18.0, 16.0, msg, 4, cp.text_muted, 245);
 }
 
 inline fn sameRunStyle(a: anytype, b: anytype) bool {
@@ -160,29 +231,30 @@ inline fn sameRunStyle(a: anytype, b: anytype) bool {
         a.underline == b.underline and a.hyperlink == b.hyperlink;
 }
 
-fn drawTerminalButton(app: *const App, pane_id: u32, button: TerminalButton, r: Rect, cp: theme.ChromePalette) void {
+fn drawTerminalButton(app: *const App, pane_id: u32, button: TerminalButton, r: Rect, cp: theme.ChromePalette, elevated: bool) void {
     const hit = TerminalButtonHit{ .pane_id = pane_id, .button = button };
     const hovered = std.meta.eql(app.terminal_hover, @as(?TerminalButtonHit, hit));
     const pressed = std.meta.eql(app.terminal_press, @as(?TerminalButtonHit, hit));
     if (hovered) {
-        platform.drawRoundedRect(r.x, r.y, r.width, r.height, 3, 0, cp.text_primary, if (pressed) 43 else 24);
+        platform.drawRoundedRect(r.x, r.y, r.width, r.height, 4.0, 0, cp.text_primary, if (pressed) 46 else 26);
     }
     const cx = r.x + r.width * 0.5;
     const cy = r.y + r.height * 0.5;
     const color = if (hovered) cp.text_primary else cp.text_muted;
+    const alpha: u8 = if (hovered or pressed) 255 else if (elevated) 220 else 160;
     switch (button) {
         .profiles => {
-            platform.drawLine(cx - 3, cy - 1.5, cx, cy + 1.5, 1.2, true, color, 255);
-            platform.drawLine(cx, cy + 1.5, cx + 3, cy - 1.5, 1.2, true, color, 255);
+            platform.drawLine(cx - 3, cy - 1.5, cx, cy + 1.5, 1.2, true, color, alpha);
+            platform.drawLine(cx, cy + 1.5, cx + 3, cy - 1.5, 1.2, true, color, alpha);
         },
         .kill => {
-            platform.drawLine(cx - 4.0, cy - 2.5, cx + 4.0, cy - 2.5, 1.1, true, color, 255);
-            platform.drawRoundedRect(cx - 3.0, cy - 1.5, 6.0, 6.0, 1.2, 1.1, color, 255);
-            platform.drawLine(cx - 1.2, cy - 4.0, cx + 1.2, cy - 4.0, 1.1, true, color, 255);
+            platform.drawLine(cx - 4.0, cy - 2.5, cx + 4.0, cy - 2.5, 1.1, true, color, alpha);
+            platform.drawRoundedRect(cx - 3.0, cy - 1.5, 6.0, 6.0, 1.2, 1.1, color, alpha);
+            platform.drawLine(cx - 1.2, cy - 4.0, cx + 1.2, cy - 4.0, 1.1, true, color, alpha);
         },
         .close => {
-            platform.drawLine(cx - 3, cy - 3, cx + 3, cy + 3, 1.2, true, color, 255);
-            platform.drawLine(cx - 3, cy + 3, cx + 3, cy - 3, 1.2, true, color, 255);
+            platform.drawLine(cx - 3, cy - 3, cx + 3, cy + 3, 1.2, true, color, alpha);
+            platform.drawLine(cx - 3, cy + 3, cx + 3, cy - 3, 1.2, true, color, alpha);
         },
     }
 }

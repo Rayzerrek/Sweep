@@ -1,6 +1,7 @@
 const std = @import("std");
 const platform = @import("../../windows/platform.zig");
 const doc_mod = @import("../../editor/document.zig");
+const ghostty_api = @import("../../terminal/ghostty_api.zig");
 const pane_tree = @import("../../workspace/pane_tree.zig");
 const scrollbar_mod = @import("../scrollbar.zig");
 const tab_bar_mod = @import("../tab_bar.zig");
@@ -72,7 +73,41 @@ pub fn onScroll(ctx: ?*anyopaque, delta_y: i32, delta_x: i32, x: f32, y: f32, mo
             if (leaf.kind == .terminal) {
                 if (leaf.terminal_id) |tid| {
                     if (app.findTerminal(tid)) |term| {
-                        if (term.scrollWheel(delta_y)) platform.c.sweep_window_invalidate();
+                        const shift = (mods & platform.c.SWEEP_MOD_SHIFT) != 0;
+                        if (!term.starting and term.isMouseTracking() and !shift) {
+                            if (lifecycle_terminal.terminalCellAt(app, leaf, term, x, y, true)) |pos| {
+                                const w: u32 = @intFromFloat(@max(1.0, leaf.bounds.width * (app.dpi / 96.0)));
+                                const h: u32 = @intFromFloat(@max(1.0, leaf.bounds.height * (app.dpi / 96.0)));
+                                const px: u32 = @intFromFloat(@max(0.0, app_mod.terminal_pad_x * (app.dpi / 96.0)));
+                                const py: u32 = @intFromFloat(@max(0.0, app_mod.terminal_pad_y * (app.dpi / 96.0)));
+                                if (delta_y != 0) {
+                                    const btn: ghostty_api.c.GhosttyMouseButton = if (delta_y > 0) ghostty_api.c.GHOSTTY_MOUSE_BUTTON_FOUR else ghostty_api.c.GHOSTTY_MOUSE_BUTTON_FIVE;
+                                    const steps: usize = @intCast(@min(@as(i32, 5), @max(@as(i32, 1), @divTrunc(@as(i32, @intCast(@abs(delta_y))), 120))));
+                                    for (0..steps) |_| {
+                                        _ = term.sendMouseEvent(ghostty_api.c.GHOSTTY_MOUSE_ACTION_PRESS, btn, mods, false, pos.local_x, pos.local_y, w, h, px, py);
+                                    }
+                                }
+                                if (delta_x != 0) {
+                                    const btn: ghostty_api.c.GhosttyMouseButton = if (delta_x > 0) ghostty_api.c.GHOSTTY_MOUSE_BUTTON_SEVEN else ghostty_api.c.GHOSTTY_MOUSE_BUTTON_SIX;
+                                    _ = term.sendMouseEvent(ghostty_api.c.GHOSTTY_MOUSE_ACTION_PRESS, btn, mods, false, pos.local_x, pos.local_y, w, h, px, py);
+                                }
+                            }
+                            return;
+                        }
+                        if (term.isAlternateScreen()) {
+                            const rows = term.wheel_rows.consume(delta_y);
+                            if (rows != 0) {
+                                const seq = if (rows < 0) "\x1b[A" else "\x1b[B";
+                                const n: usize = @intCast(@min(@abs(rows), 16));
+                                for (0..n) |_| term.sendBytes(seq);
+                            }
+                            return;
+                        }
+                        if (term.scrollWheel(delta_y)) {
+                            app.scrollbars.notifyScroll(now);
+                            platform.c.sweep_window_request_animation_frame();
+                            platform.c.sweep_window_invalidate();
+                        }
                     }
                 }
                 return;
@@ -204,9 +239,14 @@ fn finishMiddleTabClick(app: *App, x: f32, y: f32) void {
 }
 
 pub fn clearPointerPress(app: *App) void {
-    app.dragging_divider_id = null;
+    if (app.dragging_divider_id != null) {
+        app.dragging_divider_id = null;
+        ui_layout.resizeTerminalPanes(app);
+    }
     app.dragging_sidebar_edge = false;
     app.selecting_editor = false;
+    app.selecting_terminal_pane = null;
+    app.terminal_mouse_captured_pane = null;
     app.pressed_sidebar_btn = null;
     app.middle_pressed_tab_doc = null;
     app.terminal_link_press = null;
@@ -233,6 +273,7 @@ pub fn onCancelInput(ctx: ?*anyopaque) callconv(.c) void {
     clearPointerPress(app);
     app.context_menu.close();
     lifecycle_terminal.setTerminalHover(app, null);
+    lifecycle_terminal.setTerminalPaneHover(app, null);
     lifecycle_terminal.clearTerminalLinkHover(app);
     ui_layout.dismissTabPath(app);
     if (app.tab_bar.setHover(.none)) platform.c.sweep_window_invalidate();
@@ -255,7 +296,7 @@ pub fn openFocusedContextMenu(app: *App) void {
     }
     const leaf = app.panes.focusedLeaf() orelse return;
     if (leaf.kind == .terminal) {
-        ui_menus.openTerminalContextMenu(app, leaf.bounds.x + app_mod.terminal_pad_x, leaf.bounds.y + app_mod.terminal_header_h);
+        ui_menus.openTerminalContextMenu(app, leaf.bounds.x + app_mod.terminal_pad_x, leaf.bounds.y + app_mod.terminal_pad_y);
         return;
     }
     const doc = ui_layout.docForLeaf(app, leaf) orelse return;
@@ -376,7 +417,64 @@ fn handleCompletionMouseButton(app: *App, down: bool, x: f32, y: f32) bool {
     return false;
 }
 
-fn handleLeftRelease(app: *App, x: f32, y: f32) void {
+fn terminalMouseButton(btn: u32) ghostty_api.c.GhosttyMouseButton {
+    return switch (btn) {
+        0 => ghostty_api.c.GHOSTTY_MOUSE_BUTTON_LEFT,
+        1 => ghostty_api.c.GHOSTTY_MOUSE_BUTTON_RIGHT,
+        2 => ghostty_api.c.GHOSTTY_MOUSE_BUTTON_MIDDLE,
+        else => ghostty_api.c.GHOSTTY_MOUSE_BUTTON_UNKNOWN,
+    };
+}
+
+fn forwardTerminalMouseButton(app: *App, leaf: *const PaneSlot, btn: u32, action: ghostty_api.c.GhosttyMouseAction, x: f32, y: f32, mods: u32) bool {
+    if (leaf.kind != .terminal) return false;
+    const term = app.findTerminal(leaf.terminal_id orelse return false) orelse return false;
+    if (term.starting or !term.isMouseTracking()) return false;
+    const pos = lifecycle_terminal.terminalCellAt(app, leaf, term, x, y, true) orelse return false;
+    const w: u32 = @intFromFloat(@max(1.0, leaf.bounds.width * (app.dpi / 96.0)));
+    const h: u32 = @intFromFloat(@max(1.0, leaf.bounds.height * (app.dpi / 96.0)));
+    const px: u32 = @intFromFloat(@max(0.0, app_mod.terminal_pad_x * (app.dpi / 96.0)));
+    const py: u32 = @intFromFloat(@max(0.0, app_mod.terminal_pad_y * (app.dpi / 96.0)));
+    return term.sendMouseEvent(action, terminalMouseButton(btn), mods, action == ghostty_api.c.GHOSTTY_MOUSE_ACTION_PRESS, pos.local_x, pos.local_y, w, h, px, py);
+}
+
+fn handleLeftRelease(app: *App, x: f32, y: f32, mods: u32) void {
+    if (app.terminal_mouse_captured_pane) |pid| {
+        if (app.panes.findLeaf(pid)) |leaf| {
+            _ = forwardTerminalMouseButton(app, leaf, app.terminal_mouse_button, ghostty_api.c.GHOSTTY_MOUSE_ACTION_RELEASE, x, y, mods);
+        }
+        clearPointerPress(app);
+        return;
+    }
+    if (app.selecting_terminal_pane) |pid| {
+        var did_drag = false;
+        if (app.panes.findLeaf(pid)) |leaf| {
+            if (leaf.kind == .terminal) {
+                if (app.findTerminal(leaf.terminal_id orelse 0)) |term| {
+                    const cell_opt = lifecycle_terminal.terminalCellAt(app, leaf, term, x, y, false);
+                    did_drag = term.endSelectionGesture(
+                        if (cell_opt) |c| c.col else null,
+                        if (cell_opt) |c| c.row else null,
+                    );
+                }
+            }
+        }
+        const pressed_link = app.terminal_link_press;
+        clearPointerPress(app);
+        if (!did_drag) {
+            if (pressed_link) |pressed| {
+                const pane = if (app.panes.hitTestPane(x, y)) |id| app.panes.findLeaf(id) else null;
+                const over = lifecycle_terminal.updateTerminalLinkHover(app, pane, x, y);
+                if (std.meta.eql(over, @as(?TerminalLinkHit, pressed))) {
+                    if (!platform.c.sweep_open_web_url(&app.terminal_link_uri, pressed.link.uri_len)) {
+                        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Could not open link", "Check your default browser.");
+                    }
+                }
+            }
+        }
+        platform.c.sweep_window_invalidate();
+        return;
+    }
     if (app.terminal_link_press) |pressed| {
         clearPointerPress(app);
         const pane = if (app.panes.hitTestPane(x, y)) |id| app.panes.findLeaf(id) else null;
@@ -440,7 +538,7 @@ fn seedSidebarSelectionFromActive(app: *App) void {
     app.sidebar_selection.clear();
 }
 
-fn handleSidebarMouseDown(app: *App, x: f32, y: f32, mods: u32) void {
+fn handleSidebarMouseDown(app: *App, clicks: u32, x: f32, y: f32, mods: u32) void {
     if (hitSidebarAction(app, x, y)) |hit| {
         app.pressed_sidebar_btn = hit;
         platform.c.sweep_window_invalidate();
@@ -492,6 +590,11 @@ fn handleSidebarMouseDown(app: *App, x: f32, y: f32, mods: u32) void {
         platform.c.sweep_window_invalidate();
     } else {
         lifecycle_workspace.openFile(app, node.full_path) catch {};
+        if (clicks < 2) {
+            app.sidebar_focused = true;
+            lifecycle_terminal.syncTerminalFocus(app);
+            platform.c.sweep_window_invalidate();
+        }
     }
 }
 
@@ -532,10 +635,40 @@ pub fn onMouseButton(ctx: ?*anyopaque, btn: u32, down: bool, clicks: u32, x: f32
     }
     const m = app.settings.metrics();
 
+    const shift_mod = (mods & platform.c.SWEEP_MOD_SHIFT) != 0;
     if (btn == 1) {
-        if (!down and !app.context_menu.contains(x, y)) {
-            app.context_menu.close();
-            openPointerContextMenu(app, x, y);
+        if (down) {
+            if (!shift_mod) {
+                if (app.panes.hitTestPane(x, y)) |pid| {
+                    if (app.panes.findLeaf(pid)) |leaf| {
+                        if (leaf.kind == .terminal and lifecycle_terminal.terminalButtonAt(leaf, x, y) == null) {
+                            app.sidebar_focused = false;
+                            app.panes.focused_pane_id = pid;
+                            lifecycle_terminal.syncTerminalFocus(app);
+                            if (forwardTerminalMouseButton(app, leaf, 1, ghostty_api.c.GHOSTTY_MOUSE_ACTION_PRESS, x, y, mods)) {
+                                app.terminal_mouse_captured_pane = pid;
+                                app.terminal_mouse_button = 1;
+                                platform.c.sweep_window_invalidate();
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if (app.terminal_mouse_captured_pane) |pid| {
+                if (app.terminal_mouse_button == 1) {
+                    if (app.panes.findLeaf(pid)) |leaf| {
+                        _ = forwardTerminalMouseButton(app, leaf, 1, ghostty_api.c.GHOSTTY_MOUSE_ACTION_RELEASE, x, y, mods);
+                    }
+                    app.terminal_mouse_captured_pane = null;
+                    return;
+                }
+            }
+            if (!app.context_menu.contains(x, y)) {
+                app.context_menu.close();
+                openPointerContextMenu(app, x, y);
+            }
         }
         return;
     }
@@ -552,17 +685,49 @@ pub fn onMouseButton(ctx: ?*anyopaque, btn: u32, down: bool, clicks: u32, x: f32
         return;
     }
     if (!down) {
-        if (btn == 0) handleLeftRelease(app, x, y) else if (btn == 2) finishMiddleTabClick(app, x, y);
+        if (btn == 0) {
+            handleLeftRelease(app, x, y, mods);
+        } else if (btn == 2) {
+            if (app.terminal_mouse_captured_pane) |pid| {
+                if (app.terminal_mouse_button == 2) {
+                    if (app.panes.findLeaf(pid)) |leaf| {
+                        _ = forwardTerminalMouseButton(app, leaf, 2, ghostty_api.c.GHOSTTY_MOUSE_ACTION_RELEASE, x, y, mods);
+                    }
+                    app.terminal_mouse_captured_pane = null;
+                    return;
+                }
+            }
+            finishMiddleTabClick(app, x, y);
+        }
         return;
     }
 
-    // Middle-click tab closes on release
-    if (btn == 2 and y < m.titlebar_height) {
-        ui_sidebar.cancelSidebarInline(app);
-        ui_layout.updateTabLayout(app);
-        switch (app.tab_bar.hitTest(x, y)) {
-            .tab, .close => |idx| app.middle_pressed_tab_doc = app.docs.items[idx].id,
-            else => app.middle_pressed_tab_doc = null,
+    // Middle-click tab closes on release, or pastes/forwards in terminal panes
+    if (btn == 2) {
+        if (y < m.titlebar_height) {
+            ui_sidebar.cancelSidebarInline(app);
+            ui_layout.updateTabLayout(app);
+            switch (app.tab_bar.hitTest(x, y)) {
+                .tab, .close => |idx| app.middle_pressed_tab_doc = app.docs.items[idx].id,
+                else => app.middle_pressed_tab_doc = null,
+            }
+            return;
+        }
+        if (app.panes.hitTestPane(x, y)) |pid| {
+            if (app.panes.findLeaf(pid)) |leaf| {
+                if (leaf.kind == .terminal) {
+                    app.sidebar_focused = false;
+                    app.panes.focused_pane_id = pid;
+                    lifecycle_terminal.syncTerminalFocus(app);
+                    if (!shift_mod and forwardTerminalMouseButton(app, leaf, 2, ghostty_api.c.GHOSTTY_MOUSE_ACTION_PRESS, x, y, mods)) {
+                        app.terminal_mouse_captured_pane = pid;
+                        app.terminal_mouse_button = 2;
+                    } else {
+                        platform.c.sweep_window_paste_clipboard();
+                    }
+                    platform.c.sweep_window_invalidate();
+                }
+            }
         }
         return;
     }
@@ -603,7 +768,16 @@ pub fn onMouseButton(ctx: ?*anyopaque, btn: u32, down: bool, clicks: u32, x: f32
         return;
     }
 
-    // Scrollbar thumb / track hit-testing (before sidebar rows or editor selection)
+    // Scrollbar thumb / track hit-testing (before sidebar rows or editor selection),
+    // after terminal floating action pill so pill buttons always win.
+    if (lifecycle_terminal.hitTerminalButton(app, x, y)) |hit| {
+        app.sidebar_focused = false;
+        lifecycle_terminal.syncTerminalFocus(app);
+        app.terminal_press = hit;
+        app.terminal_hover = hit;
+        platform.c.sweep_window_invalidate();
+        return;
+    }
     if (ui_layout.scrollbarHitAt(app, x, y)) |sb| {
         ui_layout.beginScrollbarInteraction(app, sb);
         return;
@@ -616,19 +790,14 @@ pub fn onMouseButton(ctx: ?*anyopaque, btn: u32, down: bool, clicks: u32, x: f32
         return;
     }
     if (sb_w > 10.0 and ui_layout.sidebarRect(app).contains(x, y)) {
-        handleSidebarMouseDown(app, x, y, mods);
+        handleSidebarMouseDown(app, clicks, x, y, mods);
         return;
     }
 
     app.sidebar_focused = false;
+    lifecycle_terminal.syncTerminalFocus(app);
     app.editor_chord_deadline = null;
     app.column_selection = null;
-    if (lifecycle_terminal.hitTerminalButton(app, x, y)) |hit| {
-        app.terminal_press = hit;
-        app.terminal_hover = hit;
-        platform.c.sweep_window_invalidate();
-        return;
-    }
 
     if (app.panes.hitTestDivider(x, y, 4.0)) |bid| {
         app.dragging_divider_id = bid;
@@ -637,10 +806,36 @@ pub fn onMouseButton(ctx: ?*anyopaque, btn: u32, down: bool, clicks: u32, x: f32
 
     if (app.panes.hitTestPane(x, y)) |pid| {
         app.panes.focused_pane_id = pid;
+        lifecycle_terminal.syncTerminalFocus(app);
         lifecycle_startup.scheduleSession(app);
         const leaf = app.panes.findLeaf(pid) orelse return;
-        if (leaf.kind == .terminal and clicks == 1) {
-            app.terminal_link_press = lifecycle_terminal.updateTerminalLinkHover(app, leaf, x, y);
+        if (leaf.kind == .terminal) {
+            if (leaf.terminal_id) |tid| {
+                if (app.findTerminal(tid)) |term| {
+                    if (!term.starting) {
+                        if (!shift_mod and term.isMouseTracking()) {
+                            if (forwardTerminalMouseButton(app, leaf, 0, ghostty_api.c.GHOSTTY_MOUSE_ACTION_PRESS, x, y, mods)) {
+                                app.terminal_mouse_captured_pane = pid;
+                                app.terminal_mouse_button = 0;
+                            }
+                        } else {
+                            if (clicks == 1) {
+                                app.terminal_link_press = lifecycle_terminal.updateTerminalLinkHover(app, leaf, x, y);
+                            } else {
+                                app.terminal_link_press = null;
+                            }
+                            if (lifecycle_terminal.terminalCellAt(app, leaf, term, x, y, true)) |pos| {
+                                const time_ns: u64 = @intFromFloat(@max(0.0, platform.timeMs() * 1_000_000.0));
+                                term.beginSelectionGesture(pos.col, pos.row, pos.local_x, pos.local_y, time_ns, shift_mod);
+                                app.selecting_terminal_pane = pid;
+                                app.terminal_drag_x = x;
+                                app.terminal_drag_y = y;
+                                app.terminal_drag_alt = (mods & platform.c.SWEEP_MOD_ALT) != 0;
+                            }
+                        }
+                    }
+                }
+            }
         } else if (leaf.kind == .editor) {
             handleEditorMouseDown(app, leaf, clicks, x, y, mods);
         }
@@ -648,7 +843,7 @@ pub fn onMouseButton(ctx: ?*anyopaque, btn: u32, down: bool, clicks: u32, x: f32
     }
 }
 
-fn handleActiveDrag(app: *App, x: f32, y: f32) ?u32 {
+fn handleActiveDrag(app: *App, x: f32, y: f32, mods: u32) ?u32 {
     if (app.scrollbars.dragging != .none) {
         if (ui_layout.scrollInfoFor(app, app.scrollbars.dragging)) |info| {
             const pos = if (info.o == .vertical) y else x;
@@ -684,10 +879,47 @@ fn handleActiveDrag(app: *App, x: f32, y: f32) ?u32 {
                 .vertical => branch.kind.branch.ratio = std.math.clamp((y - wr.y) / @max(wr.height, 1.0), 0.15, 0.85),
             }
             lifecycle_startup.scheduleSession(app);
-            ui_layout.layoutWorkspace(app);
+            ui_layout.layoutWorkspaceImpl(app, false);
             platform.c.sweep_window_invalidate();
             return if (branch.kind.branch.axis == .horizontal) platform.c.SWEEP_CURSOR_SIZE_WE else platform.c.SWEEP_CURSOR_SIZE_NS;
         }
+    }
+    if (app.terminal_mouse_captured_pane) |pid| {
+        if (app.panes.findLeaf(pid)) |leaf| {
+            if (leaf.kind == .terminal) {
+                if (app.findTerminal(leaf.terminal_id orelse 0)) |term| {
+                    if (lifecycle_terminal.terminalCellAt(app, leaf, term, x, y, true)) |pos| {
+                        const w: u32 = @intFromFloat(@max(1.0, leaf.bounds.width * (app.dpi / 96.0)));
+                        const h: u32 = @intFromFloat(@max(1.0, leaf.bounds.height * (app.dpi / 96.0)));
+                        const px: u32 = @intFromFloat(@max(0.0, app_mod.terminal_pad_x * (app.dpi / 96.0)));
+                        const py: u32 = @intFromFloat(@max(0.0, app_mod.terminal_pad_y * (app.dpi / 96.0)));
+                        _ = term.sendMouseEvent(ghostty_api.c.GHOSTTY_MOUSE_ACTION_MOTION, terminalMouseButton(app.terminal_mouse_button), mods, true, pos.local_x, pos.local_y, w, h, px, py);
+                    }
+                }
+            }
+        }
+        return platform.c.SWEEP_CURSOR_ARROW;
+    }
+    if (app.selecting_terminal_pane) |pid| {
+        if (app.panes.findLeaf(pid)) |leaf| {
+            if (leaf.kind == .terminal) {
+                if (app.findTerminal(leaf.terminal_id orelse 0)) |term| {
+                    app.terminal_drag_x = x;
+                    app.terminal_drag_y = y;
+                    app.terminal_drag_alt = (mods & platform.c.SWEEP_MOD_ALT) != 0;
+                    if (lifecycle_terminal.terminalCellAt(app, leaf, term, x, y, true)) |pos| {
+                        const screen_h: u32 = @intFromFloat(@max(1.0, leaf.bounds.height * (app.dpi / 96.0)));
+                        const pad_left: u32 = @intFromFloat(@max(0.0, app_mod.terminal_pad_x * (app.dpi / 96.0)));
+                        term.dragSelectionGesture(pos.col, pos.row, pos.local_x, pos.local_y, app.terminal_drag_alt, screen_h, pad_left);
+                        if (term.autoscrollDirection() != ghostty_api.c.GHOSTTY_SELECTION_GESTURE_AUTOSCROLL_NONE) {
+                            platform.c.sweep_window_request_animation_frame();
+                        }
+                        platform.c.sweep_window_invalidate();
+                    }
+                }
+            }
+        }
+        return platform.c.SWEEP_CURSOR_IBEAM;
     }
     if (app.selecting_editor) {
         if (app.panes.focusedLeaf()) |leaf| {
@@ -804,20 +1036,23 @@ pub fn onMouseMove(ctx: ?*anyopaque, x: f32, y: f32, mods: u32) callconv(.c) u32
     }
     if (app.context_menu.handleMouseMove(x, y)) {
         lifecycle_terminal.setTerminalHover(app, null);
+        lifecycle_terminal.setTerminalPaneHover(app, null);
         lifecycle_terminal.clearTerminalLinkHover(app);
         return platform.c.SWEEP_CURSOR_ARROW;
     }
-    if (handleActiveDrag(app, x, y)) |cursor| return cursor;
+    if (handleActiveDrag(app, x, y, mods)) |cursor| return cursor;
 
     const m = app.settings.metrics();
     const sb_w = ui_layout.effectiveSidebarWidth(app);
     const sb_target = updateChromeHover(app, x, y, sb_w);
 
     const pane = if (app.panes.hitTestPane(x, y)) |id| app.panes.findLeaf(id) else null;
+    lifecycle_terminal.setTerminalPaneHover(app, if (pane) |leaf| (if (leaf.kind == .terminal) leaf.id else null) else null);
+    const in_term_pill = if (pane) |leaf| (leaf.kind == .terminal and if (app_mod.TerminalButton.pillBounds(leaf.bounds)) |p| p.contains(x, y) else false) else false;
     const terminal_hit = if (pane) |leaf| lifecycle_terminal.terminalButtonAt(leaf, x, y) else null;
     lifecycle_terminal.setTerminalHover(app, terminal_hit);
-    const over_link = lifecycle_terminal.updateTerminalLinkHover(app, if (terminal_hit == null and app.terminal_press == null) pane else null, x, y);
-    if (terminal_hit != null or app.terminal_press != null) return platform.c.SWEEP_CURSOR_ARROW;
+    const over_link = lifecycle_terminal.updateTerminalLinkHover(app, if (!in_term_pill and app.terminal_press == null) pane else null, x, y);
+    if (in_term_pill or terminal_hit != null or app.terminal_press != null) return platform.c.SWEEP_CURSOR_ARROW;
 
     if (sb_target != .none) return platform.c.SWEEP_CURSOR_ARROW;
 
@@ -832,6 +1067,23 @@ pub fn onMouseMove(ctx: ?*anyopaque, x: f32, y: f32, mods: u32) callconv(.c) u32
     if (over_link != null) return platform.c.SWEEP_CURSOR_HAND;
 
     if (pane) |leaf| {
+        if (leaf.kind == .terminal) {
+            if (leaf.terminal_id) |tid| {
+                if (app.findTerminal(tid)) |term| {
+                    if (!term.starting and term.isMouseTracking() and (mods & platform.c.SWEEP_MOD_SHIFT) == 0) {
+                        if (lifecycle_terminal.terminalCellAt(app, leaf, term, x, y, true)) |pos| {
+                            const w: u32 = @intFromFloat(@max(1.0, leaf.bounds.width * (app.dpi / 96.0)));
+                            const h: u32 = @intFromFloat(@max(1.0, leaf.bounds.height * (app.dpi / 96.0)));
+                            const px: u32 = @intFromFloat(@max(0.0, app_mod.terminal_pad_x * (app.dpi / 96.0)));
+                            const py: u32 = @intFromFloat(@max(0.0, app_mod.terminal_pad_y * (app.dpi / 96.0)));
+                            _ = term.sendMouseEvent(ghostty_api.c.GHOSTTY_MOUSE_ACTION_MOTION, null, mods, false, pos.local_x, pos.local_y, w, h, px, py);
+                        }
+                        return platform.c.SWEEP_CURSOR_ARROW;
+                    }
+                }
+            }
+            return platform.c.SWEEP_CURSOR_IBEAM;
+        }
         if (leaf.kind == .editor and y >= leaf.bounds.y + ui_layout.editorHeaderHeight(app)) {
             return updateEditorHover(app, leaf, x, y, mods);
         }
