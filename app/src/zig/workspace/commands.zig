@@ -66,6 +66,7 @@ pub const CommandId = enum(u32) {
     navigate_forward = 71,
     tool_status = 90,
     find_in_files = 91,
+    emmet_expand = 92,
 };
 
 pub const CommandDef = struct {
@@ -140,6 +141,7 @@ pub const catalog = [_]CommandDef{
     .{ .id = .workspace_trust_status, .label = "Workspace: Show Trust Status", .shortcut = "" },
     .{ .id = .tool_status, .label = "Tools: Show Status", .shortcut = "" },
     .{ .id = .toggle_line_ending, .label = "File: Toggle Line Endings (LF / CRLF)", .shortcut = "" },
+    .{ .id = .emmet_expand, .label = "Emmet: Expand Abbreviation", .shortcut = "Ctrl+E" },
 };
 
 test "project search is discoverable in the command palette" {

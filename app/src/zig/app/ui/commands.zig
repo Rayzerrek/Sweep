@@ -133,6 +133,14 @@ pub fn executeCommand(app: *App, cmd: CommandId) void {
             ui_layout.revealEditorSelection(app, d);
         },
         .format_document => if (doc_opt) |d| lifecycle_save.formatDocument(app, d),
+        .emmet_expand => if (doc_opt) |d| {
+            ui_lsp.dismissCompletion(app);
+            if (d.expandEmmet(app.gpa, now) catch false) {
+                ui_lsp.markDocChanged(app, d);
+                ui_layout.updateWindowTitle(app);
+                ui_layout.revealEditorSelection(app, d);
+            }
+        },
         .delete_line => if (doc_opt) |d| {
             d.deleteLines(app.gpa, now) catch {};
             ui_lsp.markDocChanged(app, d);
