@@ -177,6 +177,20 @@ pub fn tokenize(
     return state.encode();
 }
 
+pub const Region = enum { markup, tag, script, style, comment, expression };
+
+pub fn regionFromState(state: LexState) Region {
+    const s = SvelteState.decode(state);
+    if (s.braces != 0) return .expression;
+    return switch (s.mode) {
+        .markup => .markup,
+        .tag, .script_tag, .style_tag => .tag,
+        .script => .script,
+        .style => .style,
+        .comment => .comment,
+    };
+}
+
 fn isNameChar(ch: u8) bool {
     return keywords.isIdentChar(ch) or ch == '-' or ch == ':' or ch == '.' or ch == '$';
 }
