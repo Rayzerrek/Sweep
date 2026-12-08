@@ -408,6 +408,37 @@ pub const Manager = struct {
         self.hide();
     }
 
+    pub fn setLocalCompletions(
+        self: *Manager,
+        gpa: Allocator,
+        doc: *const Document,
+        caret: usize,
+        items_arena: std.heap.ArenaAllocator,
+        local_items: []const Item,
+    ) void {
+        self.clear(gpa);
+        if (local_items.len == 0) {
+            var arena = items_arena;
+            arena.deinit();
+            return;
+        }
+        self.items.ensureTotalCapacity(gpa, local_items.len) catch {
+            var arena = items_arena;
+            arena.deinit();
+            return;
+        };
+        self.items.appendSliceAssumeCapacity(local_items);
+        self.item_storage = items_arena;
+        self.selected = 0;
+        self.is_incomplete = true;
+        self.display_context = .{
+            .doc = doc,
+            .token = 0,
+            .revision = doc.table.revision,
+            .caret = caret,
+        };
+    }
+
     pub fn retargetToCaret(self: *Manager, doc: *const Document) bool {
         const context = self.display_context orelse return false;
         if (context.doc != doc or doc.cursors.items.items.len != 1 or self.items.items.len == 0) {

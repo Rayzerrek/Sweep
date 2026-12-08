@@ -58,6 +58,7 @@ pub fn deinit(app: *App) void {
         job.destroy(app.gpa);
     }
     app.lsp.deinit(app.gpa);
+    app.css_frameworks.deinit(app.gpa);
     app.navigation_history.deinit(app.gpa);
     app.trust.deinit(app.gpa);
     app.quit_discarded.deinit(app.gpa);
