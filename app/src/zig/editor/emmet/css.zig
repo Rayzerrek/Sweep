@@ -147,104 +147,104 @@ const PropDef = struct {
 
 const props = std.StaticStringMap(PropDef).initComptime(.{
     // Margin / Padding
-    .{ "m", .{ .name = "margin", .kind = .length } },
-    .{ "mt", .{ .name = "margin-top", .kind = .length } },
-    .{ "mr", .{ .name = "margin-right", .kind = .length } },
-    .{ "mb", .{ .name = "margin-bottom", .kind = .length } },
-    .{ "ml", .{ .name = "margin-left", .kind = .length } },
-    .{ "mx", .{ .name = "margin-inline", .kind = .length } },
-    .{ "my", .{ .name = "margin-block", .kind = .length } },
-    .{ "p", .{ .name = "padding", .kind = .length } },
-    .{ "pt", .{ .name = "padding-top", .kind = .length } },
-    .{ "pr", .{ .name = "padding-right", .kind = .length } },
-    .{ "pb", .{ .name = "padding-bottom", .kind = .length } },
-    .{ "pl", .{ .name = "padding-left", .kind = .length } },
-    .{ "px", .{ .name = "padding-inline", .kind = .length } },
-    .{ "py", .{ .name = "padding-block", .kind = .length } },
+    .{ "m", PropDef{ .name = "margin", .kind = .length } },
+    .{ "mt", PropDef{ .name = "margin-top", .kind = .length } },
+    .{ "mr", PropDef{ .name = "margin-right", .kind = .length } },
+    .{ "mb", PropDef{ .name = "margin-bottom", .kind = .length } },
+    .{ "ml", PropDef{ .name = "margin-left", .kind = .length } },
+    .{ "mx", PropDef{ .name = "margin-inline", .kind = .length } },
+    .{ "my", PropDef{ .name = "margin-block", .kind = .length } },
+    .{ "p", PropDef{ .name = "padding", .kind = .length } },
+    .{ "pt", PropDef{ .name = "padding-top", .kind = .length } },
+    .{ "pr", PropDef{ .name = "padding-right", .kind = .length } },
+    .{ "pb", PropDef{ .name = "padding-bottom", .kind = .length } },
+    .{ "pl", PropDef{ .name = "padding-left", .kind = .length } },
+    .{ "px", PropDef{ .name = "padding-inline", .kind = .length } },
+    .{ "py", PropDef{ .name = "padding-block", .kind = .length } },
 
     // Sizing
-    .{ "w", .{ .name = "width", .kind = .length } },
-    .{ "h", .{ .name = "height", .kind = .length } },
-    .{ "maw", .{ .name = "max-width", .kind = .length } },
-    .{ "mah", .{ .name = "max-height", .kind = .length } },
-    .{ "miw", .{ .name = "min-width", .kind = .length } },
-    .{ "mih", .{ .name = "min-height", .kind = .length } },
+    .{ "w", PropDef{ .name = "width", .kind = .length } },
+    .{ "h", PropDef{ .name = "height", .kind = .length } },
+    .{ "maw", PropDef{ .name = "max-width", .kind = .length } },
+    .{ "mah", PropDef{ .name = "max-height", .kind = .length } },
+    .{ "miw", PropDef{ .name = "min-width", .kind = .length } },
+    .{ "mih", PropDef{ .name = "min-height", .kind = .length } },
 
     // Positioning offsets
-    .{ "t", .{ .name = "top", .kind = .length } },
-    .{ "r", .{ .name = "right", .kind = .length } },
-    .{ "b", .{ .name = "bottom", .kind = .length } },
-    .{ "l", .{ .name = "left", .kind = .length } },
-    .{ "ins", .{ .name = "inset", .kind = .length } },
+    .{ "t", PropDef{ .name = "top", .kind = .length } },
+    .{ "r", PropDef{ .name = "right", .kind = .length } },
+    .{ "b", PropDef{ .name = "bottom", .kind = .length } },
+    .{ "l", PropDef{ .name = "left", .kind = .length } },
+    .{ "ins", PropDef{ .name = "inset", .kind = .length } },
 
     // Grid / Flex spacing
-    .{ "g", .{ .name = "gap", .kind = .length } },
-    .{ "rg", .{ .name = "row-gap", .kind = .length } },
-    .{ "cg", .{ .name = "column-gap", .kind = .length } },
-    .{ "fb", .{ .name = "flex-basis", .kind = .length } },
+    .{ "g", PropDef{ .name = "gap", .kind = .length } },
+    .{ "rg", PropDef{ .name = "row-gap", .kind = .length } },
+    .{ "cg", PropDef{ .name = "column-gap", .kind = .length } },
+    .{ "fb", PropDef{ .name = "flex-basis", .kind = .length } },
 
     // Borders & Radius
-    .{ "bdrs", .{ .name = "border-radius", .kind = .length } },
-    .{ "bdw", .{ .name = "border-width", .kind = .length } },
-    .{ "bd", .{ .name = "border", .kind = .border } },
-    .{ "bdt", .{ .name = "border-top", .kind = .border } },
-    .{ "bdr", .{ .name = "border-right", .kind = .border } },
-    .{ "bdb", .{ .name = "border-bottom", .kind = .border } },
-    .{ "bdl", .{ .name = "border-left", .kind = .border } },
-    .{ "ol", .{ .name = "outline", .kind = .border } },
+    .{ "bdrs", PropDef{ .name = "border-radius", .kind = .length } },
+    .{ "bdw", PropDef{ .name = "border-width", .kind = .length } },
+    .{ "bd", PropDef{ .name = "border", .kind = .border } },
+    .{ "bdt", PropDef{ .name = "border-top", .kind = .border } },
+    .{ "bdr", PropDef{ .name = "border-right", .kind = .border } },
+    .{ "bdb", PropDef{ .name = "border-bottom", .kind = .border } },
+    .{ "bdl", PropDef{ .name = "border-left", .kind = .border } },
+    .{ "ol", PropDef{ .name = "outline", .kind = .border } },
 
     // Typography lengths
-    .{ "fz", .{ .name = "font-size", .kind = .length } },
-    .{ "lts", .{ .name = "letter-spacing", .kind = .length } },
-    .{ "ti", .{ .name = "text-indent", .kind = .length } },
+    .{ "fz", PropDef{ .name = "font-size", .kind = .length } },
+    .{ "lts", PropDef{ .name = "letter-spacing", .kind = .length } },
+    .{ "ti", PropDef{ .name = "text-indent", .kind = .length } },
 
     // Unitless numeric properties
-    .{ "z", .{ .name = "z-index", .kind = .unitless } },
-    .{ "op", .{ .name = "opacity", .kind = .unitless } },
-    .{ "fw", .{ .name = "font-weight", .kind = .unitless } },
-    .{ "lh", .{ .name = "line-height", .kind = .unitless } },
-    .{ "fg", .{ .name = "flex-grow", .kind = .unitless } },
-    .{ "fs", .{ .name = "flex-shrink", .kind = .unitless } },
-    .{ "fx", .{ .name = "flex", .kind = .unitless } },
-    .{ "ord", .{ .name = "order", .kind = .unitless } },
-    .{ "colm", .{ .name = "columns", .kind = .unitless } },
+    .{ "z", PropDef{ .name = "z-index", .kind = .unitless } },
+    .{ "op", PropDef{ .name = "opacity", .kind = .unitless } },
+    .{ "fw", PropDef{ .name = "font-weight", .kind = .unitless } },
+    .{ "lh", PropDef{ .name = "line-height", .kind = .unitless } },
+    .{ "fg", PropDef{ .name = "flex-grow", .kind = .unitless } },
+    .{ "fs", PropDef{ .name = "flex-shrink", .kind = .unitless } },
+    .{ "fx", PropDef{ .name = "flex", .kind = .unitless } },
+    .{ "ord", PropDef{ .name = "order", .kind = .unitless } },
+    .{ "colm", PropDef{ .name = "columns", .kind = .unitless } },
 
     // Colors
-    .{ "c", .{ .name = "color", .kind = .color } },
-    .{ "bg", .{ .name = "background", .kind = .color } },
-    .{ "bgc", .{ .name = "background-color", .kind = .color } },
-    .{ "bdc", .{ .name = "border-color", .kind = .color } },
-    .{ "olc", .{ .name = "outline-color", .kind = .color } },
-    .{ "fill", .{ .name = "fill", .kind = .color } },
-    .{ "stroke", .{ .name = "stroke", .kind = .color } },
+    .{ "c", PropDef{ .name = "color", .kind = .color } },
+    .{ "bg", PropDef{ .name = "background", .kind = .color } },
+    .{ "bgc", PropDef{ .name = "background-color", .kind = .color } },
+    .{ "bdc", PropDef{ .name = "border-color", .kind = .color } },
+    .{ "olc", PropDef{ .name = "outline-color", .kind = .color } },
+    .{ "fill", PropDef{ .name = "fill", .kind = .color } },
+    .{ "stroke", PropDef{ .name = "stroke", .kind = .color } },
 
     // Keyword / open-value properties
-    .{ "d", .{ .name = "display", .kind = .keyword } },
-    .{ "ff", .{ .name = "font-family", .kind = .keyword } },
-    .{ "bgi", .{ .name = "background-image", .kind = .keyword } },
-    .{ "bgsz", .{ .name = "background-size", .kind = .keyword } },
-    .{ "bgp", .{ .name = "background-position", .kind = .keyword } },
-    .{ "bgr", .{ .name = "background-repeat", .kind = .keyword } },
-    .{ "bxsh", .{ .name = "box-shadow", .kind = .keyword } },
-    .{ "tsh", .{ .name = "text-shadow", .kind = .keyword } },
-    .{ "trf", .{ .name = "transform", .kind = .keyword } },
-    .{ "trs", .{ .name = "transition", .kind = .keyword } },
-    .{ "anim", .{ .name = "animation", .kind = .keyword } },
-    .{ "gtc", .{ .name = "grid-template-columns", .kind = .keyword } },
-    .{ "gtr", .{ .name = "grid-template-rows", .kind = .keyword } },
-    .{ "gc", .{ .name = "grid-column", .kind = .keyword } },
-    .{ "gr", .{ .name = "grid-row", .kind = .keyword } },
-    .{ "pi", .{ .name = "place-items", .kind = .keyword } },
-    .{ "pc", .{ .name = "place-content", .kind = .keyword } },
-    .{ "fil", .{ .name = "filter", .kind = .keyword } },
-    .{ "bdfil", .{ .name = "backdrop-filter", .kind = .keyword } },
-    .{ "cnt", .{ .name = "content", .kind = .keyword } },
-    .{ "cur", .{ .name = "cursor", .kind = .keyword } },
-    .{ "ov", .{ .name = "overflow", .kind = .keyword } },
-    .{ "ovx", .{ .name = "overflow-x", .kind = .keyword } },
-    .{ "ovy", .{ .name = "overflow-y", .kind = .keyword } },
-    .{ "fl", .{ .name = "float", .kind = .keyword } },
-    .{ "cl", .{ .name = "clear", .kind = .keyword } },
+    .{ "d", PropDef{ .name = "display", .kind = .keyword } },
+    .{ "ff", PropDef{ .name = "font-family", .kind = .keyword } },
+    .{ "bgi", PropDef{ .name = "background-image", .kind = .keyword } },
+    .{ "bgsz", PropDef{ .name = "background-size", .kind = .keyword } },
+    .{ "bgp", PropDef{ .name = "background-position", .kind = .keyword } },
+    .{ "bgr", PropDef{ .name = "background-repeat", .kind = .keyword } },
+    .{ "bxsh", PropDef{ .name = "box-shadow", .kind = .keyword } },
+    .{ "tsh", PropDef{ .name = "text-shadow", .kind = .keyword } },
+    .{ "trf", PropDef{ .name = "transform", .kind = .keyword } },
+    .{ "trs", PropDef{ .name = "transition", .kind = .keyword } },
+    .{ "anim", PropDef{ .name = "animation", .kind = .keyword } },
+    .{ "gtc", PropDef{ .name = "grid-template-columns", .kind = .keyword } },
+    .{ "gtr", PropDef{ .name = "grid-template-rows", .kind = .keyword } },
+    .{ "gc", PropDef{ .name = "grid-column", .kind = .keyword } },
+    .{ "gr", PropDef{ .name = "grid-row", .kind = .keyword } },
+    .{ "pi", PropDef{ .name = "place-items", .kind = .keyword } },
+    .{ "pc", PropDef{ .name = "place-content", .kind = .keyword } },
+    .{ "fil", PropDef{ .name = "filter", .kind = .keyword } },
+    .{ "bdfil", PropDef{ .name = "backdrop-filter", .kind = .keyword } },
+    .{ "cnt", PropDef{ .name = "content", .kind = .keyword } },
+    .{ "cur", PropDef{ .name = "cursor", .kind = .keyword } },
+    .{ "ov", PropDef{ .name = "overflow", .kind = .keyword } },
+    .{ "ovx", PropDef{ .name = "overflow-x", .kind = .keyword } },
+    .{ "ovy", PropDef{ .name = "overflow-y", .kind = .keyword } },
+    .{ "fl", PropDef{ .name = "float", .kind = .keyword } },
+    .{ "cl", PropDef{ .name = "clear", .kind = .keyword } },
 });
 
 const unit_aliases = std.StaticStringMap([]const u8).initComptime(.{
@@ -373,7 +373,7 @@ fn expandSingle(gpa: std.mem.Allocator, raw: []const u8, out: *std.ArrayList(u8)
     if (rest.len == 0) {
         const caret_pos = out.items.len;
         if (important) try out.appendSlice(gpa, " !important");
-        try out.appendByte(gpa, ';');
+        try out.append(gpa, ';');
         return .{ .ok = caret_pos };
     }
 
@@ -383,7 +383,7 @@ fn expandSingle(gpa: std.mem.Allocator, raw: []const u8, out: *std.ArrayList(u8)
         return .invalid;
     }
     if (important) try out.appendSlice(gpa, " !important");
-    try out.appendByte(gpa, ';');
+    try out.append(gpa, ';');
     return .{ .ok = null };
 }
 
@@ -391,7 +391,7 @@ fn appendValues(gpa: std.mem.Allocator, kind: PropKind, raw: []const u8, out: *s
     var i: usize = 0;
     var val_idx: usize = 0;
     while (i < raw.len) {
-        if (val_idx > 0) try out.appendByte(gpa, ' ');
+        if (val_idx > 0) try out.append(gpa, ' ');
 
         // Extract one `-`-separated value token, preserving a leading `-` for negative numbers.
         const tok_start = i;
@@ -475,8 +475,8 @@ fn appendSingleValue(gpa: std.mem.Allocator, kind: PropKind, tok: []const u8, ou
 
     const num_slice = tok[num_start..pos];
     const unit_raw = tok[pos..];
-    if (is_neg) try out.appendByte(gpa, '-');
-    if (num_slice[0] == '.') try out.appendByte(gpa, '0');
+    if (is_neg) try out.append(gpa, '-');
+    if (num_slice[0] == '.') try out.append(gpa, '0');
     try out.appendSlice(gpa, num_slice);
 
     if (unit_raw.len > 0) {
@@ -521,19 +521,19 @@ fn appendColorToken(gpa: std.mem.Allocator, tok: []const u8, out: *std.ArrayList
 
     switch (hex.len) {
         1 => {
-            try out.appendByte(gpa, '#');
-            try out.appendByte(gpa, hex[0]);
-            try out.appendByte(gpa, hex[0]);
-            try out.appendByte(gpa, hex[0]);
+            try out.append(gpa, '#');
+            try out.append(gpa, hex[0]);
+            try out.append(gpa, hex[0]);
+            try out.append(gpa, hex[0]);
             return true;
         },
         2 => {
-            try out.appendByte(gpa, '#');
+            try out.append(gpa, '#');
             for (0..3) |_| try out.appendSlice(gpa, hex);
             return true;
         },
         3, 4, 6, 8 => {
-            try out.appendByte(gpa, '#');
+            try out.append(gpa, '#');
             try out.appendSlice(gpa, hex);
             return true;
         },

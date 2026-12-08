@@ -130,78 +130,78 @@ const SnippetDef = struct {
 };
 
 const snippets = std.StaticStringMap(SnippetDef).initComptime(.{
-    .{ "a", .{ .tag = "a", .attrs = &.{.{ .name = "href", .value = "" }} } },
-    .{ "a:link", .{ .tag = "a", .attrs = &.{.{ .name = "href", .value = "http://" }} } },
-    .{ "a:mail", .{ .tag = "a", .attrs = &.{.{ .name = "href", .value = "mailto:" }} } },
-    .{ "a:tel", .{ .tag = "a", .attrs = &.{.{ .name = "href", .value = "tel:+" }} } },
-    .{ "a:blank", .{ .tag = "a", .attrs = &.{ .{ .name = "href", .value = "http://" }, .{ .name = "target", .value = "_blank" }, .{ .name = "rel", .value = "noopener noreferrer" } } } },
-    .{ "img", .{ .tag = "img", .attrs = &.{ .{ .name = "src", .value = "" }, .{ .name = "alt", .value = "" } } } },
-    .{ "link", .{ .tag = "link", .attrs = &.{ .{ .name = "rel", .value = "stylesheet" }, .{ .name = "href", .value = "" } } } },
-    .{ "link:css", .{ .tag = "link", .attrs = &.{ .{ .name = "rel", .value = "stylesheet" }, .{ .name = "href", .value = "style.css" } } } },
-    .{ "link:favicon", .{ .tag = "link", .attrs = &.{ .{ .name = "rel", .value = "shortcut icon" }, .{ .name = "type", .value = "image/x-icon" }, .{ .name = "href", .value = "favicon.ico" } } } },
-    .{ "script:src", .{ .tag = "script", .attrs = &.{.{ .name = "src", .value = "" }} } },
-    .{ "meta:vp", .{ .tag = "meta", .attrs = &.{ .{ .name = "name", .value = "viewport" }, .{ .name = "content", .value = "width=device-width, initial-scale=1.0" } } } },
-    .{ "meta:utf", .{ .tag = "meta", .attrs = &.{.{ .name = "charset", .value = "UTF-8" }} } },
-    .{ "input", .{ .tag = "input", .attrs = &.{.{ .name = "type", .value = "text" }} } },
-    .{ "inp", .{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "text" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
-    .{ "input:text", .{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "text" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
-    .{ "input:hidden", .{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "hidden" }, .{ .name = "name", .value = "" } } } },
-    .{ "input:password", .{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "password" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
-    .{ "input:p", .{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "password" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
-    .{ "input:checkbox", .{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "checkbox" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
-    .{ "input:c", .{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "checkbox" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
-    .{ "input:radio", .{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "radio" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
-    .{ "input:r", .{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "radio" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
-    .{ "input:submit", .{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "submit" }, .{ .name = "value", .value = "" } } } },
-    .{ "input:s", .{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "submit" }, .{ .name = "value", .value = "" } } } },
-    .{ "input:button", .{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "button" }, .{ .name = "value", .value = "" } } } },
-    .{ "input:b", .{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "button" }, .{ .name = "value", .value = "" } } } },
-    .{ "input:email", .{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "email" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
-    .{ "input:number", .{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "number" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
-    .{ "input:range", .{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "range" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
-    .{ "input:date", .{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "date" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
-    .{ "input:file", .{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "file" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
-    .{ "input:search", .{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "search" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
-    .{ "input:tel", .{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "tel" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
-    .{ "input:url", .{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "url" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
-    .{ "input:color", .{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "color" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
-    .{ "btn", .{ .tag = "button" } },
-    .{ "button:submit", .{ .tag = "button", .attrs = &.{.{ .name = "type", .value = "submit" }} } },
-    .{ "btn:s", .{ .tag = "button", .attrs = &.{.{ .name = "type", .value = "submit" }} } },
-    .{ "button:reset", .{ .tag = "button", .attrs = &.{.{ .name = "type", .value = "reset" }} } },
-    .{ "btn:r", .{ .tag = "button", .attrs = &.{.{ .name = "type", .value = "reset" }} } },
-    .{ "button:button", .{ .tag = "button", .attrs = &.{.{ .name = "type", .value = "button" }} } },
-    .{ "btn:b", .{ .tag = "button", .attrs = &.{.{ .name = "type", .value = "button" }} } },
-    .{ "form", .{ .tag = "form", .attrs = &.{.{ .name = "action", .value = "" }} } },
-    .{ "form:get", .{ .tag = "form", .attrs = &.{ .{ .name = "action", .value = "" }, .{ .name = "method", .value = "get" } } } },
-    .{ "form:post", .{ .tag = "form", .attrs = &.{ .{ .name = "action", .value = "" }, .{ .name = "method", .value = "post" } } } },
-    .{ "label", .{ .tag = "label", .attrs = &.{.{ .name = "for", .value = "" }} } },
-    .{ "select", .{ .tag = "select", .attrs = &.{ .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
-    .{ "opt", .{ .tag = "option", .attrs = &.{.{ .name = "value", .value = "" }} } },
-    .{ "option", .{ .tag = "option", .attrs = &.{.{ .name = "value", .value = "" }} } },
-    .{ "textarea", .{ .tag = "textarea", .attrs = &.{ .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" }, .{ .name = "cols", .value = "30" }, .{ .name = "rows", .value = "10" } } } },
-    .{ "iframe", .{ .tag = "iframe", .attrs = &.{ .{ .name = "src", .value = "" }, .{ .name = "frameborder", .value = "0" } } } },
-    .{ "video", .{ .tag = "video", .attrs = &.{.{ .name = "src", .value = "" }} } },
-    .{ "audio", .{ .tag = "audio", .attrs = &.{.{ .name = "src", .value = "" }} } },
-    .{ "source", .{ .tag = "source", .attrs = &.{ .{ .name = "src", .value = "" }, .{ .name = "type", .value = "" } } } },
-    .{ "canvas", .{ .tag = "canvas" } },
-    .{ "bq", .{ .tag = "blockquote" } },
-    .{ "hdr", .{ .tag = "header" } },
-    .{ "ftr", .{ .tag = "footer" } },
-    .{ "mn", .{ .tag = "main" } },
-    .{ "sect", .{ .tag = "section" } },
-    .{ "art", .{ .tag = "article" } },
-    .{ "fig", .{ .tag = "figure" } },
-    .{ "figc", .{ .tag = "figcaption" } },
-    .{ "pic", .{ .tag = "picture" } },
-    .{ "str", .{ .tag = "strong" } },
-    .{ "ul+", .{ .tag = "ul", .child_tag = "li" } },
-    .{ "ol+", .{ .tag = "ol", .child_tag = "li" } },
-    .{ "dl+", .{ .tag = "dl", .child_tag = "dt", .second_child_tag = "dd" } },
-    .{ "table+", .{ .tag = "table", .child_tag = "tr" } },
-    .{ "select+", .{ .tag = "select", .child_tag = "option" } },
-    .{ "tr+", .{ .tag = "tr", .child_tag = "td" } },
-    .{ "colgroup+", .{ .tag = "colgroup", .child_tag = "col" } },
+    .{ "a", SnippetDef{ .tag = "a", .attrs = &.{.{ .name = "href", .value = "" }} } },
+    .{ "a:link", SnippetDef{ .tag = "a", .attrs = &.{.{ .name = "href", .value = "http://" }} } },
+    .{ "a:mail", SnippetDef{ .tag = "a", .attrs = &.{.{ .name = "href", .value = "mailto:" }} } },
+    .{ "a:tel", SnippetDef{ .tag = "a", .attrs = &.{.{ .name = "href", .value = "tel:+" }} } },
+    .{ "a:blank", SnippetDef{ .tag = "a", .attrs = &.{ .{ .name = "href", .value = "http://" }, .{ .name = "target", .value = "_blank" }, .{ .name = "rel", .value = "noopener noreferrer" } } } },
+    .{ "img", SnippetDef{ .tag = "img", .attrs = &.{ .{ .name = "src", .value = "" }, .{ .name = "alt", .value = "" } } } },
+    .{ "link", SnippetDef{ .tag = "link", .attrs = &.{ .{ .name = "rel", .value = "stylesheet" }, .{ .name = "href", .value = "" } } } },
+    .{ "link:css", SnippetDef{ .tag = "link", .attrs = &.{ .{ .name = "rel", .value = "stylesheet" }, .{ .name = "href", .value = "style.css" } } } },
+    .{ "link:favicon", SnippetDef{ .tag = "link", .attrs = &.{ .{ .name = "rel", .value = "shortcut icon" }, .{ .name = "type", .value = "image/x-icon" }, .{ .name = "href", .value = "favicon.ico" } } } },
+    .{ "script:src", SnippetDef{ .tag = "script", .attrs = &.{.{ .name = "src", .value = "" }} } },
+    .{ "meta:vp", SnippetDef{ .tag = "meta", .attrs = &.{ .{ .name = "name", .value = "viewport" }, .{ .name = "content", .value = "width=device-width, initial-scale=1.0" } } } },
+    .{ "meta:utf", SnippetDef{ .tag = "meta", .attrs = &.{.{ .name = "charset", .value = "UTF-8" }} } },
+    .{ "input", SnippetDef{ .tag = "input", .attrs = &.{.{ .name = "type", .value = "text" }} } },
+    .{ "inp", SnippetDef{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "text" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
+    .{ "input:text", SnippetDef{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "text" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
+    .{ "input:hidden", SnippetDef{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "hidden" }, .{ .name = "name", .value = "" } } } },
+    .{ "input:password", SnippetDef{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "password" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
+    .{ "input:p", SnippetDef{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "password" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
+    .{ "input:checkbox", SnippetDef{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "checkbox" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
+    .{ "input:c", SnippetDef{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "checkbox" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
+    .{ "input:radio", SnippetDef{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "radio" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
+    .{ "input:r", SnippetDef{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "radio" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
+    .{ "input:submit", SnippetDef{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "submit" }, .{ .name = "value", .value = "" } } } },
+    .{ "input:s", SnippetDef{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "submit" }, .{ .name = "value", .value = "" } } } },
+    .{ "input:button", SnippetDef{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "button" }, .{ .name = "value", .value = "" } } } },
+    .{ "input:b", SnippetDef{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "button" }, .{ .name = "value", .value = "" } } } },
+    .{ "input:email", SnippetDef{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "email" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
+    .{ "input:number", SnippetDef{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "number" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
+    .{ "input:range", SnippetDef{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "range" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
+    .{ "input:date", SnippetDef{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "date" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
+    .{ "input:file", SnippetDef{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "file" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
+    .{ "input:search", SnippetDef{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "search" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
+    .{ "input:tel", SnippetDef{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "tel" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
+    .{ "input:url", SnippetDef{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "url" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
+    .{ "input:color", SnippetDef{ .tag = "input", .attrs = &.{ .{ .name = "type", .value = "color" }, .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
+    .{ "btn", SnippetDef{ .tag = "button" } },
+    .{ "button:submit", SnippetDef{ .tag = "button", .attrs = &.{.{ .name = "type", .value = "submit" }} } },
+    .{ "btn:s", SnippetDef{ .tag = "button", .attrs = &.{.{ .name = "type", .value = "submit" }} } },
+    .{ "button:reset", SnippetDef{ .tag = "button", .attrs = &.{.{ .name = "type", .value = "reset" }} } },
+    .{ "btn:r", SnippetDef{ .tag = "button", .attrs = &.{.{ .name = "type", .value = "reset" }} } },
+    .{ "button:button", SnippetDef{ .tag = "button", .attrs = &.{.{ .name = "type", .value = "button" }} } },
+    .{ "btn:b", SnippetDef{ .tag = "button", .attrs = &.{.{ .name = "type", .value = "button" }} } },
+    .{ "form", SnippetDef{ .tag = "form", .attrs = &.{.{ .name = "action", .value = "" }} } },
+    .{ "form:get", SnippetDef{ .tag = "form", .attrs = &.{ .{ .name = "action", .value = "" }, .{ .name = "method", .value = "get" } } } },
+    .{ "form:post", SnippetDef{ .tag = "form", .attrs = &.{ .{ .name = "action", .value = "" }, .{ .name = "method", .value = "post" } } } },
+    .{ "label", SnippetDef{ .tag = "label", .attrs = &.{.{ .name = "for", .value = "" }} } },
+    .{ "select", SnippetDef{ .tag = "select", .attrs = &.{ .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" } } } },
+    .{ "opt", SnippetDef{ .tag = "option", .attrs = &.{.{ .name = "value", .value = "" }} } },
+    .{ "option", SnippetDef{ .tag = "option", .attrs = &.{.{ .name = "value", .value = "" }} } },
+    .{ "textarea", SnippetDef{ .tag = "textarea", .attrs = &.{ .{ .name = "name", .value = "" }, .{ .name = "id", .value = "" }, .{ .name = "cols", .value = "30" }, .{ .name = "rows", .value = "10" } } } },
+    .{ "iframe", SnippetDef{ .tag = "iframe", .attrs = &.{ .{ .name = "src", .value = "" }, .{ .name = "frameborder", .value = "0" } } } },
+    .{ "video", SnippetDef{ .tag = "video", .attrs = &.{.{ .name = "src", .value = "" }} } },
+    .{ "audio", SnippetDef{ .tag = "audio", .attrs = &.{.{ .name = "src", .value = "" }} } },
+    .{ "source", SnippetDef{ .tag = "source", .attrs = &.{ .{ .name = "src", .value = "" }, .{ .name = "type", .value = "" } } } },
+    .{ "canvas", SnippetDef{ .tag = "canvas" } },
+    .{ "bq", SnippetDef{ .tag = "blockquote" } },
+    .{ "hdr", SnippetDef{ .tag = "header" } },
+    .{ "ftr", SnippetDef{ .tag = "footer" } },
+    .{ "mn", SnippetDef{ .tag = "main" } },
+    .{ "sect", SnippetDef{ .tag = "section" } },
+    .{ "art", SnippetDef{ .tag = "article" } },
+    .{ "fig", SnippetDef{ .tag = "figure" } },
+    .{ "figc", SnippetDef{ .tag = "figcaption" } },
+    .{ "pic", SnippetDef{ .tag = "picture" } },
+    .{ "str", SnippetDef{ .tag = "strong" } },
+    .{ "ul+", SnippetDef{ .tag = "ul", .child_tag = "li" } },
+    .{ "ol+", SnippetDef{ .tag = "ol", .child_tag = "li" } },
+    .{ "dl+", SnippetDef{ .tag = "dl", .child_tag = "dt", .second_child_tag = "dd" } },
+    .{ "table+", SnippetDef{ .tag = "table", .child_tag = "tr" } },
+    .{ "select+", SnippetDef{ .tag = "select", .child_tag = "option" } },
+    .{ "tr+", SnippetDef{ .tag = "tr", .child_tag = "td" } },
+    .{ "colgroup+", SnippetDef{ .tag = "colgroup", .child_tag = "col" } },
 });
 
 const lorem_words = [_][]const u8{
@@ -442,8 +442,9 @@ const Parser = struct {
         const classes_start: u16 = @intCast(self.tree.classes.len);
         const attrs_start: u16 = @intCast(self.tree.attrs.len);
         var has_modifier = false;
+        var has_multiplier = false;
 
-        // 2. Modifiers: #id, .class, [attrs], {text}
+        // 2. Modifiers: #id, .class, [attrs], {text}, and *N (allowed before or after {text})
         while (self.pos < self.tree.src.len) {
             const ch = self.tree.src[self.pos];
             if (ch == '#') {
@@ -467,6 +468,9 @@ const Parser = struct {
             } else if (ch == '{') {
                 has_modifier = true;
                 node.text = try self.parseBraceText();
+            } else if (ch == '*' and !has_multiplier) {
+                has_multiplier = true;
+                node.repeat = try self.parseMultiplier();
             } else {
                 break;
             }
@@ -482,11 +486,6 @@ const Parser = struct {
             if (!has_modifier) {
                 node.lorem_count = lcount;
             }
-        }
-
-        // 3. Optional `*N` multiplier.
-        if (self.pos < self.tree.src.len and self.tree.src[self.pos] == '*') {
-            node.repeat = try self.parseMultiplier();
         }
 
         return try self.tree.nodes.append(self.tree.gpa, node);
@@ -616,6 +615,8 @@ const NumberCtx = struct {
     total: usize = 1,
 };
 
+const EmitError = error{ OutOfMemory, TooLarge };
+
 const Emitter = struct {
     gpa: std.mem.Allocator,
     tree: *const Tree,
@@ -625,7 +626,7 @@ const Emitter = struct {
     caret_anchor: ?usize = null,
     caret_head: ?usize = null,
     indent_buf: [16]u8 = undefined,
-    indent_unit: []const u8 = "  ",
+    indent_len: u8 = 2,
 
     fn init(gpa: std.mem.Allocator, tree: *const Tree, opts: FormatOptions) Emitter {
         var e = Emitter{
@@ -636,12 +637,16 @@ const Emitter = struct {
         if (opts.insert_spaces) {
             const count = std.math.clamp(opts.tab_size, 1, 16);
             @memset(e.indent_buf[0..count], ' ');
-            e.indent_unit = e.indent_buf[0..count];
+            e.indent_len = count;
         } else {
             e.indent_buf[0] = '\t';
-            e.indent_unit = e.indent_buf[0..1];
+            e.indent_len = 1;
         }
         return e;
+    }
+
+    fn indentUnit(self: *const Emitter) []const u8 {
+        return self.indent_buf[0..self.indent_len];
     }
 
     fn deinit(self: *Emitter) void {
@@ -660,9 +665,10 @@ const Emitter = struct {
 
     fn appendIndent(self: *Emitter, depth: usize) !void {
         try self.appendSlice(self.opts.base_indent);
+        const unit = self.indentUnit();
         var d: usize = 0;
         while (d < depth) : (d += 1) {
-            try self.appendSlice(self.indent_unit);
+            try self.appendSlice(unit);
         }
     }
 
@@ -710,7 +716,7 @@ const Emitter = struct {
         depth: usize,
         num_ctx: NumberCtx,
         parent_tag: []const u8,
-    ) anyerror!void {
+    ) EmitError!void {
         if (self.emitted_nodes >= max_expanded_nodes) return error.TooLarge;
         self.emitted_nodes += 1;
 

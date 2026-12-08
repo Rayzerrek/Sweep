@@ -510,7 +510,10 @@ fn extractMarkupAbbreviation(line_prefix: []const u8, syn: Syntax) ?Abbreviation
         }
 
         switch (ch) {
-            ')' => paren_depth += 1,
+            ')' => {
+                if (paren_depth == 0 and !isEmmetGroupParen(line_prefix, i - 1)) break;
+                paren_depth += 1;
+            },
             '(' => {
                 if (paren_depth == 0) break;
                 paren_depth -= 1;
@@ -555,6 +558,35 @@ fn extractMarkupAbbreviation(line_prefix: []const u8, syn: Syntax) ?Abbreviation
 
     if (syn == .jsx and !isSafeJsxAbbreviation(line_prefix, i, abbrev)) return null;
     return .{ .start = i, .end = line_prefix.len };
+}
+
+fn isEmmetGroupParen(line_prefix: []const u8, close_idx: usize) bool {
+    var depth: usize = 1;
+    var j = close_idx;
+    var quote: u8 = 0;
+    while (j > 0) {
+        j -= 1;
+        const c = line_prefix[j];
+        if (quote != 0) {
+            if (c == quote and (j == 0 or line_prefix[j - 1] != '\\')) quote = 0;
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            quote = c;
+            continue;
+        }
+        if (c == ')') {
+            depth += 1;
+        } else if (c == '(') {
+            depth -= 1;
+            if (depth == 0) {
+                if (j == 0) return true;
+                const before = line_prefix[j - 1];
+                return std.ascii.isWhitespace(before) or before == '>' or before == '+' or before == '^' or before == '(';
+            }
+        }
+    }
+    return false;
 }
 
 fn isMarkupAbbrevChar(ch: u8) bool {

@@ -9,6 +9,7 @@ const text_edit = @import("document/text_edit.zig");
 const typing = @import("document/typing.zig");
 const line_ops = @import("document/line_ops.zig");
 const comments = @import("document/comments.zig");
+const emmet = @import("emmet.zig");
 const editorconfig_mod = @import("../workspace/editorconfig.zig");
 
 test "EditorConfig affects typing and normalizes save bytes without touching the original" {
@@ -376,6 +377,10 @@ pub const Document = struct {
 
     pub fn indentOrTab(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
         try line_ops.editIndentation(self, gpa, timestamp_ms, .tab);
+    }
+
+    pub fn expandEmmet(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !bool {
+        return emmet.expandInDocument(self, gpa, timestamp_ms);
     }
 
     pub fn indentLines(self: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !void {
