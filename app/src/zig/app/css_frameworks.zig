@@ -50,6 +50,24 @@ pub const Cache = struct {
         self.* = .{};
     }
 
+    pub fn resolveWorkspace(
+        self: *Cache,
+        gpa: std.mem.Allocator,
+        workspace_root: ?[]const u8,
+    ) Detected {
+        const root = workspace_root orelse return .{};
+        const root_matches = if (self.cached_root) |cr| std.mem.eql(u8, cr, root) else false;
+        if (!self.valid or !root_matches) {
+            self.detected = detectWorkspace(gpa, root);
+            if (!root_matches) {
+                if (self.cached_root) |old| gpa.free(old);
+                self.cached_root = gpa.dupe(u8, root) catch null;
+            }
+            self.valid = self.cached_root != null;
+        }
+        return self.detected;
+    }
+
     /// Resolves detected CSS frameworks for `workspace_root` (cached in O(1) across
     /// keystrokes) and merges any CDN links found in `doc_head`.
     pub fn resolve(
@@ -58,19 +76,7 @@ pub const Cache = struct {
         workspace_root: ?[]const u8,
         doc_head: []const u8,
     ) Detected {
-        var base = Detected{};
-        if (workspace_root) |root| {
-            const root_matches = if (self.cached_root) |cr| std.mem.eql(u8, cr, root) else false;
-            if (!self.valid or !root_matches) {
-                self.detected = detectWorkspace(gpa, root);
-                if (!root_matches) {
-                    if (self.cached_root) |old| gpa.free(old);
-                    self.cached_root = gpa.dupe(u8, root) catch null;
-                }
-                self.valid = self.cached_root != null;
-            }
-            base = self.detected;
-        }
+        var base = self.resolveWorkspace(gpa, workspace_root);
         if (doc_head.len > 0) {
             base = base.merge(detectFromHtmlHead(doc_head));
         }
@@ -162,7 +168,7 @@ pub fn detectFromPackageJson(bytes: []const u8) Detected {
         const ks = i + 1;
         var ke = ks;
         while (ke < bytes.len and bytes[ke] != '"' and ke - ks <= 48) : (ke += 1) {
-            if (bytes[ke] == '\\') ke += 1;
+            if (bytes[ke] == '\\' and ke + 1 < bytes.len) ke += 1;
         }
         if (ke >= bytes.len or bytes[ke] != '"') continue;
         const key = bytes[ks..ke];
@@ -238,35 +244,73 @@ pub fn extractClassContext(line_prefix: []const u8, path: ?[]const u8) ?ClassCon
     // Also allow `@apply` inside <style> blocks of HTML/Svelte/Vue.
     if (extractApplyContext(line_prefix)) |ctx| return ctx;
 
-    var in_quote: u8 = 0;
-    var quote_is_class = false;
-    var quote_start: usize = 0;
+    const Frame = struct {
+        quote: u8,
+        is_class: bool,
+        start: usize,
+        brace_depth: usize = 0,
+    };
+    var stack: [8]Frame = undefined;
+    var depth: usize = 0;
 
     var i: usize = 0;
     while (i < line_prefix.len) : (i += 1) {
         const ch = line_prefix[i];
-        if (in_quote != 0) {
+        if (depth > 0) {
+            const top = &stack[depth - 1];
+            if (top.brace_depth > 0) {
+                if (ch == '{') {
+                    top.brace_depth += 1;
+                    continue;
+                }
+                if (ch == '}') {
+                    top.brace_depth -= 1;
+                    if (top.brace_depth == 0) top.start = i + 1;
+                    continue;
+                }
+                if (ch == '"' or ch == '\'' or ch == '`') {
+                    if (depth < stack.len) {
+                        stack[depth] = .{
+                            .quote = ch,
+                            .is_class = top.is_class or isClassQuoteStart(line_prefix[0..i], ch),
+                            .start = i + 1,
+                        };
+                        depth += 1;
+                    }
+                    continue;
+                }
+                continue;
+            }
             if (ch == '\\' and i + 1 < line_prefix.len) {
                 i += 1;
                 continue;
             }
-            if (ch == in_quote) {
-                in_quote = 0;
-                quote_is_class = false;
+            if (top.quote == '`' and ch == '$' and i + 1 < line_prefix.len and line_prefix[i + 1] == '{') {
+                top.brace_depth = 1;
+                i += 1;
+                continue;
+            }
+            if (ch == top.quote) {
+                depth -= 1;
             }
             continue;
         }
         if (ch == '"' or ch == '\'' or ch == '`') {
-            in_quote = ch;
-            quote_start = i + 1;
-            quote_is_class = isClassQuoteStart(line_prefix[0..i], ch);
+            stack[0] = .{
+                .quote = ch,
+                .is_class = isClassQuoteStart(line_prefix[0..i], ch),
+                .start = i + 1,
+            };
+            depth = 1;
         }
     }
 
-    if (in_quote == 0 or !quote_is_class) return null;
+    if (depth == 0) return null;
+    const active = stack[depth - 1];
+    if (active.brace_depth > 0 or !active.is_class) return null;
 
     var tok_start = line_prefix.len;
-    while (tok_start > quote_start) {
+    while (tok_start > active.start) {
         const prev = line_prefix[tok_start - 1];
         if (std.ascii.isWhitespace(prev) or prev == '{' or prev == '}') break;
         tok_start -= 1;
@@ -399,12 +443,9 @@ const Collector = struct {
 
         if (self.len == max_results and score <= self.items[self.len - 1].score) return;
 
-        // Avoid duplicate class names across multiple enabled frameworks.
+        // Avoid duplicate class names across multiple enabled frameworks while keeping sorted order.
         for (self.items[0..self.len]) |*existing| {
-            if (std.mem.eql(u8, existing.label(), lbl)) {
-                if (score > existing.score) existing.score = score;
-                return;
-            }
+            if (std.mem.eql(u8, existing.label(), lbl)) return;
         }
 
         var insert_at: usize = 0;
@@ -521,6 +562,9 @@ test "CSS framework detection from package.json and HTML head" {
     ;
     try std.testing.expect(!detectFromPackageJson(false_pkg).any());
 
+    // Ensure trailing backslash in malformed package.json never panics
+    try std.testing.expect(!detectFromPackageJson("\"abc\\").any());
+
     const cdn = "<script src=\"https://cdn.tailwindcss.com\"></script><link href=\"bulma.min.css\">";
     const hd = detectFromHtmlHead(cdn);
     try std.testing.expect(hd.tailwind);
@@ -540,6 +584,13 @@ test "Class context extraction detects HTML, JSX className, helper calls, and CS
 
     const c4 = extractClassContext("  @apply flex j", "styles.css").?;
     try std.testing.expectEqualStrings("j", c4.token);
+
+    // Template literal interpolation edge cases
+    try std.testing.expect(extractClassContext("  <div className={`flex ${isAct", "Card.tsx") == null);
+    const c5 = extractClassContext("  <div className={`flex ${ok ? 'bg-bl", "Card.tsx").?;
+    try std.testing.expectEqualStrings("bg-bl", c5.token);
+    const c6 = extractClassContext("  <div className={`flex ${ok} items-c", "Card.tsx").?;
+    try std.testing.expectEqualStrings("items-c", c6.token);
 
     // Non-class attributes must not trigger
     try std.testing.expect(extractClassContext("  <div id=\"flex", "index.html") == null);

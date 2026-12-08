@@ -161,7 +161,8 @@ pub fn dismissCompletion(app: *App) void {
 
 pub fn tryCssFrameworkCompletion(app: *App, doc: *Document, allow_empty_token: bool) bool {
     if (doc.usesLargeFileMode()) return false;
-    if (emmet_ctx.formatFromPath(doc.path) == .none) return false;
+    const fmt = emmet_ctx.formatFromPath(doc.path);
+    if (fmt == .none) return false;
     if (completionEditor(app) != doc or doc.cursors.items.items.len != 1) return false;
     const sel = doc.cursors.primarySelection();
     if (!sel.isEmpty()) return false;
@@ -177,10 +178,15 @@ pub fn tryCssFrameworkCompletion(app: *App, doc: *Document, allow_empty_token: b
     const ctx = css_frameworks.extractClassContext(line_buf[0..prefix_len], doc.path) orelse return false;
     if (!allow_empty_token and ctx.token.len == 0) return false;
 
-    var head_buf: [2048]u8 = undefined;
-    const head_len = @min(doc.table.totalBytes(), head_buf.len);
-    if (head_len > 0) _ = doc.table.copyRange(0, head_len, head_buf[0..head_len]);
-    const detected = app.css_frameworks.resolve(app.gpa, app.tree.root_path, head_buf[0..head_len]);
+    var detected = app.css_frameworks.resolveWorkspace(app.gpa, app.tree.root_path);
+    if (!detected.any() and fmt == .html) {
+        var head_buf: [2048]u8 = undefined;
+        const head_len = @min(doc.table.totalBytes(), head_buf.len);
+        if (head_len > 0) {
+            _ = doc.table.copyRange(0, head_len, head_buf[0..head_len]);
+            detected = css_frameworks.detectFromHtmlHead(head_buf[0..head_len]);
+        }
+    }
     if (!detected.any()) return false;
 
     var arena = std.heap.ArenaAllocator.init(app.gpa);
@@ -197,14 +203,18 @@ pub fn tryCssFrameworkCompletion(app: *App, doc: *Document, allow_empty_token: b
         return false;
     };
 
+    const was_open = app.lsp.visible(doc);
+    const has_items = items.items.len > 0;
     app.completion_wake = null;
     app.lsp.setLocalCompletions(app.gpa, doc, sel.head, arena, items.items);
     app.completion_popup = null;
     app.completion_first = 0;
     app.completion_hover = null;
     app.completion_pressed = null;
-    app.completion_was_open = false;
-    app.completion_sel_init = false;
+    if (!was_open or !has_items) {
+        app.completion_was_open = false;
+        app.completion_sel_init = false;
+    }
     rescheduleLspWake(app);
     platform.c.sweep_window_invalidate();
     return true;
@@ -219,7 +229,10 @@ pub fn scheduleCompletion(app: *App, doc: *Document, typed: []const u8) void {
     }
     if (tryCssFrameworkCompletion(app, doc, false)) return;
 
-    if (!app.lsp_enabled) return;
+    if (!app.lsp_enabled) {
+        dismissCompletion(app);
+        return;
+    }
     const trigger: ?u8 = if (typed.len == 1 and app.lsp.isCompletionTrigger(doc, b)) b else null;
     if (trigger == null and !std.ascii.isAlphanumeric(b) and b != '_' and b != '$' and b < 0x80) {
         dismissCompletion(app);

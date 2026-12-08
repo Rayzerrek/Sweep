@@ -272,6 +272,7 @@ pub fn collect(token: []const u8, collector: anytype) void {
 
     if (token.len == 0 or std.ascii.startsWithIgnoreCase(token, "col") or std.ascii.startsWithIgnoreCase("col-", token)) {
         for (col_breakpoints) |bp| {
+            if (token.len > 4 and !std.ascii.startsWithIgnoreCase(token[4..], bp) and !std.ascii.startsWithIgnoreCase(bp, token[4..])) continue;
             var n: usize = 1;
             while (n <= 12) : (n += 1) {
                 const lbl = std.fmt.bufPrint(&label_buf, "col-{s}{d}", .{ bp, n }) catch continue;

@@ -485,6 +485,7 @@ pub fn collect(token: []const u8, collector: anytype) void {
                     collector.offer("Tailwind", lbl, css, 12);
                 }
             } else {
+                if (after_prefix.len > 0 and !std.ascii.startsWithIgnoreCase(pal.name, after_prefix)) continue;
                 const show_shades: []const []const u8 = if (after_prefix.len >= 2)
                     &.{ "500", "600", "400", "700", "100", "900" }
                 else
