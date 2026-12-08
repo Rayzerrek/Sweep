@@ -152,6 +152,7 @@ fn resetSidebarState(app: *App) void {
 
 pub fn openFolder(app: *App, dir_path: []const u8, source: OpenFolderSource) !void {
     if (!app.initial_layout_pending) ui_commands.stopWorkspaceTools(app, null);
+    app.css_frameworks.invalidate();
     try app.tree.setRoot(app.gpa, dir_path);
     const prompt_was_pending = app.trust_prompt_pending;
     resetSidebarState(app);
@@ -169,6 +170,7 @@ pub fn openFolder(app: *App, dir_path: []const u8, source: OpenFolderSource) !vo
 
 pub fn closeFolder(app: *App) void {
     if (app.tree.root_path == null) return;
+    app.css_frameworks.invalidate();
     app.trust_prompt_pending = false;
     _ = platform.c.sweep_window_watch_workspace(null, 0, null);
     ui_commands.stopWorkspaceTools(app, null);

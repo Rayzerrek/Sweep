@@ -133,6 +133,14 @@ pub fn executeCommand(app: *App, cmd: CommandId) void {
             ui_layout.revealEditorSelection(app, d);
         },
         .format_document => if (doc_opt) |d| lifecycle_save.formatDocument(app, d),
+        .emmet_expand => if (doc_opt) |d| {
+            ui_lsp.dismissCompletion(app);
+            if (d.expandEmmet(app.gpa, now) catch false) {
+                ui_lsp.markDocChanged(app, d);
+                ui_layout.updateWindowTitle(app);
+                ui_layout.revealEditorSelection(app, d);
+            }
+        },
         .delete_line => if (doc_opt) |d| {
             d.deleteLines(app.gpa, now) catch {};
             ui_lsp.markDocChanged(app, d);
@@ -190,6 +198,7 @@ pub fn executeCommand(app: *App, cmd: CommandId) void {
         .collapse_folders => ui_sidebar.collapseAllFolders(app),
         .trigger_suggest => {
             if (ui_lsp.completionEditor(app)) |doc| {
+                if (ui_lsp.tryCssFrameworkCompletion(app, doc, true)) return;
                 if (app.lsp_enabled and lsp_mod.supports(doc.path orelse "") and doc.cursors.items.items.len == 1 and doc.cursors.primarySelection().isEmpty()) {
                     app.completion_wake = null;
                     ui_lsp.dismissCompletion(app);

@@ -1,6 +1,8 @@
 const std = @import("std");
 const platform = @import("../../windows/platform.zig");
 const doc_mod = @import("../../editor/document.zig");
+const emmet_ctx = @import("../../editor/emmet/context.zig");
+const css_frameworks = @import("../css_frameworks.zig");
 const lsp_mod = @import("../lsp.zig");
 const navigation = @import("../navigation_history.zig");
 const snippet_mod = @import("../snippet.zig");
@@ -157,9 +159,85 @@ pub fn dismissCompletion(app: *App) void {
     if (repaint) platform.c.sweep_window_invalidate();
 }
 
+pub fn tryCssFrameworkCompletion(app: *App, doc: *Document, allow_empty_token: bool) bool {
+    if (doc.usesLargeFileMode()) return false;
+    const fmt = emmet_ctx.formatFromPath(doc.path);
+    if (fmt == .none) return false;
+    if (completionEditor(app) != doc or doc.cursors.items.items.len != 1) return false;
+    const sel = doc.cursors.primarySelection();
+    if (!sel.isEmpty()) return false;
+
+    const lc = doc.table.offsetToLineCol(sel.head);
+    const lr = doc.table.lineRange(lc.line);
+    if (sel.head < lr.start or sel.head > lr.end) return false;
+    const prefix_len = sel.head - lr.start;
+    if (prefix_len == 0 or prefix_len > 2048) return false;
+
+    var line_buf: [2048]u8 = undefined;
+    _ = doc.table.copyRange(lr.start, sel.head, line_buf[0..prefix_len]);
+    const ctx = css_frameworks.extractClassContext(line_buf[0..prefix_len], doc.path) orelse return false;
+    if (!allow_empty_token and ctx.token.len == 0) return false;
+
+    var detected = app.css_frameworks.resolveWorkspace(app.gpa, app.tree.root_path);
+    if (fmt == .html) {
+        var head_buf: [2048]u8 = undefined;
+        const head_len = @min(doc.table.totalBytes(), head_buf.len);
+        if (head_len > 0) {
+            _ = doc.table.copyRange(0, head_len, head_buf[0..head_len]);
+            detected = css_frameworks.mergeFromHtmlHead(detected, head_buf[0..head_len]);
+        }
+    }
+    if (!detected.any()) return false;
+
+    var arena = std.heap.ArenaAllocator.init(app.gpa);
+    var items: std.ArrayList(lsp_mod.Item) = .empty;
+    css_frameworks.complete(
+        arena.allocator(),
+        detected,
+        ctx.token,
+        lr.start + ctx.replace_start,
+        lr.start + ctx.replace_end,
+        &items,
+    ) catch {
+        arena.deinit();
+        return false;
+    };
+
+    const was_open = app.lsp.visible(doc);
+    if (items.items.len == 0) {
+        arena.deinit();
+        if (was_open) dismissCompletion(app);
+        return false;
+    }
+
+    app.completion_wake = null;
+    app.lsp.setLocalCompletions(app.gpa, doc, sel.head, arena, items.items);
+    app.completion_popup = null;
+    app.completion_first = 0;
+    app.completion_hover = null;
+    app.completion_pressed = null;
+    if (!was_open) {
+        app.completion_was_open = false;
+        app.completion_sel_init = false;
+    }
+    rescheduleLspWake(app);
+    platform.c.sweep_window_invalidate();
+    return true;
+}
+
 pub fn scheduleCompletion(app: *App, doc: *Document, typed: []const u8) void {
-    if (!app.lsp_enabled or doc.usesLargeFileMode()) return;
+    if (doc.usesLargeFileMode()) return;
     const b = typed[0];
+    if (typed.len == 1 and (b == ' ' or b == '\t')) {
+        dismissCompletion(app);
+        return;
+    }
+    if (tryCssFrameworkCompletion(app, doc, false)) return;
+
+    if (!app.lsp_enabled) {
+        dismissCompletion(app);
+        return;
+    }
     const trigger: ?u8 = if (typed.len == 1 and app.lsp.isCompletionTrigger(doc, b)) b else null;
     if (trigger == null and !std.ascii.isAlphanumeric(b) and b != '_' and b != '$' and b < 0x80) {
         dismissCompletion(app);

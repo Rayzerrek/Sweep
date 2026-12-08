@@ -116,6 +116,10 @@ fn handleEditorShortcut(app: *App, doc: *Document, vk: u32, ctrl: bool, shift: b
 
     if (ctrl and !shift and !alt) {
         switch (vk) {
+            'E' => {
+                ui_commands.executeCommand(app, .emmet_expand);
+                return true;
+            },
             'K' => {
                 app.editor_chord_deadline = now + 5000;
                 return true;
@@ -627,6 +631,10 @@ fn handleEditorNavKey(app: *App, doc: *Document, leaf: ?*const PaneSlot, vk: u32
             finishEditorEdit(app, doc, leaf, true, true);
         },
         0x09 => {
+            if (!shift and (doc.expandEmmet(app.gpa, now) catch false)) {
+                finishEditorEdit(app, doc, leaf, true, true);
+                return true;
+            }
             if (shift) doc.outdentLines(app.gpa, now) catch {} else doc.indentOrTab(app.gpa, now) catch {};
             finishEditorEdit(app, doc, leaf, false, true);
         },
