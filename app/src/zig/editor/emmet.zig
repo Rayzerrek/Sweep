@@ -83,7 +83,9 @@ pub fn expandInDocument(doc: *Document, gpa: std.mem.Allocator, timestamp_ms: i6
     const cursors = doc.cursors.items.items;
     if (cursors.len == 0) return false;
     for (cursors) |sel| {
-        if (!sel.isEmpty()) return false;
+        if (!sel.isEmpty() or sel.head == 0) return false;
+        const prev = doc.table.byteAt(sel.head - 1) orelse return false;
+        if (std.ascii.isWhitespace(prev)) return false;
     }
 
     var max_line: usize = 0;
@@ -339,9 +341,22 @@ test "Emmet Document integration supports undo/redo, multi-cursor, CRLF, and tra
     defer gpa.free(undone);
     try std.testing.expectEqualStrings("  li.a\r\n  li.b", undone);
 
+    try expectExpand(gpa, "p>.badge", .{ .syntax = .html }, "<p><span class=\"badge\"></span></p>", 23);
+
+    // Extreme numbering / padding must never integer-overflow or panic
+    const extreme = (try expand(gpa, "div.n$$$$$$$$$$$$$$$$$$$$$@18446744073709551615*2", .{ .syntax = .html })).?;
+    defer gpa.free(extreme.text);
+    try std.testing.expect(extreme.text.len > 0);
+
     // 2. Non-web file returns false without mutating buffer
     var zig_doc = try Document.initFromFileBytes(gpa, 2, "main.zig", "div");
     defer zig_doc.deinit(gpa);
     zig_doc.cursors.items.items[0] = Selection.caret(3);
     try std.testing.expect(!try expandInDocument(&zig_doc, gpa, 100));
+
+    // 3. Whitespace before caret short-circuits without lexing/mutating
+    var ws_doc = try Document.initFromFileBytes(gpa, 3, "index.html", "div ");
+    defer ws_doc.deinit(gpa);
+    ws_doc.cursors.items.items[0] = Selection.caret(4);
+    try std.testing.expect(!try expandInDocument(&ws_doc, gpa, 100));
 }

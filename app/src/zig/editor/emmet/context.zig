@@ -247,10 +247,7 @@ const EmbeddedRegion = enum { markup, script, style };
 /// Bounded backward scan so HTML/Vue/Astro files detect `<style>` and `<script>`
 /// without scanning whole large documents.
 fn findEmbeddedHtmlRegion(table: *const PieceTable, line_idx: usize, line_prefix: []const u8) EmbeddedRegion {
-    var region = scanSliceForEmbeddedTag(line_prefix);
-    if (region != .markup) return region;
-    // If line_prefix already closed a tag (e.g. `</style>div`), don't treat earlier `<style>` as active.
-    if (hasClosingEmbeddedTag(line_prefix)) return .markup;
+    if (scanSliceForEmbeddedTag(line_prefix)) |region| return region;
 
     const max_lines: usize = 128;
     const max_bytes: usize = 4096;
@@ -268,15 +265,12 @@ fn findEmbeddedHtmlRegion(table: *const PieceTable, line_idx: usize, line_prefix
         const take = @min(len, buf.len);
         _ = table.copyRange(lr.end - take, lr.end, buf[0..take]);
         scanned_bytes += take;
-        const slice = buf[0..take];
-        region = scanSliceForEmbeddedTag(slice);
-        if (region != .markup) return region;
-        if (hasClosingEmbeddedTag(slice)) return .markup;
+        if (scanSliceForEmbeddedTag(buf[0..take])) |region| return region;
     }
     return .markup;
 }
 
-fn scanSliceForEmbeddedTag(slice: []const u8) EmbeddedRegion {
+fn scanSliceForEmbeddedTag(slice: []const u8) ?EmbeddedRegion {
     // Scan from the end so the innermost/latest tag wins on the line.
     var i = slice.len;
     while (i > 0) {
@@ -292,17 +286,7 @@ fn scanSliceForEmbeddedTag(slice: []const u8) EmbeddedRegion {
             if (!isSelfClosingOrUnclosedTag(slice[i..])) return .style;
         }
     }
-    return .markup;
-}
-
-fn hasClosingEmbeddedTag(slice: []const u8) bool {
-    var i = slice.len;
-    while (i > 0) {
-        i -= 1;
-        if (slice[i] != '<') continue;
-        if (matchesRawTag(slice[i..], "</script") or matchesRawTag(slice[i..], "</style")) return true;
-    }
-    return false;
+    return null;
 }
 
 fn matchesRawTag(slice: []const u8, tag: []const u8) bool {

@@ -949,7 +949,6 @@ const Emitter = struct {
     }
 
     fn shouldFormatMultiline(self: *const Emitter, parent: Node, parent_tag: []const u8) bool {
-        _ = parent_tag;
         var total_children: usize = 0;
         var child = parent.first_child;
         while (child >= 0) {
@@ -958,7 +957,12 @@ const Emitter = struct {
             if (total_children > 1) return true;
             if (cn.kind == .group or cn.first_child >= 0) return true;
             if (cn.kind == .element and cn.lorem_count == 0) {
-                const ctag = if (cn.has_implicit_tag) "div" else if (snippets.get(cn.tag)) |s| s.tag else cn.tag;
+                const ctag = if (cn.has_implicit_tag)
+                    (implicit_child_tags.get(parent_tag) orelse "div")
+                else if (snippets.get(cn.tag)) |s|
+                    s.tag
+                else
+                    cn.tag;
                 if (!inline_tags.has(ctag)) return true;
             }
             child = cn.next_sibling;
@@ -980,40 +984,48 @@ const Emitter = struct {
     }
 
     fn emitNumberToken(self: *Emitter, slice: []const u8, ctx: NumberCtx) !usize {
-        var pad: usize = 0;
-        while (pad < slice.len and slice[pad] == '$') : (pad += 1) {}
-        var pos = pad;
-        var descending = false;
-        var start_num: usize = 1;
-        if (pos < slice.len and slice[pos] == '@') {
-            pos += 1;
-            if (pos < slice.len and slice[pos] == '-') {
-                descending = true;
-                pos += 1;
-            }
-            const d_start = pos;
-            while (pos < slice.len and std.ascii.isDigit(slice[pos])) : (pos += 1) {}
-            if (pos > d_start) {
-                start_num = std.fmt.parseInt(usize, slice[d_start..pos], 10) catch 1;
-            }
-        }
-        const value = if (descending)
-            start_num + ctx.total - 1 - @min(ctx.idx, ctx.total - 1)
-        else
-            start_num + ctx.idx;
-
-        var buf: [32]u8 = undefined;
-        const digits = std.fmt.bufPrint(&buf, "{d}", .{value}) catch unreachable;
-        if (digits.len < pad) {
-            var z: usize = 0;
-            while (z < pad - digits.len) : (z += 1) {
-                try self.appendByte('0');
-            }
-        }
-        try self.appendSlice(digits);
-        return pos;
+        var buf: [48]u8 = undefined;
+        const tok = formatNumberToken(slice, ctx, &buf);
+        try self.appendSlice(tok.text);
+        return tok.consumed;
     }
 };
+
+fn formatNumberToken(slice: []const u8, ctx: NumberCtx, buf: *[48]u8) struct { text: []const u8, consumed: usize } {
+    var pad: usize = 0;
+    while (pad < slice.len and slice[pad] == '$') : (pad += 1) {}
+    var pos = pad;
+    var descending = false;
+    var start_num: usize = 1;
+    if (pos < slice.len and slice[pos] == '@') {
+        pos += 1;
+        if (pos < slice.len and slice[pos] == '-') {
+            descending = true;
+            pos += 1;
+        }
+        const ds = pos;
+        while (pos < slice.len and std.ascii.isDigit(slice[pos])) : (pos += 1) {}
+        if (pos > ds) start_num = std.fmt.parseInt(usize, slice[ds..pos], 10) catch 1;
+    }
+    const total = @max(ctx.total, 1);
+    const value = if (descending)
+        start_num +| (total - 1 - @min(ctx.idx, total - 1))
+    else
+        start_num +| ctx.idx;
+
+    var d_buf: [32]u8 = undefined;
+    const digits = std.fmt.bufPrint(&d_buf, "{d}", .{value}) catch unreachable;
+    const clamped_pad = @min(pad, 16);
+    var out_len: usize = 0;
+    if (digits.len < clamped_pad) {
+        const zeros = clamped_pad - digits.len;
+        @memset(buf[0..zeros], '0');
+        out_len = zeros;
+    }
+    @memcpy(buf[out_len..][0..digits.len], digits);
+    out_len += digits.len;
+    return .{ .text = buf[0..out_len], .consumed = pos };
+}
 
 fn formatNumberedSlice(raw: []const u8, ctx: NumberCtx, buf: *[128]u8) ![]const u8 {
     if (std.mem.indexOfScalar(u8, raw, '$') == null) return raw;
@@ -1021,39 +1033,12 @@ fn formatNumberedSlice(raw: []const u8, ctx: NumberCtx, buf: *[128]u8) ![]const 
     var i: usize = 0;
     while (i < raw.len) {
         if (raw[i] == '$') {
-            var pad: usize = 0;
-            while (i + pad < raw.len and raw[i + pad] == '$') : (pad += 1) {}
-            var pos = i + pad;
-            var descending = false;
-            var start_num: usize = 1;
-            if (pos < raw.len and raw[pos] == '@') {
-                pos += 1;
-                if (pos < raw.len and raw[pos] == '-') {
-                    descending = true;
-                    pos += 1;
-                }
-                const ds = pos;
-                while (pos < raw.len and std.ascii.isDigit(raw[pos])) : (pos += 1) {}
-                if (pos > ds) start_num = std.fmt.parseInt(usize, raw[ds..pos], 10) catch 1;
-            }
-            const val = if (descending)
-                start_num + ctx.total - 1 - @min(ctx.idx, ctx.total - 1)
-            else
-                start_num + ctx.idx;
-            var d_buf: [32]u8 = undefined;
-            const digits = std.fmt.bufPrint(&d_buf, "{d}", .{val}) catch unreachable;
-            if (digits.len < pad) {
-                var z: usize = 0;
-                while (z < pad - digits.len) : (z += 1) {
-                    if (out_len >= buf.len) return error.TooLarge;
-                    buf[out_len] = '0';
-                    out_len += 1;
-                }
-            }
-            if (out_len + digits.len > buf.len) return error.TooLarge;
-            @memcpy(buf[out_len..][0..digits.len], digits);
-            out_len += digits.len;
-            i = pos;
+            var tok_buf: [48]u8 = undefined;
+            const tok = formatNumberToken(raw[i..], ctx, &tok_buf);
+            if (out_len + tok.text.len > buf.len) return error.TooLarge;
+            @memcpy(buf[out_len..][0..tok.text.len], tok.text);
+            out_len += tok.text.len;
+            i += tok.consumed;
         } else {
             if (out_len >= buf.len) return error.TooLarge;
             buf[out_len] = raw[i];
