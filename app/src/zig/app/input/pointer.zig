@@ -32,11 +32,12 @@ pub fn onScroll(ctx: ?*anyopaque, delta_y: i32, delta_x: i32, x: f32, y: f32, mo
     if (app.completion_popup) |popup| {
         if (delta_y != 0 and popup.bounds.contains(x, y)) {
             const steps: usize = @max(1, @abs(@divTrunc(delta_y, 120))) * 3;
-            const max_first = app.lsp.items.items.len - popup.count;
+            const max_first = app.lsp.items.items.len -| popup.count;
             app.completion_first = if (delta_y < 0) @min(max_first, app.completion_first + steps) else app.completion_first -| steps;
             app.lsp.selected = std.math.clamp(app.lsp.selected, app.completion_first, app.completion_first + popup.count - 1);
             app.completion_hover = null;
             app.completion_pressed = null;
+            app.lsp.resolveSelected(app.gpa);
             platform.c.sweep_window_invalidate();
             return;
         }

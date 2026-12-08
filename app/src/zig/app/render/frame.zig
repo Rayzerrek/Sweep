@@ -102,7 +102,6 @@ fn renderIntelliSenseOverlays(
     app.completion_popup = null;
     const cdoc = ui_lsp.completionEditor(app) orelse {
         app.completion_was_open = false;
-        app.completion_sel_init = false;
         app.hover_bounds = null;
         return;
     };
@@ -120,7 +119,6 @@ fn renderIntelliSenseOverlays(
         if (!app.completion_was_open) {
             app.completion_was_open = true;
             app.completion_opened_ms = platform.timeMs();
-            app.completion_sel_init = false;
             if (platform.c.sweep_animations_enabled()) platform.c.sweep_window_request_animation_frame();
         }
         intellisense_ui.drawCompletion(
@@ -130,14 +128,11 @@ fn renderIntelliSenseOverlays(
             app.completion_hover,
             app.completion_pressed,
             app.completion_opened_ms,
-            &app.completion_sel_y,
-            &app.completion_sel_init,
             cp,
             sp,
         );
     } else {
         app.completion_was_open = false;
-        app.completion_sel_init = false;
     }
 
     if (app.lsp.signatureFor(cdoc)) |sh| {

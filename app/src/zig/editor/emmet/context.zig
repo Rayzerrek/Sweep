@@ -324,14 +324,14 @@ fn isSelfClosingOrUnclosedTag(tag_slice: []const u8) bool {
 /// Checks whether the caret sits inside `<tag ...|` (attribute list) rather than
 /// markup text. Scans a small bounded window backward from the caret.
 fn isInsideOpenTag(table: *const PieceTable, line_idx: usize, line_prefix: []const u8, is_jsx: bool) bool {
-    if (scanOpenTagInSlice(line_prefix, is_jsx)) |inside| return inside;
+    if (scanOpenTagInSlice(line_prefix, is_jsx, null)) |inside| return inside;
 
     const max_lines: usize = 16;
     const max_bytes: usize = 1024;
     var buf: [1024]u8 = undefined;
     // Assemble up to 1024 trailing bytes ending with `line_prefix`.
     if (line_prefix.len >= buf.len) {
-        return scanOpenTagInSlice(line_prefix[line_prefix.len - buf.len ..], is_jsx) orelse false;
+        return scanOpenTagInSlice(line_prefix[line_prefix.len - buf.len ..], is_jsx, null) orelse false;
     }
 
     var write_pos = buf.len - line_prefix.len;
@@ -351,10 +351,10 @@ fn isInsideOpenTag(table: *const PieceTable, line_idx: usize, line_prefix: []con
         _ = table.copyRange(lr.end - take, lr.end, buf[write_pos..][0..take]);
         if (buf.len - write_pos >= max_bytes) break;
     }
-    return scanOpenTagInSlice(buf[write_pos..], is_jsx) orelse false;
+    return scanOpenTagInSlice(buf[write_pos..], is_jsx, null) orelse false;
 }
 
-fn scanOpenTagInSlice(slice: []const u8, is_jsx: bool) ?bool {
+fn scanOpenTagInSlice(slice: []const u8, is_jsx: bool, last_tag_end: ?*usize) ?bool {
     var quote: u8 = 0;
     var brace_depth: usize = 0;
     var last_open_lt: ?usize = null;
@@ -407,6 +407,7 @@ fn scanOpenTagInSlice(slice: []const u8, is_jsx: bool) ?bool {
             if (is_jsx and i > 0 and slice[i - 1] == '=') continue;
             last_open_lt = null;
             brace_depth = 0;
+            if (last_tag_end) |end| end.* = i + 1;
         }
     }
     if (last_open_lt != null) {
@@ -470,8 +471,12 @@ fn extractMarkupAbbreviation(line_prefix: []const u8, syn: Syntax) ?Abbreviation
     var brace_depth: usize = 0;
     var quote: u8 = 0;
 
+    var tag_end: usize = 0;
+    if (std.mem.indexOfScalar(u8, line_prefix, '<') != null) {
+        _ = scanOpenTagInSlice(line_prefix, syn == .jsx, &tag_end);
+    }
     var i = line_prefix.len;
-    while (i > 0) {
+    while (i > tag_end) {
         const ch = line_prefix[i - 1];
 
         if (quote != 0) {
@@ -488,7 +493,7 @@ fn extractMarkupAbbreviation(line_prefix: []const u8, syn: Syntax) ?Abbreviation
                 i -= 1;
                 continue;
             }
-            if (ch == ']') bracket_depth += 1 else if (ch == '[') bracket_depth -= 1 else if (ch == '}') brace_depth += 1 else if (ch == '{') brace_depth -= 1;
+            if (ch == ']') bracket_depth += 1 else if (ch == '[' and bracket_depth > 0) bracket_depth -= 1 else if (ch == '}') brace_depth += 1 else if (ch == '{' and brace_depth > 0) brace_depth -= 1 else if (ch == '[' or ch == '{') return null;
             i -= 1;
             continue;
         }
@@ -506,7 +511,7 @@ fn extractMarkupAbbreviation(line_prefix: []const u8, syn: Syntax) ?Abbreviation
             '}' => brace_depth += 1,
             '[', '{' => break,
             ' ', '\t', '\r', '\n' => break,
-            '<', '>', ';', ',', '=', '?', '`', '"', '\'' => break,
+            '<', ';', ',', '=', '?', '`', '"', '\'' => break,
             else => {
                 if (!isMarkupAbbrevChar(ch)) break;
             },
@@ -645,4 +650,9 @@ fn precededByJsDeclarationKeyword(before: []const u8) bool {
         std.mem.eql(u8, prev_word, "type") or
         std.mem.eql(u8, prev_word, "enum") or
         std.mem.eql(u8, prev_word, "import");
+}
+
+test "Emmet rejects unmatched delimiters inside an attribute" {
+    try std.testing.expect(extractAbbreviation("div[{]", .html) == null);
+    try std.testing.expect(extractAbbreviation("div[title={value}]", .html) != null);
 }

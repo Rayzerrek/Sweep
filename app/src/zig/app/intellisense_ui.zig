@@ -18,17 +18,20 @@ pub const completion_max_rows: usize = 9;
 pub const CompletionPopup = struct {
     bounds: Rect,
     doc_bounds: ?Rect,
-    anchor_x: f32,
-    anchor_y: f32,
     first: usize,
     count: usize,
     open_above: bool,
+    detail_widths: [completion_max_rows]f32 = @splat(0),
 
     pub fn rowAt(self: CompletionPopup, x: f32, y: f32) ?usize {
         if (!self.bounds.contains(x, y)) return null;
-        const local = y - self.bounds.y - completion_inset;
+        const local = y - self.rowY(0);
         if (local < 0 or local >= @as(f32, @floatFromInt(self.count)) * completion_row_height) return null;
         return @as(usize, @intFromFloat(local / completion_row_height));
+    }
+
+    fn rowY(self: CompletionPopup, row: usize) f32 {
+        return self.bounds.y + completion_inset + @as(f32, @floatFromInt(row)) * completion_row_height;
     }
 
     pub fn containsAny(self: CompletionPopup, x: f32, y: f32) bool {
@@ -195,29 +198,32 @@ pub fn layoutCompletion(
     const bottom = vp.y + vp.height;
 
     const wanted = @min(completion_max_rows, lsp.items.items.len);
-    const below = @max(0, bottom - anchor.bottom);
-    const above = @max(0, anchor.top - vp.y);
+    const below = @max(0, bottom - anchor.bottom - 2.0);
+    const above = @max(0, anchor.top - vp.y - 2.0);
     const insets = completion_inset * 2.0;
     const open_above = below < @as(f32, @floatFromInt(wanted)) * completion_row_height + insets and above > below;
     const rows: usize = @intFromFloat(@floor(@max(0, (if (open_above) above else below) - insets) / completion_row_height));
     const count = @min(rows, wanted);
     if (count == 0 or vp.x + vp.width - code_x < 140) return null;
 
-    first_in.* = @min(first_in.*, lsp.items.items.len - count);
+    first_in.* = std.math.clamp(first_in.*, lsp.selected + 1 -| count, @min(lsp.selected, lsp.items.items.len - count));
 
     var max_row_w: f32 = 240.0;
-    const scan_end = @min(lsp.items.items.len, first_in.* + @max(count, 9));
-    for (lsp.items.items[first_in.*..scan_end]) |item| {
+    var detail_widths: [completion_max_rows]f32 = @splat(0);
+    const scan_end = @min(lsp.items.items.len, first_in.* + completion_max_rows);
+    for (lsp.items.items[first_in.*..scan_end], 0..) |item, row| {
         const lw = platform.measureTextUi(item.label, 2);
         const ldw = if (item.label_detail.len > 0) platform.measureTextUi(item.label_detail, 2) + 4.0 else 0.0;
-        const dw = if (item.detail.len > 0) @min(platform.measureTextUi(item.detail, 2), 180.0) + 18.0 else 14.0;
+        const detail = if (item.detail.len > 0) platform.measureTextUi(item.detail, 2) else 0;
+        detail_widths[row] = if (item.detail.len > 0) detail + 4.0 else 0;
+        const dw = if (item.detail.len > 0) @min(detail, 180.0) + 18.0 else 14.0;
         max_row_w = @max(max_row_w, 38.0 + lw + ldw + dw + 10.0);
     }
     const width = @min(@min(max_row_w, 500.0), vp.x + vp.width - code_x);
     if (width < 140) return null;
 
     const height = @as(f32, @floatFromInt(count)) * completion_row_height + insets;
-    const popup_x = std.math.clamp(anchor.x - 32.0, code_x, vp.x + vp.width - width);
+    const popup_x = std.math.clamp(anchor.x - 32.0, code_x, @max(code_x, vp.x + vp.width - width));
     const popup_y = if (open_above) anchor.top - height - 2.0 else anchor.bottom + 2.0;
 
     var doc_bounds: ?Rect = null;
@@ -240,11 +246,10 @@ pub fn layoutCompletion(
     return .{
         .bounds = .{ .x = popup_x, .y = popup_y, .width = width, .height = height },
         .doc_bounds = doc_bounds,
-        .anchor_x = std.math.clamp(anchor.x, popup_x, popup_x + width),
-        .anchor_y = if (open_above) popup_y + height else popup_y,
         .first = first_in.*,
         .count = count,
         .open_above = open_above,
+        .detail_widths = detail_widths,
     };
 }
 
@@ -252,7 +257,7 @@ fn estimateDocCardHeight(item: lsp_mod.Item, inner_w: f32) f32 {
     var h: f32 = 16.0;
     if (item.detail.len > 0) h += 24.0;
     if (item.documentation.len > 0) {
-        const est_lines = @min(countWrappedSmallLines(item.documentation, inner_w), 9);
+        const est_lines = countWrappedSmallLines(item.documentation, inner_w, 9);
         h += @as(f32, @floatFromInt(est_lines)) * 16.0 + 4.0;
     }
     return std.math.clamp(h, 40.0, 196.0);
@@ -265,16 +270,13 @@ pub fn drawCompletion(
     hover_idx: ?usize,
     pressed_idx: ?usize,
     opened_ms: f64,
-    sel_y_state: *f32,
-    sel_init: *bool,
     cp: theme.ChromePalette,
     sp: theme.SyntaxPalette,
 ) void {
     const anim_on = platform.c.sweep_animations_enabled();
     const raw_t: f32 = if (!anim_on) 1.0 else std.math.clamp(@as(f32, @floatCast((platform.timeMs() - opened_ms) / 130.0)), 0.0, 1.0);
     const e = motion.easeOut(raw_t);
-    const scale = 0.96 + 0.04 * e;
-    const b = motion.originScaleRect(popup.bounds, popup.anchor_x, popup.anchor_y, scale);
+    const b = popup.bounds;
     const bg = theme.mix(cp.pane_bg, cp.text_primary, 0.045);
     const border = theme.mix(bg, cp.text_primary, 0.17);
     const panel_a: u8 = @intFromFloat(@round(255.0 * e));
@@ -284,42 +286,29 @@ pub fn drawCompletion(
     platform.drawRoundedRect(b.x, b.y, b.width, b.height, 6, 0, border, panel_a);
     platform.drawRoundedRect(b.x + 1, b.y + 1, b.width - 2, b.height - 2, 5, 0, bg, panel_a);
 
-    if (lsp.selected >= popup.first and lsp.selected < popup.first + popup.count) {
-        const target_rel_y = @as(f32, @floatFromInt(lsp.selected - popup.first)) * completion_row_height;
-        if (!anim_on or !sel_init.*) {
-            sel_y_state.* = target_rel_y;
-            sel_init.* = true;
-        }
-        const sel_y = b.y + (completion_inset + sel_y_state.*) * scale;
-        const row_h = completion_row_height * scale;
-        platform.drawRoundedRect(b.x + 4, sel_y, b.width - 8, row_h, 4.0, 0, theme.mix(bg, cp.text_primary, 0.135), panel_a);
-    }
-
     var prefix_buf: [512]u8 = undefined;
     const typed_prefix = lsp.currentPrefix(doc, &prefix_buf);
 
     for (lsp.items.items[popup.first..][0..popup.count], popup.first..) |item, index| {
-        const row_h = completion_row_height * scale;
-        const y = b.y + (completion_inset + @as(f32, @floatFromInt(index - popup.first)) * completion_row_height) * scale;
-        if (index == hover_idx or index == pressed_idx) {
-            if (index != lsp.selected or index == pressed_idx) {
-                const amount: f32 = if (index == pressed_idx) 0.20 else 0.08;
-                platform.drawRoundedRect(b.x + 4, y, b.width - 8, row_h, 4.0, 0, theme.mix(bg, cp.text_primary, amount), panel_a);
-            }
+        const row_h = completion_row_height;
+        const y = popup.rowY(index - popup.first);
+        const highlight: f32 = if (index == pressed_idx) 0.20 else if (index == lsp.selected) 0.135 else if (index == hover_idx) 0.08 else 0;
+        if (highlight > 0) {
+            platform.drawRoundedRect(b.x + 4, y, b.width - 8, row_h, 4.0, 0, theme.mix(bg, cp.text_primary, highlight), panel_a);
         }
 
-        const tile_x = b.x + 10.0 * scale;
-        const tile_y = y + (row_h - 16.0 * scale) * 0.5;
-        drawKindIcon(item.kind, tile_x, tile_y, scale, bg, sp, cp, panel_a);
+        const tile_x = b.x + 10.0;
+        const tile_y = y + (row_h - 16.0) * 0.5;
+        drawKindIcon(item.kind, tile_x, tile_y, 1.0, bg, sp, cp, panel_a);
 
-        const label_x = tile_x + 22.0 * scale;
-        const detail_w: f32 = if (item.detail.len == 0) 0 else @min(platform.measureTextUi(item.detail, 2) + 4.0, popup.bounds.width * 0.36);
+        const label_x = tile_x + 22.0;
+        const detail_w = @min(popup.detail_widths[index - popup.first], b.width * 0.36);
         const trailing: f32 = if (detail_w == 0) 12.0 else detail_w + 18.0;
         const steady_avail_w = @max(popup.bounds.width - 32.0 - trailing, 24.0);
         const steady_row_text_h = completion_row_height - 6.0;
 
         const label_ink = if (item.deprecated) cp.text_muted else cp.text_primary;
-        const drawn_label_w = drawHighlightedCodeLabel(label_x, y + 4.0 * scale, steady_avail_w, steady_row_text_h, item.label, typed_prefix, label_ink, cp.text_muted, panel_a);
+        const drawn_label_w = drawHighlightedCodeLabel(label_x, y + 4.0, steady_avail_w, steady_row_text_h, item.label, typed_prefix, label_ink, cp.text_muted, panel_a);
         if (item.deprecated and drawn_label_w > 2.0) {
             platform.drawLine(label_x, y + row_h * 0.5, label_x + @min(drawn_label_w, steady_avail_w), y + row_h * 0.5, 1.0, false, cp.text_muted, panel_a);
         }
@@ -327,26 +316,25 @@ pub fn drawCompletion(
         if (item.label_detail.len > 0 and drawn_label_w + 10.0 < steady_avail_w) {
             const ld_x = label_x + drawn_label_w;
             const ld_w = steady_avail_w - drawn_label_w;
-            platform.drawTextUi(ld_x, y + 4.0 * scale, ld_w, steady_row_text_h, item.label_detail, 2, cp.text_muted, @intFromFloat(@round(205.0 * e)));
+            platform.drawTextUi(ld_x, y + 4.0, ld_w, steady_row_text_h, item.label_detail, 2, cp.text_muted, @intFromFloat(@round(205.0 * e)));
         }
 
         if (detail_w > 0) {
-            platform.drawTextUi(b.x + b.width - detail_w - 10.0, y + 4.0 * scale, detail_w, steady_row_text_h, item.detail, 2, cp.text_muted, @intFromFloat(@round(195.0 * e)));
+            platform.drawTextUi(b.x + b.width - detail_w - 10.0, y + 4.0, detail_w, steady_row_text_h, item.detail, 2, cp.text_muted, @intFromFloat(@round(195.0 * e)));
         }
     }
 
     const len = lsp.items.items.len;
     if (len > popup.count) {
-        const track = (b.height - completion_inset * 2 * scale);
+        const track = (b.height - completion_inset * 2);
         const tscale = track / @as(f32, @floatFromInt(len));
         const size = @max(8, @as(f32, @floatFromInt(popup.count)) * tscale);
         const progress = @as(f32, @floatFromInt(popup.first)) / @as(f32, @floatFromInt(len - popup.count));
-        platform.drawRoundedRect(b.x + b.width - 4.5, b.y + completion_inset * scale + progress * (track - size), 2, size, 1, 0, border, panel_a);
+        platform.drawRoundedRect(b.x + b.width - 4.5, b.y + completion_inset + progress * (track - size), 2, size, 1, 0, border, panel_a);
     }
 
-    if (popup.doc_bounds) |raw_db| {
+    if (popup.doc_bounds) |db| {
         if (lsp.selected < lsp.items.items.len) {
-            const db = motion.originScaleRect(raw_db, raw_db.x, popup.anchor_y, scale);
             drawDocCard(db, lsp.items.items[lsp.selected], bg, border, cp, panel_a);
         }
     }
@@ -461,10 +449,10 @@ const WrapIter = struct {
     }
 };
 
-fn countWrappedSmallLines(text: []const u8, max_w: f32) usize {
+fn countWrappedSmallLines(text: []const u8, max_w: f32, limit: usize) usize {
     var it = WrapIter.init(text, max_w);
     var count: usize = 0;
-    while (it.next() != null) count += 1;
+    while (count < limit and it.next() != null) count += 1;
     return @max(count, 1);
 }
 
@@ -518,7 +506,7 @@ pub fn drawSignatureHelp(
     var place_below = false;
     if (completion_popup) |cp_pop| {
         if (cp_pop.open_above) place_below = true;
-    } else if (anchor.top - vp.y < h + 6.0) {
+    } else if (anchor.top - vp.y - 2.0 < h + 6.0) {
         place_below = true;
     }
     const y = if (place_below)
@@ -700,17 +688,17 @@ pub fn drawHoverPopover(
     var h: f32 = 14.0;
     for (matching_diags[0..matching_count], 0..) |d, idx| {
         if (idx > 0) h += 6.0;
-        const msg_lines = @min(countWrappedSmallLines(d.message, inner_w), 5);
+        const msg_lines = countWrappedSmallLines(d.message, inner_w, 5);
         h += 18.0 + @as(f32, @floatFromInt(msg_lines)) * 15.5;
     }
     if (hover_opt) |hv| {
         if (matching_count > 0) h += 6.0;
-        const hv_lines = @min(countWrappedSmallLines(hv.text, inner_w), 10);
+        const hv_lines = countWrappedSmallLines(hv.text, inner_w, 10);
         h += @as(f32, @floatFromInt(hv_lines)) * 15.5;
     }
     h = std.math.clamp(h, 36.0, @min(260.0, @max(vp.height - 16.0, 40.0)));
 
-    const open_below = (anchor.top - vp.y) < h + 8.0;
+    const open_below = (anchor.top - vp.y - 2.0) < h + 8.0;
     const x = std.math.clamp(anchor.x - 16.0, code_x, @max(code_x, vp.x + vp.width - w - 8.0));
     const y = if (open_below)
         @min(anchor.bottom + 4.0, vp.y + vp.height - h - 4.0)
@@ -757,4 +745,20 @@ pub fn drawHoverPopover(
         _ = drawWrappedSmallLines(x + 10.0, cy, inner_w, max_y, hv.text, cp.text_muted, 245);
     }
     return .{ .x = x, .y = y, .width = w, .height = h };
+}
+
+test "completion rows share coordinates with hit testing after scrolling" {
+    const popup: CompletionPopup = .{
+        .bounds = .{ .x = 20, .y = 63.5, .width = 240, .height = 86 },
+        .doc_bounds = null,
+        .first = 17,
+        .count = 3,
+        .open_above = true,
+    };
+    for (0..popup.count) |row| {
+        try std.testing.expectEqual(row, popup.rowAt(25, popup.rowY(row)).?);
+        try std.testing.expectEqual(row, popup.rowAt(25, popup.rowY(row) + completion_row_height - 0.5).?);
+    }
+    try std.testing.expectEqual(null, popup.rowAt(25, popup.rowY(0) - 0.5));
+    try std.testing.expectEqual(null, popup.rowAt(25, popup.rowY(popup.count)));
 }

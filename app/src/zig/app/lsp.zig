@@ -317,6 +317,10 @@ pub const Manager = struct {
         return self.items.items.len != 0 and context.matches(doc);
     }
 
+    fn hasLocalEmmet(self: *const Manager, doc: *const Document) bool {
+        return self.visible(doc) and self.display_context.?.token == 0 and self.items.items[0].selection != null;
+    }
+
     pub fn currentPrefix(self: *const Manager, doc: *const Document, out: *[types.max_prefix]u8) []const u8 {
         const ctx = self.display_context orelse return "";
         if (ctx.doc != doc or self.items.items.len == 0) return "";
@@ -572,20 +576,21 @@ pub const Manager = struct {
 
     fn beginRequest(self: *Manager, gpa: Allocator, doc: *Document, workspace: ?[]const u8, trigger: ?[]const u8, explicit: bool) !void {
         self.cancelPending(gpa);
-        if (explicit) self.hide();
+        if (explicit and !self.hasLocalEmmet(doc)) self.hide();
         const path = doc.path orelse return;
         const lang = types.language(path) orelse return;
         const selection = doc.cursors.primarySelection();
         if (doc.cursors.items.items.len != 1 or !selection.isEmpty()) return;
+        const report_failure = explicit and !self.hasLocalEmmet(doc);
         if (explicit) self.failure = null;
         const opened = self.ensureDoc(gpa, doc, path, workspace, lang, explicit) catch |err| {
             if (err == error.WorkspaceRestricted) return;
-            if (explicit) self.failure = lang.kind;
+            if (report_failure) self.failure = lang.kind;
             return err;
         };
         errdefer {
             self.pending = null;
-            if (explicit) self.failure = lang.kind;
+            if (report_failure) self.failure = lang.kind;
         }
         const session = self.findSession(opened.token).?;
         self.pending = .{
@@ -792,12 +797,15 @@ pub const Manager = struct {
                 const doc = active_doc orelse return false;
                 if (!pending.context.matches(doc)) return false;
                 const had_items = self.items.items.len != 0;
+                const has_emmet = self.hasLocalEmmet(doc);
                 const result = result_opt orelse {
+                    if (has_emmet) return false;
                     self.hide();
                     if (pending.explicit) self.failure = session.kind;
                     return pending.explicit or had_items;
                 };
                 self.show(gpa, tmp, result, doc, pending.context) catch {
+                    if (has_emmet) return false;
                     self.hide();
                     if (pending.explicit) self.failure = session.kind;
                     return pending.explicit or had_items;
@@ -886,7 +894,7 @@ pub const Manager = struct {
         if (ctx.token != pr.token or pr.item_index >= self.items.items.len) return false;
         const item = &self.items.items[pr.item_index];
         if (!std.mem.eql(u8, item.label, pr.item_label)) return false;
-        const storage = &(self.item_storage orelse return false);
+        const storage = if (self.item_storage) |*arena| arena else return false;
         const allow_extra_edits = ctx.doc.table.revision == (self.initial_context orelse ctx).revision;
         return responses.applyResolvedItem(tmp, storage.allocator(), item, ctx.doc, allow_extra_edits, result);
     }
@@ -1288,10 +1296,11 @@ pub const Manager = struct {
     }
 
     fn show(self: *Manager, gpa: Allocator, tmp: Allocator, result: []const u8, doc: *const Document, context: Context) !void {
-        self.hide();
+        if (!self.hasLocalEmmet(doc)) self.hide();
         if (!try responses.populateCompletions(gpa, tmp, result, doc, context.caret, &self.items, &self.item_storage, &self.is_incomplete)) return;
         self.display_context = context;
         self.initial_context = context;
+        if (self.items.items[0].selection != null) self.is_incomplete = true;
     }
 };
 
@@ -1565,4 +1574,39 @@ test "untrusted documents cannot start automatic or explicit language server ses
     try std.testing.expectEqual(@as(u32, 0), mgr.token);
     try std.testing.expectEqual(@as(usize, 0), mgr.sessions.items.len);
     try std.testing.expect(mgr.takeFailure() == null);
+}
+
+test "LSP merges completion items into an existing Emmet suggestion" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.initFromFileBytes(gpa, 1, "index.html", "div");
+    defer doc.deinit(gpa);
+    try doc.cursors.setSingle(gpa, editor.Selection.caret(3));
+    var mgr: Manager = .{};
+    defer mgr.deinit(gpa);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    const owned = arena.allocator();
+    const edits = try owned.dupe(Edit, &.{.{ .start = 0, .end = 3, .text = "<div></div>" }});
+    mgr.setLocalCompletions(gpa, &doc, 3, arena, &.{.{
+        .kind = 15,
+        .label = "div",
+        .selection = editor.Selection.caret(5),
+        .edits = edits,
+        .primary = 0,
+    }});
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const ctx: Context = .{ .doc = &doc, .token = 1, .revision = doc.table.revision, .caret = 3 };
+    try mgr.show(gpa, scratch.allocator(), "[]", &doc, ctx);
+    try std.testing.expectEqual(@as(usize, 1), mgr.items.items.len);
+    try mgr.show(gpa, scratch.allocator(), "[{\"label\":\"divider\",\"documentation\":\"A separator\"}]", &doc, ctx);
+    try std.testing.expect(mgr.visible(&doc));
+    try std.testing.expectEqual(@as(usize, 2), mgr.items.items.len);
+    try std.testing.expectEqualStrings("A separator", mgr.items.items[1].documentation);
+    const item = mgr.items.items[0];
+    try doc.applyTextEditsWithSelection(gpa, item.edits, item.primary, item.selection, 1);
+    try std.testing.expectEqual(@as(usize, 5), doc.cursors.primarySelection().head);
+    try std.testing.expect(try doc.undo(gpa));
+    const text = try doc.exportBytes(gpa);
+    defer gpa.free(text);
+    try std.testing.expectEqualStrings("div", text);
 }

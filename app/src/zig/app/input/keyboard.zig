@@ -276,7 +276,7 @@ fn scrollEditorShortcut(app: *App, doc: *Document, down: bool, page: bool) void 
 }
 
 fn handleCompletionKey(app: *App, vk: u32, ctrl: bool, shift: bool, alt: bool) bool {
-    if (app.lsp.items.items.len == 0) return false;
+    if (app.lsp.items.items.len == 0 and app.completion_wake == null and app.lsp.pending == null) return false;
     if (ui_lsp.completionEditor(app)) |doc| {
         const completion_key = switch (vk) {
             0x09, 0x0D, 0x1B, 0x21, 0x22, 0x26, 0x28 => true,

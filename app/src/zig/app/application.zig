@@ -5,7 +5,6 @@ const pane_tree = @import("../workspace/pane_tree.zig");
 const ghostty_api = @import("../terminal/ghostty_api.zig");
 const term_sess = @import("../terminal/terminal_session.zig");
 const motion = @import("motion.zig");
-const intellisense_ui = @import("intellisense_ui.zig");
 const config_mod = @import("config.zig");
 
 pub const state = @import("state.zig");
@@ -388,15 +387,7 @@ fn onTick(ctx: ?*anyopaque) callconv(.c) void {
     if (app.scrollbars.tick(now)) any_anim = true;
     if (app.context_menu.isAnimating(now_ms, anim_on)) any_anim = true;
 
-    if (app.completion_was_open and anim_on) {
-        if (now_ms - app.completion_opened_ms < 135.0) any_anim = true;
-        if (app.completion_popup) |popup| {
-            if (app.completion_sel_init and app.lsp.selected >= popup.first and app.lsp.selected < popup.first + popup.count) {
-                const target_rel_y = @as(f32, @floatFromInt(app.lsp.selected - popup.first)) * intellisense_ui.completion_row_height;
-                if (motion.expSmooth(&app.completion_sel_y, target_rel_y, dt_ms, 26.0, 0.25)) any_anim = true;
-            }
-        }
-    }
+    if (app.completion_was_open and anim_on and now_ms - app.completion_opened_ms < 135.0) any_anim = true;
 
     if (app.pane_focus_t < 1.0) {
         if (!anim_on) {

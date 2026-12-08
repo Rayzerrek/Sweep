@@ -1,7 +1,6 @@
 const std = @import("std");
 const editor = @import("../../editor/document.zig");
 const fuzzy = @import("../../workspace/fuzzy.zig");
-const snippet = @import("../snippet.zig");
 const types = @import("types.zig");
 const uri_mod = @import("uri.zig");
 const json_rpc = @import("json_rpc.zig");
@@ -38,7 +37,7 @@ pub const Candidate = struct {
     label: []const u8,
     label_detail: []const u8,
     detail: []const u8,
-    documentation: []const u8,
+    raw_documentation: []const u8,
     filter_text: []const u8,
     sort_text: []const u8,
     raw_item: []const u8,
@@ -216,6 +215,7 @@ pub fn bestCompletions(
     out_incomplete: *bool,
 ) !void {
     out_incomplete.* = false;
+    if (response.len == 0) return error.InvalidCompletion;
     var positions: PositionCache = .{ .table = table };
     const caret_position = uri_mod.positionAt(table, caret) orelse return error.InvalidPosition;
     const line = table.lineRange(caret_position.line);
@@ -286,7 +286,7 @@ pub fn bestCompletions(
         const is_preselect = json_rpc.isTrue(fields.preselect);
         var range = defaults.range orelse fallback;
         const filter = cleanLabel(json_rpc.optionalString(tmp, fields.filterText, 512) orelse label);
-        var text: []const u8 = undefined;
+        var raw_text: ?[]const u8 = null;
         var tier: u8 = 0;
         var score: i32 = 0;
         if (fields.textEdit) |wire| {
@@ -294,13 +294,13 @@ pub fn bestCompletions(
             const edit = try json_rpc.objectFields(tmp, wire, WireEdit);
             range = try primaryRange(tmp, &positions, edit, caret_position.line, caret) orelse continue;
             if (!rankFilter(prefix, filter, caret - range.start, &tier, &score)) continue;
-            text = json_rpc.optionalString(tmp, edit.newText, types.max_edit_text) orelse continue;
+            raw_text = edit.newText orelse continue;
         } else {
             if (!rankFilter(prefix, filter, caret - range.start, &tier, &score)) continue;
-            const insertion = if (defaults.range != null) fields.textEditText orelse fields.insertText else fields.insertText;
-            text = if (insertion) |value| json_rpc.jsonString(tmp, value, types.max_edit_text) orelse continue else label;
+            raw_text = if (defaults.range != null) fields.textEditText orelse fields.insertText else fields.insertText;
         }
 
+        const fallback_text = label;
         var label_detail: []const u8 = "";
         var detail: []const u8 = "";
         if (fields.labelDetails) |ld| {
@@ -330,26 +330,17 @@ pub fn bestCompletions(
             detail = "";
         }
 
-        var documentation: []const u8 = "";
-        if (fields.documentation) |doc_raw| {
-            if (extractDocString(tmp, doc_raw)) |doc_text| {
-                documentation = snippet.cleanMarkdown(tmp, doc_text, 1024) catch "";
-            }
-        }
-
-        const is_deprecated = json_rpc.isTrue(fields.deprecated) or hasDeprecatedTag(tmp, fields.tags);
-
         var candidate: Candidate = .{
             .kind = kind,
             .insert_format = @intCast(format),
-            .deprecated = is_deprecated,
+            .deprecated = false,
             .tier = tier,
             .preselect = is_preselect,
             .score = score,
             .label = label,
             .label_detail = label_detail,
             .detail = detail,
-            .documentation = documentation,
+            .raw_documentation = fields.documentation orelse "",
             .filter_text = filter,
             .sort_text = sort_text,
             .raw_item = raw,
@@ -357,10 +348,15 @@ pub fn bestCompletions(
         };
         const rank = ranked.insertion(&candidate);
         if (rank == types.max_items) continue;
-        candidate.edit_set.edits[0] = .{ .start = range.start, .end = range.end, .text = text };
+        candidate.edit_set.edits[0] = .{
+            .start = range.start,
+            .end = range.end,
+            .text = if (raw_text) |value| json_rpc.jsonString(tmp, value, types.max_edit_text) orelse continue else fallback_text,
+        };
         if (fields.additionalTextEdits) |extra| {
             if (!try addEdits(tmp, &positions, extra, &candidate.edit_set)) continue;
         }
+        candidate.deprecated = json_rpc.isTrue(fields.deprecated) or hasDeprecatedTag(tmp, fields.tags);
         ranked.put(rank, &candidate);
     }
 }

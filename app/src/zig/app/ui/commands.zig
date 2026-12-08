@@ -199,11 +199,11 @@ pub fn executeCommand(app: *App, cmd: CommandId) void {
         .trigger_suggest => {
             if (ui_lsp.completionEditor(app)) |doc| {
                 if (ui_lsp.tryCssFrameworkCompletion(app, doc, true)) return;
+                ui_lsp.dismissCompletion(app);
+                const has_emmet = ui_lsp.tryEmmetCompletion(app, doc);
                 if (app.lsp_enabled and lsp_mod.supports(doc.path orelse "") and doc.cursors.items.items.len == 1 and doc.cursors.primarySelection().isEmpty()) {
-                    app.completion_wake = null;
-                    ui_lsp.dismissCompletion(app);
                     app.lsp.requestExplicit(app.gpa, doc, app.tree.root_path) catch {};
-                    ui_lsp.reportLspFailure(app);
+                    if (!has_emmet) ui_lsp.reportLspFailure(app);
                 }
             }
         },

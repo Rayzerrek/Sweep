@@ -134,6 +134,7 @@ pub const CompletionWake = struct {
     head: usize,
     deadline: i64,
     trigger: ?u8,
+    request_lsp: bool,
 };
 
 pub const CompletionPopup = intellisense_ui.CompletionPopup;
@@ -279,8 +280,6 @@ pub const App = struct {
     completion_pressed: ?usize = null,
     completion_opened_ms: f64 = 0,
     completion_was_open: bool = false,
-    completion_sel_y: f32 = 0,
-    completion_sel_init: bool = false,
     tab_size_overridden: bool = false,
 
     // Scratch buffers reused across frames (zero per-frame heap churn for normal lines).

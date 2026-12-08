@@ -85,6 +85,63 @@ fn leadingIndent(line: []const u8) []const u8 {
     return line[0..i];
 }
 
+pub const Suggestion = struct {
+    label: []const u8,
+    start: usize,
+    end: usize,
+    expansion: ExpandResult,
+};
+
+pub fn suggest(doc: *Document, gpa: std.mem.Allocator, arena: std.mem.Allocator) !?Suggestion {
+    if (formatFromPath(doc.path) == .none or doc.usesLargeFileMode() or doc.cursors.items.items.len != 1) return null;
+    const sel = doc.cursors.primarySelection();
+    if (!sel.isEmpty() or sel.head == 0) return null;
+    const prev = doc.table.byteAt(sel.head - 1) orelse return null;
+    if (std.ascii.isWhitespace(prev)) return null;
+    if (doc.table.byteAt(sel.head)) |next| {
+        if (std.ascii.isAlphanumeric(next) or std.mem.indexOfScalar(u8, "_-.$#*+^%:@", next) != null or next >= 0x80) return null;
+    }
+
+    var buf: [2048]u8 = undefined;
+    const line = doc.table.offsetToLineCol(sel.head).line;
+    const lr = doc.table.lineRange(line);
+    if (sel.head <= lr.start or sel.head > lr.end or sel.head - lr.start > buf.len) return null;
+    const prefix = buf[0..doc.table.copyRange(lr.start, sel.head, &buf)];
+    try doc.ensureSyntaxStateBefore(gpa, line);
+    const syn = context.resolveSyntax(&doc.table, doc.path, doc.syntax_cache.stateBeforeLine(line), line, prefix);
+    const span = context.extractAbbreviation(prefix, syn) orelse return null;
+    const abbreviation = prefix[span.start..span.end];
+    const before = std.mem.trimEnd(u8, prefix[0..span.start], " \t");
+    if (syn == .css) {
+        if (before.len > 0 and before[before.len - 1] != '{' and before[before.len - 1] != ';') return null;
+        if (doc.table.byteAt(sel.head) == '{') return null;
+    } else {
+        // Keep ordinary markup text and inline JavaScript from capturing Enter.
+        if (before.len > 0 and (before[before.len - 1] != '>' or std.mem.indexOfScalar(u8, before, '<') == null)) return null;
+        if (std.mem.indexOfAny(u8, abbreviation, ".#>+^*[]{}:()!") == null and
+            !markup.isHtmlOrSvgTag(abbreviation) and !markup.hasSnippet(abbreviation) and
+            std.mem.indexOfScalar(u8, abbreviation, '-') == null) return null;
+    }
+    var expanded = try expand(arena, abbreviation, .{
+        .syntax = syn,
+        .line_ending = doc.lineEnding().bytes(),
+        .base_indent = leadingIndent(prefix[0..span.start]),
+        .tab_size = doc.tab_size,
+        .insert_spaces = doc.insert_spaces,
+    }) orelse return null;
+    if (syn == .css and doc.table.byteAt(sel.head) == ';' and std.mem.endsWith(u8, expanded.text, ";")) {
+        expanded.text = expanded.text[0 .. expanded.text.len - 1];
+        expanded.anchor = @min(expanded.anchor, expanded.text.len);
+        expanded.head = @min(expanded.head, expanded.text.len);
+    }
+    return .{
+        .label = try arena.dupe(u8, abbreviation),
+        .start = lr.start + span.start,
+        .end = lr.start + span.end,
+        .expansion = expanded,
+    };
+}
+
 pub fn expandInDocument(doc: *Document, gpa: std.mem.Allocator, timestamp_ms: i64) !bool {
     if (doc.usesLargeFileMode()) return false;
     if (formatFromPath(doc.path) == .none) return false;
@@ -140,6 +197,7 @@ pub fn expandInDocument(doc: *Document, gpa: std.mem.Allocator, timestamp_ms: i6
         } else blk: {
             if (line_heap == null or line_heap.?.len < prefix_len) {
                 if (line_heap) |h| gpa.free(h);
+                line_heap = null;
                 line_heap = try gpa.alloc(u8, prefix_len);
             }
             _ = doc.table.copyRange(lr.start, sel.head, line_heap.?[0..prefix_len]);
@@ -378,4 +436,51 @@ test "Emmet Document integration supports undo/redo, multi-cursor, CRLF, and tra
     defer ws_doc.deinit(gpa);
     ws_doc.cursors.items.items[0] = Selection.caret(4);
     try std.testing.expect(!try expandInDocument(&ws_doc, gpa, 100));
+}
+
+test "Emmet suggestions keep the full abbreviation and preserve editor formatting" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.initFromFileBytes(gpa, 1, "index.html", "<main>\r\n\tul>li.item*2\r\n</main>");
+    defer doc.deinit(gpa);
+    doc.tab_size = 4;
+    doc.insert_spaces = false;
+    const line = doc.table.lineRange(1);
+    try doc.cursors.setSingle(gpa, Selection.caret(line.end));
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const result = (try suggest(&doc, gpa, arena.allocator())).?;
+    try std.testing.expectEqualStrings("ul>li.item*2", result.label);
+    try std.testing.expectEqual(line.start + 1, result.start);
+    try std.testing.expectEqualStrings("<ul>\r\n\t\t<li class=\"item\"></li>\r\n\t\t<li class=\"item\"></li>\r\n\t</ul>", result.expansion.text);
+    try doc.cursors.setSingle(gpa, Selection.caret(line.end - 1));
+    try std.testing.expect(try suggest(&doc, gpa, arena.allocator()) == null);
+}
+
+test "Emmet suggestions preserve CSS semicolons and skip inline values" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.initFromFileBytes(gpa, 1, "style.css", ".x { df; color: red }");
+    defer doc.deinit(gpa);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    try doc.cursors.setSingle(gpa, Selection.caret(7));
+    const result = (try suggest(&doc, gpa, arena.allocator())).?;
+    try std.testing.expectEqualStrings("display: flex", result.expansion.text);
+    try doc.cursors.setSingle(gpa, Selection.caret(18));
+    try std.testing.expect(try suggest(&doc, gpa, arena.allocator()) == null);
+}
+
+test "Emmet suggestions skip ordinary markup text and inline JSX expressions" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    for ([_][2][]const u8{
+        .{ "index.html", "Welcome" },
+        .{ "index.html", "<p>Use a" },
+        .{ "page.tsx", "if (a>b)" },
+    }) |input| {
+        var doc = try Document.initFromFileBytes(gpa, 1, input[0], input[1]);
+        defer doc.deinit(gpa);
+        try doc.cursors.setSingle(gpa, Selection.caret(input[1].len));
+        try std.testing.expect(try suggest(&doc, gpa, arena.allocator()) == null);
+    }
 }

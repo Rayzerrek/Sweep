@@ -130,6 +130,7 @@ pub fn wordByte(c: u8) bool {
 pub const Item = struct {
     kind: u8,
     insert_format: u8 = 1,
+    selection: ?editor.Selection = null,
     deprecated: bool = false,
     resolved: bool = false,
     label: []const u8,

@@ -274,15 +274,21 @@ pub fn populateCompletions(
     var incomplete = false;
     try completion.bestCompletions(tmp, result, &doc.table, caret, &parsed, &incomplete);
     if (parsed.len == 0) return false;
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    errdefer arena.deinit();
-    errdefer items.clearRetainingCapacity();
-    const owned = arena.allocator();
-    try items.ensureUnusedCapacity(gpa, parsed.len);
+    const previous_len = items.items.len;
+    const available = @min(parsed.len, types.max_items - previous_len);
+    if (available == 0) return false;
+    try items.ensureUnusedCapacity(gpa, available);
+    if (storage.* == null) storage.* = .init(gpa);
+    errdefer items.shrinkRetainingCapacity(previous_len);
+    const owned = storage.*.?.allocator();
     var text_bytes: usize = 0;
-    for (parsed.order[0..parsed.len]) |slot| {
+    for (parsed.order[0..available]) |slot| {
         const candidate = &parsed.items[slot];
-        var needed = candidate.label.len + candidate.label_detail.len + candidate.detail.len + candidate.documentation.len + candidate.filter_text.len;
+        const documentation = if (completion.extractDocString(tmp, candidate.raw_documentation)) |doc_text|
+            snippet.cleanMarkdown(tmp, doc_text, 1024) catch ""
+        else
+            "";
+        var needed = candidate.label.len + candidate.label_detail.len + candidate.detail.len + documentation.len + candidate.filter_text.len;
         for (candidate.edit_set.edits[0..candidate.edit_set.len]) |edit| needed += edit.text.len;
         if (needed > types.max_retained_text - text_bytes) continue;
         const edits = try owned.dupe(Edit, candidate.edit_set.edits[0..candidate.edit_set.len]);
@@ -295,11 +301,11 @@ pub fn populateCompletions(
             .kind = candidate.kind,
             .insert_format = candidate.insert_format,
             .deprecated = candidate.deprecated,
-            .resolved = candidate.documentation.len != 0,
+            .resolved = documentation.len != 0,
             .label = try owned.dupe(u8, candidate.label),
             .label_detail = if (candidate.label_detail.len != 0) try owned.dupe(u8, candidate.label_detail) else "",
             .detail = if (candidate.detail.len != 0) try owned.dupe(u8, candidate.detail) else "",
-            .documentation = if (candidate.documentation.len != 0) try owned.dupe(u8, candidate.documentation) else "",
+            .documentation = if (documentation.len != 0) try owned.dupe(u8, documentation) else "",
             .filter_text = if (candidate.filter_text.len != 0) try owned.dupe(u8, candidate.filter_text) else "",
             .raw_item = raw_copy,
             .edits = edits,
@@ -307,9 +313,8 @@ pub fn populateCompletions(
         });
         text_bytes += needed + raw_copy.len;
     }
-    storage.* = arena;
     is_incomplete.* = incomplete;
-    return true;
+    return items.items.len > previous_len;
 }
 
 pub fn retargetCompletions(doc: *const Document, prev_caret: usize, caret: usize, items: *std.ArrayList(Item)) bool {

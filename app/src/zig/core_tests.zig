@@ -18,6 +18,7 @@ test {
     _ = @import("app/formatter.zig");
     _ = @import("app/motion.zig");
     _ = @import("app/editor_view.zig");
+    _ = @import("app/intellisense_ui.zig");
     _ = @import("app/tab_bar.zig");
     _ = @import("app/session.zig");
     _ = @import("workspace/fuzzy.zig");
