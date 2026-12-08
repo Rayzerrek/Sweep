@@ -86,6 +86,7 @@ pub const Cache = struct {
 
 fn detectWorkspace(gpa: std.mem.Allocator, root: []const u8) Detected {
     var io_impl: std.Io.Threaded = .init_single_threaded;
+    defer io_impl.deinit();
     const io = io_impl.io();
     const cwd = std.Io.Dir.cwd();
 
@@ -197,25 +198,31 @@ pub fn detectFromPackageJson(bytes: []const u8) Detected {
 
 /// Detects CDN links or `@import` directives inside the first chunk of a document.
 pub fn detectFromHtmlHead(head_bytes: []const u8) Detected {
-    var d = Detected{};
-    if (containsIgnoreCase(head_bytes, "cdn.tailwindcss.com") or
-        containsIgnoreCase(head_bytes, "tailwindcss"))
+    return mergeFromHtmlHead(.{}, head_bytes);
+}
+
+/// Merges CDN detections from `head_bytes` into `existing`, skipping checks for
+/// frameworks already detected in the workspace.
+pub fn mergeFromHtmlHead(existing: Detected, head_bytes: []const u8) Detected {
+    var d = existing;
+    if (!d.tailwind and (containsIgnoreCase(head_bytes, "cdn.tailwindcss.com") or
+        containsIgnoreCase(head_bytes, "tailwindcss")))
     {
         d.tailwind = true;
     }
-    if (containsIgnoreCase(head_bytes, "bootstrap.min.css") or
+    if (!d.bootstrap and (containsIgnoreCase(head_bytes, "bootstrap.min.css") or
         containsIgnoreCase(head_bytes, "bootstrap.css") or
-        containsIgnoreCase(head_bytes, "cdn.jsdelivr.net/npm/bootstrap"))
+        containsIgnoreCase(head_bytes, "cdn.jsdelivr.net/npm/bootstrap")))
     {
         d.bootstrap = true;
     }
-    if (containsIgnoreCase(head_bytes, "bulma.min.css") or
+    if (!d.bulma and (containsIgnoreCase(head_bytes, "bulma.min.css") or
         containsIgnoreCase(head_bytes, "bulma.css") or
-        containsIgnoreCase(head_bytes, "npm/bulma"))
+        containsIgnoreCase(head_bytes, "npm/bulma")))
     {
         d.bulma = true;
     }
-    if (containsIgnoreCase(head_bytes, "daisyui")) {
+    if (!d.daisyui and containsIgnoreCase(head_bytes, "daisyui")) {
         d.daisyui = true;
     }
     return d;
@@ -570,6 +577,11 @@ test "CSS framework detection from package.json and HTML head" {
     try std.testing.expect(hd.tailwind);
     try std.testing.expect(hd.bulma);
     try std.testing.expect(!hd.bootstrap);
+
+    // Merging HTML CDN detections preserves existing workspace frameworks
+    const merged = mergeFromHtmlHead(.{ .tailwind = true }, "<link href=\"bootstrap.min.css\">");
+    try std.testing.expect(merged.tailwind);
+    try std.testing.expect(merged.bootstrap);
 }
 
 test "Class context extraction detects HTML, JSX className, helper calls, and CSS @apply" {
@@ -612,6 +624,11 @@ test "Tailwind, Bootstrap, Bulma, and DaisyUI completion ranking is bounded and 
     try std.testing.expectEqualStrings("hover:bg-blue-500", items.items[1].label);
     try std.testing.expectEqual(@as(usize, 10), items.items[0].edits[0].start);
     try std.testing.expectEqual(@as(usize, 25), items.items[0].edits[0].end);
+
+    // Stacked Tailwind variant prefix completion
+    try complete(arena.allocator(), .{ .tailwind = true }, "sm:hov", 0, 6, &items);
+    try std.testing.expect(items.items.len > 0);
+    try std.testing.expectEqualStrings("sm:hover:", items.items[0].label);
 
     // Tailwind spacing
     try complete(arena.allocator(), .{ .tailwind = true }, "p-4", 0, 3, &items);

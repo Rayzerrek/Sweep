@@ -1,14 +1,18 @@
 const std = @import("std");
-const context = @import("context.zig");
 
-pub const Syntax = context.Syntax;
+pub const Mode = enum {
+    html,
+    jsx,
+    svelte,
+    xml,
+};
 
 pub const max_ast_nodes: usize = 512;
 pub const max_expanded_nodes: usize = 1000;
 pub const max_output_bytes: usize = 64 * 1024;
 
 pub const FormatOptions = struct {
-    syntax: Syntax,
+    mode: Mode,
     line_ending: []const u8 = "\n",
     base_indent: []const u8 = "",
     tab_size: u8 = 2,
@@ -431,11 +435,16 @@ const Parser = struct {
     fn parseElement(self: *Parser) ParseError!usize {
         var node = Node{ .kind = .element };
 
-        // 1. Optional tag name (may include `:variant` snippet key and `$` numbering).
+        // 1. Optional tag name (may include `:variant` or `+` snippet key and `$` numbering).
         const tag_start = self.pos;
         if (self.pos < self.tree.src.len and isTagStart(self.tree.src[self.pos])) {
             self.pos += 1;
             while (self.pos < self.tree.src.len and isTagChar(self.tree.src[self.pos])) : (self.pos += 1) {}
+            if (self.pos < self.tree.src.len and self.tree.src[self.pos] == '+' and
+                snippets.has(self.tree.src[tag_start .. self.pos + 1]))
+            {
+                self.pos += 1;
+            }
             node.tag = self.tree.src[tag_start..self.pos];
         }
 
@@ -516,7 +525,13 @@ const Parser = struct {
                     const quote = val_ch;
                     self.pos += 1;
                     const vs = self.pos;
-                    while (self.pos < src.len and src[self.pos] != quote) : (self.pos += 1) {}
+                    while (self.pos < src.len and src[self.pos] != quote) {
+                        if (src[self.pos] == '\\' and self.pos + 1 < src.len) {
+                            self.pos += 2;
+                            continue;
+                        }
+                        self.pos += 1;
+                    }
                     if (self.pos >= src.len) return error.InvalidAbbrev;
                     const attr_val = src[vs..self.pos];
                     self.pos += 1;
@@ -776,11 +791,11 @@ const Emitter = struct {
         var tag_buf: [128]u8 = undefined;
         const tag_name = try formatNumberedSlice(resolved_raw_tag, num_ctx, &tag_buf);
 
-        const is_void = self.opts.syntax != .xml and void_tags.has(tag_name);
+        const is_void = self.opts.mode != .xml and void_tags.has(tag_name);
         const has_explicit_children = node.first_child >= 0;
         const has_snippet_children = snip != null and snip.?.child_tag != null;
         const has_children = has_explicit_children or has_snippet_children;
-        const is_self_closing_xml = self.opts.syntax == .xml and !has_children and node.text.len == 0;
+        const is_self_closing_xml = self.opts.mode == .xml and !has_children and node.text.len == 0;
 
         try self.appendByte('<');
         try self.appendSlice(tag_name);
@@ -794,7 +809,7 @@ const Emitter = struct {
 
         // Emit class / className attribute if present.
         if (node.classes_len > 0) {
-            const class_attr = if (self.opts.syntax == .jsx) " className=\"" else " class=\"";
+            const class_attr = if (self.opts.mode == .jsx) " className=\"" else " class=\"";
             try self.appendSlice(class_attr);
             const cls_slice = self.tree.classes.slice()[node.classes_start .. node.classes_start + node.classes_len];
             for (cls_slice, 0..) |cls, ci| {
@@ -819,7 +834,7 @@ const Emitter = struct {
         }
 
         if (is_void) {
-            if (self.opts.syntax == .jsx) {
+            if (self.opts.mode == .jsx) {
                 try self.appendSlice(" />");
             } else {
                 try self.appendByte('>');
@@ -889,11 +904,11 @@ const Emitter = struct {
     }
 
     fn emitEmptyElement(self: *Emitter, tag: []const u8) !void {
-        const is_void = self.opts.syntax != .xml and void_tags.has(tag);
+        const is_void = self.opts.mode != .xml and void_tags.has(tag);
         try self.appendByte('<');
         try self.appendSlice(tag);
         if (is_void) {
-            if (self.opts.syntax == .jsx) {
+            if (self.opts.mode == .jsx) {
                 try self.appendSlice(" />");
             } else {
                 try self.appendByte('>');
@@ -915,7 +930,7 @@ const Emitter = struct {
         is_bool: bool,
         num_ctx: NumberCtx,
     ) !void {
-        const mapped_name = if (self.opts.syntax == .jsx) blk: {
+        const mapped_name = if (self.opts.mode == .jsx) blk: {
             if (std.mem.eql(u8, raw_name, "class")) break :blk "className";
             if (std.mem.eql(u8, raw_name, "for")) break :blk "htmlFor";
             break :blk raw_name;
@@ -1117,9 +1132,9 @@ fn expandHtml5Boilerplate(gpa: std.mem.Allocator, opts: FormatOptions) error{Out
 }
 
 pub fn expand(gpa: std.mem.Allocator, abbrev: []const u8, opts: FormatOptions) error{OutOfMemory}!?ExpandResult {
-    if (abbrev.len == 0 or opts.syntax == .none or opts.syntax == .css) return null;
+    if (abbrev.len == 0) return null;
 
-    if (opts.syntax != .xml and (std.mem.eql(u8, abbrev, "!") or std.mem.eql(u8, abbrev, "html:5"))) {
+    if (opts.mode == .html and (std.mem.eql(u8, abbrev, "!") or std.mem.eql(u8, abbrev, "html:5"))) {
         return try expandHtml5Boilerplate(gpa, opts);
     }
 

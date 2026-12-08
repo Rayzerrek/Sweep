@@ -56,17 +56,26 @@ pub fn expand(gpa: std.mem.Allocator, abbrev: []const u8, opts: ExpandOptions) e
             .anchor = res.anchor,
             .head = res.head,
         } else null,
-        .html, .jsx, .svelte, .xml => if (try markup.expand(gpa, abbrev, .{
-            .syntax = opts.syntax,
-            .line_ending = opts.line_ending,
-            .base_indent = opts.base_indent,
-            .tab_size = opts.tab_size,
-            .insert_spaces = opts.insert_spaces,
-        })) |res| .{
-            .text = res.text,
-            .anchor = res.anchor,
-            .head = res.head,
-        } else null,
+        .html, .jsx, .svelte, .xml => {
+            const mode: markup.Mode = switch (opts.syntax) {
+                .html => .html,
+                .jsx => .jsx,
+                .svelte => .svelte,
+                .xml => .xml,
+                .none, .css => unreachable,
+            };
+            return if (try markup.expand(gpa, abbrev, .{
+                .mode = mode,
+                .line_ending = opts.line_ending,
+                .base_indent = opts.base_indent,
+                .tab_size = opts.tab_size,
+                .insert_spaces = opts.insert_spaces,
+            })) |res| .{
+                .text = res.text,
+                .anchor = res.anchor,
+                .head = res.head,
+            } else null;
+        },
     };
 }
 
@@ -230,6 +239,10 @@ test "Emmet HTML expansion handles nesting, siblings, climb-up, grouping, number
     try expectExpand(gpa, "table>.r>.c", .{ .syntax = .html }, "<table>\n  <tr class=\"r\">\n    <td class=\"c\"></td>\n  </tr>\n</table>", null);
 
     try expectExpand(gpa, "a[href=\"/home\" data-nav disabled]{Home}", .{ .syntax = .html }, "<a href=\"/home\" data-nav disabled>Home</a>", null);
+    try expectExpand(gpa, "a[title=\"say \\\"hi\\\"\"]", .{ .syntax = .html }, "<a href=\"\" title=\"say \\\"hi\\\"\"></a>", 9);
+    try expectExpand(gpa, "ul+", .{ .syntax = .html }, "<ul>\n  <li></li>\n</ul>", 11);
+    try expectExpand(gpa, "dl+", .{ .syntax = .html }, "<dl>\n  <dt></dt>\n  <dd></dd>\n</dl>", 11);
+    try expectExpand(gpa, "div>ul+", .{ .syntax = .html }, "<div>\n  <ul>\n    <li></li>\n  </ul>\n</div>", 21);
     try expectExpand(gpa, "a.btn", .{ .syntax = .html }, "<a class=\"btn\" href=\"\"></a>", 21);
     try expectExpand(gpa, "img", .{ .syntax = .html }, "<img src=\"\" alt=\"\">", 10);
 
@@ -307,6 +320,12 @@ test "Emmet context detection isolates Svelte regions, HTML embedded tags, and J
     try std.testing.expectEqual(Syntax.svelte, checkSvelte(&svelte_doc, 3, 8)); // markup
     try std.testing.expectEqual(Syntax.none, checkSvelte(&svelte_doc, 4, 12)); // inside tag attr
     try std.testing.expectEqual(Syntax.css, checkSvelte(&svelte_doc, 7, 9)); // inside <style>
+
+    // `!` boilerplate is HTML-only (not JSX or Svelte)
+    try std.testing.expect(context.extractAbbreviation("!", .jsx) == null);
+    try std.testing.expect(context.extractAbbreviation("!", .svelte) == null);
+    try std.testing.expect(context.extractAbbreviation("ul+", .html) != null);
+    try std.testing.expect(context.extractAbbreviation("div>ul+", .html) != null);
 
     // JSX false-positive guards
     try std.testing.expect(context.extractAbbreviation("  console.log", .jsx) == null);

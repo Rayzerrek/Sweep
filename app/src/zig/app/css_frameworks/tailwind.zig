@@ -427,15 +427,17 @@ pub fn collect(token: []const u8, collector: anytype) void {
     const variant_prefix = if (colon) |c| token[0 .. c + 1] else "";
     const base_query = if (colon) |c| token[c + 1 ..] else token;
 
-    // 1. Variant prefixes when no `:` yet or matching partial variant name.
-    if (colon == null and base_query.len > 0) {
+    // 1. Variant prefixes (supports stacked prefixes like `sm:hov` -> `sm:hover:`).
+    var label_buf: [96]u8 = undefined;
+    if (base_query.len > 0) {
         for (variants) |v| {
-            collector.offer("Tailwind", v.class, v.css, v.kind);
+            if (variant_prefix.len > 0 and std.mem.indexOf(u8, variant_prefix, v.class) != null) continue;
+            const lbl = joinVariant(&label_buf, variant_prefix, v.class) orelse continue;
+            collector.offer("Tailwind", lbl, v.css, v.kind);
         }
     }
 
     // 2. Static utilities (prefixed with any typed variants like `hover:`).
-    var label_buf: [96]u8 = undefined;
     for (static_entries) |e| {
         const lbl = joinVariant(&label_buf, variant_prefix, e.class) orelse continue;
         collector.offer("Tailwind", lbl, e.css, e.kind);

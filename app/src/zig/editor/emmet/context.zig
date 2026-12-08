@@ -460,7 +460,7 @@ fn extractMarkupAbbreviation(line_prefix: []const u8, syn: Syntax) ?Abbreviation
     if (line_prefix[line_prefix.len - 1] == '!') {
         const start = line_prefix.len - 1;
         if (start == 0 or std.ascii.isWhitespace(line_prefix[start - 1]) or line_prefix[start - 1] == '>') {
-            if (syn != .xml) return .{ .start = start, .end = line_prefix.len };
+            if (syn == .html) return .{ .start = start, .end = line_prefix.len };
         }
         return null;
     }
@@ -522,9 +522,11 @@ fn extractMarkupAbbreviation(line_prefix: []const u8, syn: Syntax) ?Abbreviation
     // Must start with tag letter, `.`, `#`, `(`, or `$`? (Emmet starts with tag, `.`, `#`, `(`)
     const first = abbrev[0];
     if (!std.ascii.isAlphabetic(first) and first != '.' and first != '#' and first != '(') return null;
-    // Reject trailing binary operators (`div>`, `div+`, `div^`, `div*`, `div.`, `div#`).
+    // Reject trailing binary operators (`div>`, `div+`, `div^`, `div*`, `div.`, `div#`),
+    // while allowing `+` snippets like `ul+`, `ol+`, `dl+`, `table+`.
     const last = abbrev[abbrev.len - 1];
-    if (last == '>' or last == '+' or last == '^' or last == '*' or last == '.' or last == '#' or last == '(') return null;
+    if (last == '>' or last == '^' or last == '*' or last == '.' or last == '#' or last == '(') return null;
+    if (last == '+' and !isTrailingPlusSnippet(abbrev)) return null;
 
     // Never expand immediately after `<` or `</` (user is typing a literal tag).
     if (i > 0 and line_prefix[i - 1] == '<') return null;
@@ -542,6 +544,13 @@ fn extractMarkupAbbreviation(line_prefix: []const u8, syn: Syntax) ?Abbreviation
 
     if (syn == .jsx and !isSafeJsxAbbreviation(line_prefix, i, abbrev)) return null;
     return .{ .start = i, .end = line_prefix.len };
+}
+
+fn isTrailingPlusSnippet(abbrev: []const u8) bool {
+    if (abbrev.len < 2 or abbrev[abbrev.len - 1] != '+') return false;
+    var s = abbrev.len - 1;
+    while (s > 0 and (std.ascii.isAlphanumeric(abbrev[s - 1]) or abbrev[s - 1] == '-' or abbrev[s - 1] == '_')) : (s -= 1) {}
+    return markup.hasSnippet(abbrev[s..]);
 }
 
 fn isEmmetGroupParen(line_prefix: []const u8, close_idx: usize) bool {

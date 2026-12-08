@@ -179,12 +179,12 @@ pub fn tryCssFrameworkCompletion(app: *App, doc: *Document, allow_empty_token: b
     if (!allow_empty_token and ctx.token.len == 0) return false;
 
     var detected = app.css_frameworks.resolveWorkspace(app.gpa, app.tree.root_path);
-    if (!detected.any() and fmt == .html) {
+    if (fmt == .html) {
         var head_buf: [2048]u8 = undefined;
         const head_len = @min(doc.table.totalBytes(), head_buf.len);
         if (head_len > 0) {
             _ = doc.table.copyRange(0, head_len, head_buf[0..head_len]);
-            detected = css_frameworks.detectFromHtmlHead(head_buf[0..head_len]);
+            detected = css_frameworks.mergeFromHtmlHead(detected, head_buf[0..head_len]);
         }
     }
     if (!detected.any()) return false;
@@ -204,14 +204,19 @@ pub fn tryCssFrameworkCompletion(app: *App, doc: *Document, allow_empty_token: b
     };
 
     const was_open = app.lsp.visible(doc);
-    const has_items = items.items.len > 0;
+    if (items.items.len == 0) {
+        arena.deinit();
+        if (was_open) dismissCompletion(app);
+        return false;
+    }
+
     app.completion_wake = null;
     app.lsp.setLocalCompletions(app.gpa, doc, sel.head, arena, items.items);
     app.completion_popup = null;
     app.completion_first = 0;
     app.completion_hover = null;
     app.completion_pressed = null;
-    if (!was_open or !has_items) {
+    if (!was_open) {
         app.completion_was_open = false;
         app.completion_sel_init = false;
     }
