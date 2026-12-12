@@ -35,6 +35,10 @@ void FontManager::shutdown() {
     uiCodeBold.Reset();
     uiTitle.Reset();
     uiCaptionIcon.Reset();
+    fileIcons.Reset();
+    if (fileIconLoader) dwrite->UnregisterFontFileLoader(fileIconLoader.Get());
+    fileIconLoader.Reset();
+    triedFileIcons = false;
     typography.Reset();
     systemFonts.Reset();
     dwrite.Reset();
@@ -105,6 +109,36 @@ HRESULT FontManager::buildUiFonts() {
         }
     }
     return hr;
+}
+
+IDWriteTextFormat* FontManager::fileIconFont() {
+    // Avoid loading a font for sessions without a tree, and never retry per row.
+    if (triedFileIcons) return fileIcons.Get();
+    triedFileIcons = true;
+    SweepComPtr<IDWriteFactory5> factory;
+    if (FAILED(dwrite.As(factory))) return nullptr;
+    const HMODULE module = GetModuleHandleW(nullptr);
+    const HRSRC res = FindResourceW(module, MAKEINTRESOURCEW(2), MAKEINTRESOURCEW(10));
+    if (!res) return nullptr;
+    const void* data = LockResource(LoadResource(module, res));
+    if (!data) return nullptr;
+    SweepComPtr<IDWriteInMemoryFontFileLoader> loader;
+    if (FAILED(factory->CreateInMemoryFontFileLoader(&loader)) ||
+        FAILED(factory->RegisterFontFileLoader(loader.Get()))) return nullptr;
+    fileIconLoader = loader;
+    SweepComPtr<IDWriteFontFile> file;
+    SweepComPtr<IDWriteFontSetBuilder1> builder;
+    SweepComPtr<IDWriteFontSet> set;
+    SweepComPtr<IDWriteFontCollection1> collection;
+    if (FAILED(loader->CreateInMemoryFontFileReference(factory.Get(), data, SizeofResource(module, res), nullptr, &file)) ||
+        FAILED(factory->CreateFontSetBuilder(&builder)) || FAILED(builder->AddFontFile(file.Get())) ||
+        FAILED(builder->CreateFontSet(&set)) || FAILED(factory->CreateFontCollectionFromFontSet(set.Get(), &collection)) ||
+        FAILED(factory->CreateTextFormat(L"devicon", collection.Get(), DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                                         DWRITE_FONT_STRETCH_NORMAL, 15.0f, L"en-us", &fileIcons))) return nullptr;
+    fileIcons->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    fileIcons->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    fileIcons->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    return fileIcons.Get();
 }
 
 IDWriteTextFormat* FontManager::uiFont(uint32_t styleFlags) const {

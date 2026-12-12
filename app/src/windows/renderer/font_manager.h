@@ -1,6 +1,6 @@
 #pragma once
 #include "windows_com.h"
-#include <dwrite.h>
+#include <dwrite_3.h>
 #include <d2d1.h>
 #include <stdint.h>
 
@@ -18,6 +18,7 @@ public:
     IDWriteTextFormat* editorFont(uint32_t styleFlags) const { return editorFonts[styleFlags & 3].Get(); }
     IDWriteTextFormat* terminalFont(uint32_t styleFlags) const { return terminalFonts[styleFlags & 3].Get(); }
     IDWriteTextFormat* uiFont(uint32_t styleFlags) const;
+    IDWriteTextFormat* fileIconFont();
     IDWriteTextFormat* captionIconFont() const { return uiCaptionIcon.Get(); }
     IDWriteTypography* codeTypography() const { return typography.Get(); }
 
@@ -50,6 +51,9 @@ private:
     SweepComPtr<IDWriteTextFormat> uiCodeBold;
     SweepComPtr<IDWriteTextFormat> uiTitle;
     SweepComPtr<IDWriteTextFormat> uiCaptionIcon;
+    SweepComPtr<IDWriteInMemoryFontFileLoader> fileIconLoader;
+    SweepComPtr<IDWriteTextFormat> fileIcons;
+    bool triedFileIcons = false;
     WidthCacheEntry widthCache[widthCacheSlots] = {};
     wchar_t codeFamily[128] = {};
     float codeEdSize = 0.0f;

@@ -6,6 +6,7 @@ Included third-party components retain their own licenses.
 
 | Component | Files | License / source |
 | --- | --- | --- |
+| Devicon 2.18.0 (19-glyph subset) | `app/assets/devicon.ttf` | MIT — [Devicon](https://github.com/devicons/devicon) |
 | libghostty-vt 1.0.1 | `vendor/libghostty/ghostty-vt.dll`, `vendor/include/ghostty/` | MIT — [Ghostty](https://github.com/ghostty-org/ghostty) |
 | Microsoft Windows Console ConPTY 1.24.261001001 | `vendor/conpty/conpty.dll`, `OpenConsole.exe` | MIT — [Microsoft Terminal](https://github.com/microsoft/terminal) |
 | Microsoft Terminal DirectWrite blending | `src/windows/renderer/sweep_shaders.hlsl`, `src/windows/renderer/sweep_shaders.generated.h` | MIT — [Atlas renderer helpers](https://github.com/microsoft/terminal/tree/main/src/renderer/atlas) |
@@ -13,6 +14,7 @@ Included third-party components retain their own licenses.
 
 Copyright notices:
 
+- Devicon: Copyright (c) 2015 konpa.
 - Ghostty: Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors.
 - ConPTY: Copyright (c) Microsoft Corporation. All rights reserved.
 - DirectWrite blending: Copyright (c) Microsoft Corporation.

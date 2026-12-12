@@ -8,6 +8,42 @@ const app_mod = @import("../state.zig");
 const ui_layout = @import("../ui/layout.zig");
 
 const App = app_mod.App;
+const FileIcon = @import("../../workspace/file_tree.zig").FileIcon;
+
+fn drawFileIcon(x: f32, y: f32, icon: FileIcon, cp: theme.ChromePalette, sp: theme.SyntaxPalette) void {
+    // Devicon 2.18.0, subset embedded as a private DirectWrite font.
+    const glyph: []const u8 = switch (icon) {
+        .zig => "\u{ecc3}",
+        .c => "\u{ee07}",
+        .cpp => "\u{e99a}",
+        .csharp => "\u{e9a0}",
+        .rust => "\u{ebe6}",
+        .go => "\u{ea3c}",
+        .js => "\u{ea81}",
+        .ts => "\u{ec63}",
+        .python => "\u{eb9c}",
+        .java => "\u{ea7f}",
+        .kotlin => "\u{eab5}",
+        .lua => "\u{ead3}",
+        .json => "\u{ea94}",
+        .toml => "\u{e9dc}",
+        .markup => "\u{ea67}",
+        .css => "\u{e9a1}",
+        .svelte => "\u{ec30}",
+        .markdown => "\u{eadb}",
+        .shell => "\u{ed55}",
+        .plain, .hlsl => "",
+    };
+    const color = switch (icon) {
+        .zig, .rust, .js, .java, .svelte, .toml, .json => sp.number,
+        .go, .ts, .css, .lua, .cpp, .markdown => sp.function,
+        .python, .markup, .shell => sp.string,
+        else => sp.keyword,
+    };
+    if (glyph.len != 0 and platform.c.sweep_draw_file_icon(x - 9, y - 10, glyph.ptr, glyph.len, color)) return;
+    platform.drawRoundedRect(x - 4, y - 5, 8, 10, 1.5, 1, cp.text_muted, 175);
+    platform.drawLine(x - 2, y - 1, x + 2, y - 1, 1, true, cp.text_muted, 175);
+}
 
 pub fn headerActionX(width: f32, action: u8) f32 {
     return width - 96.0 + 22.0 * @as(f32, @floatFromInt(action));
@@ -108,6 +144,7 @@ pub fn render(app: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette, m: se
 
     const first_row: usize = @intFromFloat(@max(0, @floor(app.sidebar_scroll / row_h) - 1));
     const first_vis = @min(app.tree.visible_indices.items.len, if (inserting and first_row > app.sidebar_inline_insert_vis_idx) first_row - 1 else first_row);
+    const scale = app.dpi / 96.0;
     for (app.tree.visible_indices.items[first_vis..], first_vis..) |node_idx, vis_i| {
         const shift_row: usize = if (inserting and vis_i >= app.sidebar_inline_insert_vis_idx) vis_i + 1 else vis_i;
         const ry = top_y + @as(f32, @floatFromInt(shift_row)) * row_h - app.sidebar_scroll;
@@ -163,11 +200,15 @@ pub fn render(app: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette, m: se
             const ccy = cy + 3.0 - 4.5 * open_t;
             platform.drawLine(ax, ay, bx, by, 1.2, true, cp.text_muted, 220);
             platform.drawLine(bx, by, ccx, ccy, 1.2, true, cp.text_muted, 220);
+        } else {
+            const icon_x = @round((slide_x + indent - 4) * scale) / scale + 9;
+            drawFileIcon(icon_x, ry + row_h * 0.5, node.icon, cp, sp);
         }
 
-        const action_reserve: f32 = if (is_row_hover) (if (node.is_dir) 66.0 else 46.0) else 22.0;
+        const label_x = slide_x + indent + 18;
+        const label_right = if (is_row_hover) rowActionX(slide_x, full_w, if (node.is_dir) .row_new_file else .row_rename) - 4 else slide_x + full_w - 8;
         const label_col = if (is_selected) cp.text_primary else if (node.is_dir) cp.text_primary else cp.text_muted;
-        platform.drawTextUi(slide_x + indent + 14, ry + 3, @max(full_w - indent - action_reserve, 20.0), row_h - 4, node.name, if (node.is_dir) 1 else 0, label_col, 255);
+        if (label_right > label_x) platform.drawTextUi(label_x, ry + 3, label_right - label_x, row_h - 4, node.name, if (node.is_dir) 1 else 0, label_col, 255);
 
         if (is_row_hover) {
             const rx_del = rowActionX(slide_x, full_w, .row_delete);
@@ -224,9 +265,9 @@ fn renderInlineBox(
         platform.drawLine(cx + 2, cy, cx - 1.5, cy + 3, 1.2, true, cp.text_muted, 220);
     }
 
-    const box_x = slide_x + indent + 11.0;
+    const box_x = slide_x + indent + 15.0;
     const box_y = ry + 1.0;
-    const box_w = @max(full_w - indent - 18.0, 48.0);
+    const box_w = @max(full_w - indent - 22.0, 48.0);
     const box_h: f32 = 22.0;
 
     platform.drawRoundedRect(box_x, box_y, box_w, box_h, 4, 0, cp.pane_bg, 255);

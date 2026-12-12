@@ -1,5 +1,6 @@
 const std = @import("std");
 const fuzzy = @import("fuzzy.zig");
+const Language = @import("../editor/syntax.zig").Language;
 
 pub const RankedFile = struct {
     node_idx: usize,
@@ -30,12 +31,61 @@ pub const CreateTarget = union(enum) {
     selection: ?usize,
 };
 
+pub const FileIcon = enum {
+    plain,
+    zig,
+    c,
+    cpp,
+    csharp,
+    rust,
+    go,
+    js,
+    ts,
+    python,
+    java,
+    kotlin,
+    lua,
+    json,
+    toml,
+    markup,
+    css,
+    svelte,
+    markdown,
+    shell,
+    hlsl,
+
+    fn fromName(name: []const u8) FileIcon {
+        const ext = std.fs.path.extension(name);
+        const eq = std.ascii.eqlIgnoreCase;
+        return switch (Language.fromPath(name)) {
+            .c_cpp => if (eq(ext, ".cs")) .csharp else if (eq(ext, ".c") or eq(ext, ".h")) .c else .cpp,
+            .ts_js => if (eq(ext, ".ts") or eq(ext, ".tsx") or eq(ext, ".mts") or eq(ext, ".cts")) .ts else .js,
+            .html_css => if (eq(ext, ".css") or eq(ext, ".scss") or eq(ext, ".less")) .css else .markup,
+            .java => if (eq(ext, ".java")) .java else .kotlin,
+            .json => if (eq(ext, ".toml")) .toml else .json,
+            .jsonc => .json,
+            inline else => |lang| @field(FileIcon, @tagName(lang)),
+        };
+    }
+};
+
+test "tree icons distinguish languages sharing a syntax highlighter" {
+    try std.testing.expectEqual(FileIcon.ts, FileIcon.fromName("app.TSX"));
+    try std.testing.expectEqual(FileIcon.js, FileIcon.fromName("app.jsx"));
+    try std.testing.expectEqual(FileIcon.cpp, FileIcon.fromName("main.hpp"));
+    try std.testing.expectEqual(FileIcon.csharp, FileIcon.fromName("Main.cs"));
+    try std.testing.expectEqual(FileIcon.css, FileIcon.fromName("theme.scss"));
+    try std.testing.expectEqual(FileIcon.shell, FileIcon.fromName("Dockerfile"));
+    try std.testing.expectEqual(FileIcon.plain, FileIcon.fromName("LICENSE"));
+}
+
 pub const TreeNode = struct {
     name: []const u8,
     full_path: []u8,
     rel_path: []const u8,
     is_dir: bool,
     expanded: bool,
+    icon: FileIcon = .plain,
     depth: u16,
     parent: ?usize,
 };
@@ -105,6 +155,7 @@ pub const FileTree = struct {
 
         try self.nodes.append(gpa, .{
             .name = name_c,
+            .icon = if (is_dir) .plain else FileIcon.fromName(name_c),
             .full_path = full_c,
             .rel_path = rel_c,
             .is_dir = is_dir,

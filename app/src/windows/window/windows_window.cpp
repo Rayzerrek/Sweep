@@ -1132,7 +1132,7 @@ extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test)
 
     if (smoke_test) {
         renderCurrentFrame();
-        int result = 0;
+        int result = gRenderer.fonts.fileIconFont() ? 0 : 3;
         if (callbacks.smoke_test_file_changes) {
             wchar_t tempDir[MAX_PATH], file[MAX_PATH];
             const DWORD len = GetTempPathW(ARRAYSIZE(tempDir), tempDir);
@@ -1438,6 +1438,16 @@ extern "C" void sweep_draw_line(float x1, float y1, float x2, float y2, float st
 extern "C" void sweep_draw_ellipse(float cx, float cy, float rx, float ry, float stroke, uint32_t rgb, uint8_t alpha) {
     if (auto* canvas = gRenderer.canvas()) return canvas->ellipse(cx, cy, rx, ry, stroke, rgb, alpha);
     gRenderer.ui.drawEllipse(cx, cy, rx, ry, stroke, rgb, alpha);
+}
+
+extern "C" bool sweep_draw_file_icon(float x, float y, const uint8_t* utf8, size_t len, uint32_t rgb) {
+    IDWriteTextFormat* fmt = gRenderer.fonts.fileIconFont();
+    if (!fmt) return false;
+    if (auto* canvas = gRenderer.canvas()) {
+        canvas->text(gRenderer.fonts, fmt, x, y, 18, 20, utf8, len, true, false, rgb, 195);
+        return true;
+    }
+    return SUCCEEDED(gRenderer.ui.drawText(gRenderer.fonts, fmt, x, y, 18, 20, utf8, len, 0x111u, false, rgb, 195));
 }
 
 extern "C" void sweep_draw_text_ui(float x, float y, float max_w, float h, const uint8_t* utf8, size_t len, uint32_t style_flags, uint32_t rgb, uint8_t alpha) {
