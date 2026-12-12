@@ -9,10 +9,10 @@ static SweepComPtr<ID2D1Factory> toggleD2dFactory;
 static SweepComPtr<ID2D1DCRenderTarget> toggleD2dTarget;
 static SweepComPtr<ID2D1SolidColorBrush> toggleD2dBrush;
 static SweepComPtr<ID2D1PathGeometry> stepChevron;
-static SweepComPtr<ID2D1StrokeStyle> stepChevronStroke;
+static SweepComPtr<ID2D1StrokeStyle> roundedGlyphStroke;
 
 void releaseDialogD2dResources() {
-    stepChevronStroke.Reset();
+    roundedGlyphStroke.Reset();
     stepChevron.Reset();
     toggleD2dBrush.Reset();
     toggleD2dTarget.Reset();
@@ -227,6 +227,7 @@ void paintDialogBackground(HDC dc, RECT client) {
         };
         const RowLabel terminalRows[] = {
             { L"Terminal Font Size", L"Integrated ConPTY grid size in DIP (9 - 32)" },
+            { L"Default Shell", L"Used when opening a new terminal" },
         };
 
         const RowLabel* rows = state.settingsPage == 0 ? editorRows : terminalRows;
@@ -255,7 +256,7 @@ void paintDialogBackground(HDC dc, RECT client) {
             if (state.settingsPage == setting.page) drawNumericSetting(dc, setting, client.right);
         }
         if (state.settingsPage == 1) {
-            fillSolid(dc, { rowLeft, px(146), rowRight, px(146) + 1 }, border);
+            fillSolid(dc, { rowLeft, px(194), rowRight, px(194) + 1 }, border);
             drawEditFrame(dc, idShellName);
             drawEditFrame(dc, idShellPath);
             drawEditFrame(dc, idShellArgs);
@@ -549,8 +550,16 @@ static void drawToggleSwitch(const DRAWITEMSTRUCT& dis, bool checked, bool hover
     fillRoundedRect(dis.hDC, { kl, kt, kl + kd, kt + kd }, thumbFill, thumbFill, static_cast<float>(kd) * 0.5f);
 }
 
-static bool drawStepChevron(HDC dc, RECT bounds, bool up, COLORREF fill, COLORREF ink) {
+static bool ensureRoundedGlyphStroke() {
     if (!ensureDialogD2d()) return false;
+    if (roundedGlyphStroke) return true;
+    const auto style = D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+        D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_ROUND);
+    return SUCCEEDED(toggleD2dFactory->CreateStrokeStyle(style, nullptr, 0, &roundedGlyphStroke));
+}
+
+static bool drawStepChevron(HDC dc, RECT bounds, bool up, COLORREF fill, COLORREF ink) {
+    if (!ensureRoundedGlyphStroke()) return false;
     if (!stepChevron) {
         SweepComPtr<ID2D1PathGeometry> geometry;
         SweepComPtr<ID2D1GeometrySink> sink;
@@ -562,11 +571,6 @@ static bool drawStepChevron(HDC dc, RECT bounds, bool up, COLORREF fill, COLORRE
         if (FAILED(sink->Close())) return false;
         stepChevron = geometry;
     }
-    if (!stepChevronStroke) {
-        const auto style = D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-            D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_ROUND);
-        if (FAILED(toggleD2dFactory->CreateStrokeStyle(style, nullptr, 0, &stepChevronStroke))) return false;
-    }
     // Keep the focus outline outside the D2D surface, which clears on each draw.
     InflateRect(&bounds, -px(3), -px(2));
     if (FAILED(toggleD2dTarget->BindDC(dc, &bounds))) return false;
@@ -576,7 +580,7 @@ static bool drawStepChevron(HDC dc, RECT bounds, bool up, COLORREF fill, COLORRE
     toggleD2dTarget->SetTransform(D2D1::Matrix3x2F::Scale(s, up ? -s : s) *
         D2D1::Matrix3x2F::Translation((bounds.right - bounds.left) * 0.5f, (bounds.bottom - bounds.top) * 0.5f));
     toggleD2dBrush->SetColor(d2dColor(ink));
-    toggleD2dTarget->DrawGeometry(stepChevron.Get(), toggleD2dBrush.Get(), 1.4f, stepChevronStroke.Get());
+    toggleD2dTarget->DrawGeometry(stepChevron.Get(), toggleD2dBrush.Get(), 1.4f, roundedGlyphStroke.Get());
     toggleD2dTarget->SetTransform(D2D1::Matrix3x2F::Identity());
     if (SUCCEEDED(toggleD2dTarget->EndDraw())) return true;
     toggleD2dBrush.Reset();
@@ -584,11 +588,69 @@ static bool drawStepChevron(HDC dc, RECT bounds, bool up, COLORREF fill, COLORRE
     return false;
 }
 
+static bool drawCheckMark(HDC dc, RECT bounds, COLORREF fill, COLORREF ink) {
+    // Leave the rounded checkbox border outside the surface that Direct2D clears.
+    InflateRect(&bounds, -px(2), -px(2));
+    if (!ensureRoundedGlyphStroke() || FAILED(toggleD2dTarget->BindDC(dc, &bounds))) return false;
+    const float s = state.scale;
+    toggleD2dTarget->BeginDraw();
+    toggleD2dTarget->Clear(d2dColor(fill));
+    toggleD2dTarget->SetTransform(D2D1::Matrix3x2F::Scale(s, s) *
+        D2D1::Matrix3x2F::Translation((bounds.right - bounds.left) * 0.5f, (bounds.bottom - bounds.top) * 0.5f));
+    toggleD2dBrush->SetColor(d2dColor(ink));
+    const auto bend = D2D1::Point2F(-1.35f, 2.45f);
+    toggleD2dTarget->DrawLine(D2D1::Point2F(-3.85f, 0.0f), bend, toggleD2dBrush.Get(), 1.6f, roundedGlyphStroke.Get());
+    toggleD2dTarget->DrawLine(bend, D2D1::Point2F(3.75f, -2.65f), toggleD2dBrush.Get(), 1.6f, roundedGlyphStroke.Get());
+    toggleD2dTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+    if (SUCCEEDED(toggleD2dTarget->EndDraw())) return true;
+    toggleD2dBrush.Reset();
+    toggleD2dTarget.Reset();
+    return false;
+}
+
+static void drawShellOption(const DRAWITEMSTRUCT& dis, const ShellOption& shell, bool hovered, bool pressed, bool focused) {
+    const COLORREF ink = toColorRef(state.palette.text_primary);
+    const COLORREF muted = toColorRef(state.palette.text_muted);
+    const COLORREF border = toColorRef(state.palette.border);
+    const RECT bounds = dis.rcItem;
+    FillRect(dis.hDC, &bounds, state.bgBrush);
+    if (hovered || pressed || focused) {
+        const COLORREF fill = pressed ? pressedBg() : hovered ? hoverBg() : surfaceBg();
+        fillRoundedRect(dis.hDC, bounds, fill, focused ? focusBorder() : fill, static_cast<float>(px(5)));
+    }
+
+    const int size = px(15);
+    const int x = bounds.left + px(8), y = (bounds.top + bounds.bottom - size) / 2;
+    RECT box = { x, y, x + size, y + size };
+    const COLORREF boxFill = shell.enabled ? selectionBg() : fieldBg();
+    fillRoundedRect(dis.hDC, box, boxFill, shell.enabled ? focusBorder() : border, static_cast<float>(px(3)));
+    if (shell.enabled && !drawCheckMark(dis.hDC, box, boxFill, ink)) {
+        const POINT check[] = { { x + px(3.5f), y + px(7.5f) }, { x + px(6.0f), y + px(10.0f) }, { x + px(11.25f), y + px(4.85f) } };
+        if (HPEN pen = CreatePen(PS_SOLID, px(1.6f), ink)) {
+            HGDIOBJ old = SelectObject(dis.hDC, pen);
+            Polyline(dis.hDC, check, ARRAYSIZE(check));
+            SelectObject(dis.hDC, old);
+            DeleteObject(pen);
+        }
+    }
+    RECT text = { box.right + px(9), bounds.top, bounds.right - px(8), bounds.bottom };
+    SetBkMode(dis.hDC, TRANSPARENT);
+    SetTextColor(dis.hDC, shell.enabled ? ink : muted);
+    HGDIOBJ old = SelectObject(dis.hDC, state.font);
+    DrawTextW(dis.hDC, shell.label, -1, &text, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(dis.hDC, old);
+}
+
 static void drawButtonItem(const DRAWITEMSTRUCT& dis) {
     const int id = static_cast<int>(dis.CtlID);
     const bool pressed = (dis.itemState & ODS_SELECTED) != 0;
     const bool focused = (dis.itemState & ODS_FOCUS) || GetFocus() == dis.hwndItem;
     const bool hovered = state.hoveredControl == dis.hwndItem;
+    const int option = id - idShellOptionFirst;
+    if (option >= 0 && static_cast<size_t>(option) < state.shellCount) {
+        drawShellOption(dis, state.shells[option], hovered, pressed, focused);
+        return;
+    }
     if (const auto* setting = numericSetting(id); setting && id != setting->edit) {
         const RECT bounds = dis.rcItem;
         const COLORREF ink = toColorRef(state.palette.text_primary);
@@ -671,7 +733,7 @@ void paintComboControl(HDC dc, HWND combo) {
         DeleteObject(pen);
     }
 
-    wchar_t text[128] = {};
+    wchar_t text[256] = {};
     GetWindowTextW(combo, text, ARRAYSIZE(text));
     rc.left += px(10);
     rc.right -= px(24);

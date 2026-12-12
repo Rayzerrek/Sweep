@@ -62,6 +62,15 @@ constexpr int idShellArgsLabel = 159;
 constexpr int idShellArgs = 160;
 constexpr int idShellAdd = 161;
 constexpr int idShellStatus = 162;
+constexpr int idShellDefault = 169;
+constexpr int idShellForm = 170;
+constexpr int idShellEmpty = 171;
+constexpr int idShellOptionFirst = 172;
+
+struct ShellOption {
+    wchar_t label[256] = {};
+    bool enabled = false;
+};
 
 struct NumericSetting {
     int edit, up, down, page, row;
@@ -142,6 +151,11 @@ struct DialogState {
     int settingsPage = 0; // 0=Editor, 1=Terminal
     int themeSelectionOnOpen = -1;
     int fontSelectionOnOpen = -1;
+    int shellSelectionOnOpen = -1;
+    ShellOption shells[SWEEP_SETTINGS_SHELL_COUNT] = {};
+    size_t shellCount = 0;
+    uint32_t preferredShell = 0;
+    bool shellFormOpen = false;
     int hoveredListIndex = -1;
     int selectedListIndex = -1;
     int pressedListIndex = -1;
@@ -226,6 +240,8 @@ bool createDialogControls();
 void layoutDialogControls();
 void refreshDialogControlMetrics();
 void refreshSettingsVisibility();
+void refreshShellControls();
+void selectPreferredShell();
 void refreshDialogThemes();
 void populateDialogList(uint32_t selectedVal);
 bool navigateListFromEdit(HWND list, WPARAM key);

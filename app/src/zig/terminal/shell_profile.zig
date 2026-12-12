@@ -11,9 +11,13 @@ pub const Builtin = enum(u32) {
     git_bash = c.SWEEP_SHELL_GIT_BASH,
     wsl = c.SWEEP_SHELL_WSL,
 
+    pub fn bit(self: Builtin) u32 {
+        return @as(u32, 1) << @intCast(@backingInt(self));
+    }
+
     fn label(self: Builtin) []const u8 {
         return switch (self) {
-            .auto => "Automatic",
+            .auto => "Auto",
             .pwsh => "PowerShell 7",
             .windows_powershell => "Windows PowerShell",
             .cmd => "Command Prompt",
@@ -67,20 +71,7 @@ pub const Catalog = struct {
     }
 
     pub fn has(self: Catalog, profile: Builtin) bool {
-        return self.installed & (@as(u32, 1) << @intCast(@backingInt(profile))) != 0;
-    }
-
-    pub fn resolveDefault(custom_profiles: []const *const custom.Profile) ?Profile {
-        switch (readPreferred(custom_profiles)) {
-            .custom => |profile| return .{ .custom = profile },
-            .builtin => |preferred| if (preferred != .auto and c.sweep_shell_available(@backingInt(preferred))) {
-                return .{ .builtin = preferred };
-            },
-        }
-        for (builtins) |builtin| {
-            if (builtin != .auto and c.sweep_shell_available(@backingInt(builtin))) return .{ .builtin = builtin };
-        }
-        return null;
+        return self.installed & profile.bit() != 0;
     }
 
     pub fn setDefault(self: *Catalog, profile: Profile) bool {

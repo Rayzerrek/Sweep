@@ -117,7 +117,12 @@ fn terminalMenuAnchor(app: *const App) struct { x: f32, y: f32 } {
 
 pub fn openShellMenu(app: *App, choose_default: bool) void {
     const catalog = lifecycle_terminal.shellCatalog(app).*;
-    const selected = if (choose_default) catalog.preferred else lifecycle_terminal.defaultShell(app);
+    const selected = if (!choose_default)
+        lifecycle_terminal.defaultShell(app)
+    else if (lifecycle_terminal.shellEnabled(app, catalog.preferred))
+        catalog.preferred
+    else
+        shell_profiles.Profile{ .builtin = .auto };
     var items: [shell_profiles.builtins.len + custom_shell.max_count]context_menu_mod.Item = undefined;
     comptime std.debug.assert(items.len <= context_menu_mod.max_items);
     var n: usize = 0;
@@ -125,12 +130,17 @@ pub fn openShellMenu(app: *App, choose_default: bool) void {
         if (builtin == .auto) {
             if (!choose_default) continue;
         } else if (!catalog.has(builtin)) continue;
-        items[n] = shellMenuItem(.{ .builtin = builtin }, choose_default, selected);
+        const profile: shell_profiles.Profile = .{ .builtin = builtin };
+        if (!lifecycle_terminal.shellEnabled(app, profile)) continue;
+        items[n] = shellMenuItem(profile, choose_default, selected);
         n += 1;
     }
-    for (lifecycle_terminal.customProfiles(app), 0..) |profile, i| {
-        items[n] = shellMenuItem(.{ .custom = profile }, choose_default, selected);
-        items[n].separator_before = i == 0 and n > 0;
+    const builtin_count = n;
+    for (lifecycle_terminal.customProfiles(app)) |custom_profile| {
+        const profile: shell_profiles.Profile = .{ .custom = custom_profile };
+        if (!lifecycle_terminal.shellEnabled(app, profile)) continue;
+        items[n] = shellMenuItem(profile, choose_default, selected);
+        items[n].separator_before = n == builtin_count and n > 0;
         n += 1;
     }
     if (!choose_default) {

@@ -576,8 +576,15 @@ bool createDialogControls() {
         for (const auto& setting : numericSettings) complete = complete && makeNumericSetting(setting);
         for (const auto& check : settingsCheckBoxes) complete = complete && makeButton(check.id, check.label);
 
-        complete = complete && makeLabel(idShellHeading, L"Add Shell Profile") &&
-            makeLabel(idShellHint, L"Added profiles appear in the terminal menu immediately.") &&
+        complete = complete && makeCombo(idShellDefault) &&
+            makeLabel(idShellHeading, L"Shell Profiles") &&
+            makeLabel(idShellHint, L"Choose which profiles appear in the terminal menu.") &&
+            makeButton(idShellForm, L"Add Profile...") &&
+            makeLabel(idShellEmpty, L"No shell profiles found.");
+        for (int i = 0; i < SWEEP_SETTINGS_SHELL_COUNT; ++i) {
+            complete = complete && makeButton(idShellOptionFirst + i, L"");
+        }
+        complete = complete &&
             makeLabel(idShellNameLabel, L"Name") &&
             makeEdit(idShellName, L"", L"e.g. PowerShell without profile") &&
             makeLabel(idShellPathLabel, L"Executable") &&
@@ -594,6 +601,7 @@ bool createDialogControls() {
             SendDlgItemMessageW(state.window, idShellArgs, EM_SETLIMITTEXT, SWEEP_SHELL_COMMAND_PART_BYTES, 0);
         }
 
+        if (complete && state.settingsPage == 1) refreshShellControls();
         refreshSettingsVisibility();
     } else if (state.kind == SWEEP_DIALOG_WORKSPACE_TRUST) {
         complete = makeButton(idClose, L"Keep Restricted") && makeButton(idTrustFolder, L"Trust Folder") &&
@@ -622,12 +630,12 @@ void refreshDialogControlMetrics() {
         const int id = GetDlgCtrlID(ctrl);
         HFONT font = state.font;
         if (id == idTitle) font = state.boldFont;
-        else if (id == idMatchBadge || id == idShellHint || id == idShellStatus || id == idTrustHint) font = state.smallFont;
+        else if (id == idMatchBadge || id == idShellHint || id == idShellStatus || id == idShellEmpty || id == idTrustHint) font = state.smallFont;
         SendMessageW(ctrl, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
         if (id == idList) {
             clampListScroll(ctrl);
             InvalidateRect(ctrl, nullptr, FALSE);
-        } else if (id == idSetTheme || id == idSetFontFamily) {
+        } else if (id == idSetTheme || id == idSetFontFamily || id == idShellDefault) {
             SendMessageW(ctrl, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), px(24));
             SendMessageW(ctrl, CB_SETITEMHEIGHT, 0, px(28));
         }
@@ -636,7 +644,7 @@ void refreshDialogControlMetrics() {
 
 void refreshDialogThemes() {
     if (!state.window) return;
-    const int ids[] = { idSetTheme, idSetFontFamily };
+    const int ids[] = { idSetTheme, idSetFontFamily, idShellDefault };
     for (const int id : ids) {
         if (HWND ctrl = GetDlgItem(state.window, id)) setDarkScrollTheme(ctrl);
     }
@@ -657,7 +665,16 @@ void refreshSettingsVisibility() {
     }
     for (const auto& check : settingsCheckBoxes) show(check.id, p == 0);
 
-    for (int id = idShellHeading; id <= idShellStatus; ++id) show(id, p == 1);
+    const bool terminal = p == 1;
+    const bool form = terminal && state.shellFormOpen;
+    const bool list = terminal && !form;
+    const int terminalIds[] = { idShellDefault, idShellHeading, idShellHint, idShellForm, idShellStatus };
+    for (const int id : terminalIds) show(id, terminal);
+    for (int id = idShellNameLabel; id <= idShellAdd; ++id) show(id, form);
+    show(idShellEmpty, list && state.shellCount == 0);
+    for (int i = 0; i < SWEEP_SETTINGS_SHELL_COUNT; ++i) {
+        show(idShellOptionFirst + i, list && static_cast<size_t>(i) < state.shellCount);
+    }
 }
 
 void layoutDialogControls() {
@@ -726,18 +743,28 @@ void layoutDialogControls() {
             place(settingsCheckBoxes[i].id, right - px(46), settingsRowTop(4 + i) + px(9), px(46), px(26));
         }
 
+        const int shellComboW = px(220);
+        place(idShellDefault, right - shellComboW, settingsRowTop(1) + px(6), shellComboW, px(264));
+        place(idShellHeading, px(24), px(211), right - px(160), px(20));
+        place(idShellHint, px(24), px(234), right - px(24), px(20));
+        place(idShellForm, right - px(112), px(207), px(112), px(28));
+        place(idShellEmpty, px(24), px(269), right - px(24), px(20));
+        const int colWidth = (right - px(24) - px(16)) / 2;
+        for (int i = 0; i < SWEEP_SETTINGS_SHELL_COUNT; ++i) {
+            const int x = px(24) + (i % 2) * (colWidth + px(16));
+            place(idShellOptionFirst + i, x, px(262 + 29 * (i / 2)), colWidth, px(27));
+        }
+
         const int fieldX = px(141);
-        place(idShellHeading, px(24), px(165), right - px(24), px(20));
-        place(idShellHint, px(24), px(189), right - px(24), px(20));
-        place(idShellNameLabel, px(24), px(226), px(106), px(22));
-        place(idShellName, fieldX, px(221), right - fieldX - px(6), px(25));
-        place(idShellPathLabel, px(24), px(268), px(106), px(22));
-        place(idShellPath, fieldX, px(263), right - fieldX - px(97), px(25));
-        place(idShellBrowse, right - px(79), px(260), px(79), px(30));
-        place(idShellArgsLabel, px(24), px(310), px(106), px(22));
-        place(idShellArgs, fieldX, px(305), right - fieldX - px(6), px(25));
-        place(idShellAdd, right - px(108), px(348), px(108), px(30));
-        place(idShellStatus, px(24), px(355), right - px(148), px(22));
+        place(idShellNameLabel, px(24), px(278), px(106), px(22));
+        place(idShellName, fieldX, px(273), right - fieldX - px(6), px(25));
+        place(idShellPathLabel, px(24), px(320), px(106), px(22));
+        place(idShellPath, fieldX, px(315), right - fieldX - px(97), px(25));
+        place(idShellBrowse, right - px(79), px(312), px(79), px(30));
+        place(idShellArgsLabel, px(24), px(362), px(106), px(22));
+        place(idShellArgs, fieldX, px(357), right - fieldX - px(6), px(25));
+        place(idShellAdd, right - px(108), px(400), px(108), px(30));
+        place(idShellStatus, px(24), settingsFooterTop(h) + px(20), right - px(112), px(22));
     } else if (state.kind == SWEEP_DIALOG_WORKSPACE_TRUST) {
         place(idTrustExplanation, px(24), px(62), w - px(48), px(42));
         place(idTrustPath, px(30), px(116), w - px(60), px(22));

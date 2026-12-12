@@ -149,6 +149,60 @@ static bool readShellField(int id, uint8_t* bytes, int capacity, SweepText& fiel
     return true;
 }
 
+void selectPreferredShell() {
+    const HWND combo = GetDlgItem(state.window, idShellDefault);
+    const LRESULT count = SendMessageW(combo, CB_GETCOUNT, 0, 0);
+    for (LRESULT i = 0; i < count; ++i) {
+        if (SendMessageW(combo, CB_GETITEMDATA, i, 0) != state.preferredShell) continue;
+        SendMessageW(combo, CB_SETCURSEL, i, 0);
+        break;
+    }
+}
+
+void refreshShellControls() {
+    SweepShellOption options[SWEEP_SETTINGS_SHELL_COUNT] = {};
+    state.preferredShell = 0;
+    state.shellCount = state.callbacks.settings_shells
+        ? state.callbacks.settings_shells(state.callbacks.context, options, &state.preferredShell) : 0;
+    const HWND combo = GetDlgItem(state.window, idShellDefault);
+    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    auto addChoice = [combo](const wchar_t* name, size_t choice) {
+        const LRESULT index = SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
+        if (index >= 0) SendMessageW(combo, CB_SETITEMDATA, index, static_cast<LPARAM>(choice));
+    };
+    addChoice(L"Auto", 0);
+    for (size_t i = 0; i < state.shellCount; ++i) {
+        auto& shell = state.shells[i];
+        decodeUtf8(options[i].label, shell.label, ARRAYSIZE(shell.label));
+        shell.enabled = options[i].enabled;
+        if (shell.enabled) addChoice(shell.label, i + 1);
+        wchar_t action[264] = {};
+        swprintf(action, ARRAYSIZE(action), shell.enabled ? L"Hide %ls" : L"Show %ls", shell.label);
+        const HWND button = GetDlgItem(state.window, idShellOptionFirst + static_cast<int>(i));
+        SetWindowTextW(button, action);
+        InvalidateRect(button, nullptr, FALSE);
+    }
+    selectPreferredShell();
+}
+
+static void showShellError(const char* error) {
+    wchar_t message[128] = {};
+    if (error) MultiByteToWideChar(CP_UTF8, 0, error, -1, message, ARRAYSIZE(message));
+    SetDlgItemTextW(state.window, idShellStatus, message);
+}
+
+static void showShellForm(bool open) {
+    state.shellFormOpen = open;
+    SetDlgItemTextW(state.window, idShellHeading, open ? L"Add Shell Profile" : L"Shell Profiles");
+    SetDlgItemTextW(state.window, idShellHint, open ? L"Use a local executable and optional startup arguments."
+                                                  : L"Choose which profiles appear in the terminal menu.");
+    SetDlgItemTextW(state.window, idShellForm, open ? L"Back to Profiles" : L"Add Profile...");
+    showShellError(nullptr);
+    refreshSettingsVisibility();
+    InvalidateRect(state.window, nullptr, FALSE);
+    SetFocus(GetDlgItem(state.window, open ? idShellName : idShellForm));
+}
+
 static void addShellProfile() {
     uint8_t name[SWEEP_SHELL_NAME_BYTES + 1];
     uint8_t path[SWEEP_SHELL_COMMAND_PART_BYTES + 1];
@@ -167,16 +221,15 @@ static void addShellProfile() {
         error = "Shell profile settings are unavailable.";
     }
     if (error) {
-        wchar_t message[128];
-        MultiByteToWideChar(CP_UTF8, 0, error, -1, message, ARRAYSIZE(message));
-        SetDlgItemTextW(state.window, idShellStatus, message);
+        showShellError(error);
         return;
     }
     SetDlgItemTextW(state.window, idShellName, L"");
     SetDlgItemTextW(state.window, idShellPath, L"");
     SetDlgItemTextW(state.window, idShellArgs, L"");
-    SetDlgItemTextW(state.window, idShellStatus, L"Profile added. It is now in the terminal menu.");
-    SetFocus(GetDlgItem(state.window, idShellName));
+    refreshShellControls();
+    showShellForm(false);
+    SetDlgItemTextW(state.window, idShellStatus, L"Profile added to the terminal menu.");
 }
 
 static void browseShellExecutable() {
@@ -550,6 +603,7 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (code == BN_CLICKED && (id == idPageEditor || id == idPageTerminal)) {
                 state.settingsPage = (id == idPageEditor) ? 0 : 1;
+                if (state.settingsPage == 1) refreshShellControls();
                 refreshSettingsVisibility();
                 InvalidateRect(hwnd, nullptr, FALSE);
                 InvalidateRect(GetDlgItem(hwnd, idPageEditor), nullptr, FALSE);
@@ -557,6 +611,19 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (state.settingsPage == 1) {
+                if (code == BN_CLICKED && id == idShellForm) {
+                    showShellForm(!state.shellFormOpen);
+                    return 0;
+                }
+                const int option = id - idShellOptionFirst;
+                if (code == BN_CLICKED && option >= 0 && static_cast<size_t>(option) < state.shellCount && !state.shellFormOpen) {
+                    const char* error = state.callbacks.settings_toggle_shell
+                        ? state.callbacks.settings_toggle_shell(state.callbacks.context, static_cast<uint32_t>(option + 1))
+                        : "Shell profile settings are unavailable.";
+                    if (!error) refreshShellControls();
+                    showShellError(error);
+                    return 0;
+                }
                 if (code == BN_CLICKED && id == idShellAdd) {
                     addShellProfile();
                     return 0;
@@ -579,9 +646,10 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     InvalidateRect(reinterpret_cast<HWND>(lp), nullptr, FALSE);
                     break;
                 }
-            } else if (id == idSetTheme || id == idSetFontFamily) {
+            } else if (id == idSetTheme || id == idSetFontFamily || id == idShellDefault) {
                 const HWND combo = reinterpret_cast<HWND>(lp);
-                int& savedSel = (id == idSetTheme) ? state.themeSelectionOnOpen : state.fontSelectionOnOpen;
+                int& savedSel = id == idSetTheme ? state.themeSelectionOnOpen
+                    : id == idSetFontFamily ? state.fontSelectionOnOpen : state.shellSelectionOnOpen;
                 const int selection = static_cast<int>(SendMessageW(combo, CB_GETCURSEL, 0, 0));
                 if (code == CBN_DROPDOWN) {
                     savedSel = selection;
@@ -593,7 +661,17 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     InvalidateRect(combo, nullptr, FALSE);
                 } else if (selection >= 0 && (code == CBN_SELENDOK ||
                            (code == CBN_SELCHANGE && !SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0)))) {
-                    if (id == idSetTheme) {
+                    if (id == idShellDefault) {
+                        const LRESULT choice = SendMessageW(combo, CB_GETITEMDATA, selection, 0);
+                        if (choice >= 0 && static_cast<uint32_t>(choice) != state.preferredShell) {
+                            const char* error = state.callbacks.settings_set_default_shell
+                                ? state.callbacks.settings_set_default_shell(state.callbacks.context, static_cast<uint32_t>(choice))
+                                : "Shell profile settings are unavailable.";
+                            if (error) selectPreferredShell();
+                            else state.preferredShell = static_cast<uint32_t>(choice);
+                            showShellError(error);
+                        }
+                    } else if (id == idSetTheme) {
                         const uint32_t wantMode = (selection == 0) ? 2u : (selection == 1 ? 0u : 1u);
                         if (state.settings.theme_mode != wantMode) {
                             state.settings.theme_mode = wantMode;
@@ -647,7 +725,7 @@ bool routeDialogMessage(MSG& message) {
     const WPARAM key = message.wParam;
 
     if (state.kind == SWEEP_DIALOG_SETTINGS && keydown && (key == VK_ESCAPE || key == VK_RETURN)) {
-        const int comboIds[] = { idSetTheme, idSetFontFamily };
+        const int comboIds[] = { idSetTheme, idSetFontFamily, idShellDefault };
         for (const int comboId : comboIds) {
             if (HWND combo = GetDlgItem(state.window, comboId)) {
                 if (SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0)) {
@@ -846,6 +924,9 @@ extern "C" int sweep_dialog_open(SweepDialogRequest req) {
     resetListScrollState();
     state.themeSelectionOnOpen = -1;
     state.fontSelectionOnOpen = -1;
+    state.shellSelectionOnOpen = -1;
+    state.shellCount = 0;
+    state.shellFormOpen = false;
     state.palette = req.palette;
     state.settings = req.settings;
     state.findReplaceMode = req.find_replace_mode;

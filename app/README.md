@@ -22,6 +22,10 @@ zig build test
 zig build run
 ```
 
+## Terminal profiles
+
+In **Settings → Terminal**, choose the default shell for new terminals and which profiles appear in the terminal menu. **Auto** picks the first enabled profile. Use **Add Profile…** to register a local `.exe` with optional startup arguments. Hiding a profile does not remove it or affect running terminals.
+
 ## EditorConfig
 
 Sweep reads `.editorconfig` when a document is opened or gets a new path (including Save As). Reopen a file to pick up configuration changes. Sweep looks from the file's directory up to `root = true` or the filesystem root. Closer files and later matching sections take precedence; `unset` falls back to Sweep's normal settings.

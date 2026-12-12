@@ -141,6 +141,77 @@ pub fn shellCatalog(app: *App) *shell_profiles.Catalog {
     return &app.shell_catalog.?;
 }
 
+pub fn shellEnabled(app: *const App, profile: shell_profiles.Profile) bool {
+    return switch (profile) {
+        .builtin => |builtin| builtin == .auto or app.ui_shells.hidden_builtins & builtin.bit() == 0,
+        .custom => |custom| !app.ui_shells.isHiddenCustom(custom.name),
+    };
+}
+
+const ShellOptions = struct {
+    items: [shell_profiles.builtins.len - 1 + custom_shell.max_count]shell_profiles.Profile = undefined,
+    len: usize = 0,
+
+    fn append(self: *ShellOptions, profile: shell_profiles.Profile) void {
+        self.items[self.len] = profile;
+        self.len += 1;
+    }
+};
+
+fn shellOptions(app: *App) ShellOptions {
+    const catalog = shellCatalog(app);
+    var result: ShellOptions = .{};
+    for (shell_profiles.builtins) |builtin| {
+        if (builtin != .auto and catalog.has(builtin)) result.append(.{ .builtin = builtin });
+    }
+    for (customProfiles(app)) |profile| result.append(.{ .custom = profile });
+    return result;
+}
+
+pub fn onSettingsShells(ctx: ?*anyopaque, out: [*c]platform.c.SweepShellOption, preferred: [*c]u32) callconv(.c) usize {
+    const app: *App = @ptrCast(@alignCast(ctx.?));
+    const options = shellOptions(app);
+    comptime std.debug.assert(options.items.len == platform.c.SWEEP_SETTINGS_SHELL_COUNT);
+    const selected = shellCatalog(app).preferred;
+    preferred[0] = 0;
+    for (options.items[0..options.len], 0..) |profile, i| {
+        const enabled = shellEnabled(app, profile);
+        out[i] = .{ .label = platform.text(profile.label()), .enabled = enabled };
+        if (enabled and std.meta.eql(profile, selected)) preferred[0] = @intCast(i + 1);
+    }
+    return options.len;
+}
+
+pub fn onSettingsSetDefaultShell(ctx: ?*anyopaque, choice: u32) callconv(.c) [*c]const u8 {
+    const app: *App = @ptrCast(@alignCast(ctx.?));
+    const options = shellOptions(app);
+    if (choice > options.len) return "That shell is no longer available.";
+    const profile: shell_profiles.Profile = if (choice == 0) .{ .builtin = .auto } else options.items[choice - 1];
+    if (!shellEnabled(app, profile)) return "Show this shell in the menu before making it the default.";
+    if (!shellCatalog(app).setDefault(profile)) return "Could not save the default shell.";
+    return null;
+}
+
+pub fn onSettingsToggleShell(ctx: ?*anyopaque, choice: u32) callconv(.c) [*c]const u8 {
+    const app: *App = @ptrCast(@alignCast(ctx.?));
+    const options = shellOptions(app);
+    if (choice == 0 or choice > options.len) return "That shell is no longer available.";
+    const profile = options.items[choice - 1];
+    const hide = shellEnabled(app, profile);
+    if (hide) {
+        if (std.meta.eql(profile, shellCatalog(app).preferred)) return "Choose another default shell before hiding this one.";
+        var enabled: usize = 0;
+        for (options.items[0..options.len]) |option| enabled += @intFromBool(shellEnabled(app, option));
+        if (enabled <= 1) return "Keep at least one shell in the menu.";
+    }
+    const saved = switch (profile) {
+        .builtin => |builtin| app.ui_shells.setHiddenBuiltin(app.gpa, builtin.bit(), hide),
+        .custom => |custom| app.ui_shells.setHiddenCustom(app.gpa, custom.name, hide),
+    };
+    saved catch return "Could not save shell-profiles.json.";
+    return null;
+}
+
 pub fn openNewTerminalSplit(app: *App, requested: ?shell_profiles.Profile) void {
     const profile = requested orelse defaultShell(app) orelse {
         ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Terminal unavailable", "No installed shell profile was found.");
@@ -152,11 +223,15 @@ pub fn openNewTerminalSplit(app: *App, requested: ?shell_profiles.Profile) void 
 }
 
 pub fn defaultShell(app: *App) ?shell_profiles.Profile {
-    ensureShellProfilesLoaded(app);
-    return shell_profiles.Catalog.resolveDefault(customProfiles(app)) orelse if (app.visible_shells_len == 0)
-        null
-    else
-        .{ .custom = app.visible_shells[0] };
+    const options = shellOptions(app);
+    const preferred = shellCatalog(app).preferred;
+    var first: ?shell_profiles.Profile = null;
+    for (options.items[0..options.len]) |profile| {
+        if (!shellEnabled(app, profile)) continue;
+        if (std.meta.eql(profile, preferred)) return profile;
+        if (first == null) first = profile;
+    }
+    return first;
 }
 
 fn spawnTerminal(app: *App, profile: shell_profiles.Profile) !void {

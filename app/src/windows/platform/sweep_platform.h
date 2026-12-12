@@ -126,6 +126,13 @@ typedef enum {
     SWEEP_MOD_ALT = 1 << 2
 } SweepModifiers;
 
+#define SWEEP_SETTINGS_SHELL_COUNT 15
+
+typedef struct {
+    SweepText label;
+    bool enabled;
+} SweepShellOption;
+
 typedef bool (*SweepWorkspacePathFilter)(const uint16_t* relative_path, size_t len);
 typedef uint64_t (*SweepFileNameMask)(const uint16_t* name, size_t len);
 
@@ -150,6 +157,10 @@ typedef struct {
     bool (*close_requested)(void* ctx);
     void (*dialog_event)(void* ctx, uint32_t ev, uint32_t value, const uint8_t* text, size_t len, const uint8_t* text2, size_t len2, SweepUserSettings settings);
     const char* (*settings_add_shell)(void* ctx, SweepText name, SweepText executable, SweepText args);
+    // Option text is borrowed. Choice 0 is Auto; other choices are one-based option indices.
+    size_t (*settings_shells)(void* ctx, SweepShellOption options[SWEEP_SETTINGS_SHELL_COUNT], uint32_t* preferred);
+    const char* (*settings_set_default_shell)(void* ctx, uint32_t choice);
+    const char* (*settings_toggle_shell)(void* ctx, uint32_t choice);
     // Runs on the window thread. bytes is borrowed; NULL means launch failure or exit.
     void (*lsp_message)(void* ctx, uint32_t token, const uint8_t* bytes, size_t len);
     void (*lsp_wake)(void* ctx);

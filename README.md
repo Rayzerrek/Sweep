@@ -18,7 +18,7 @@ zig build run
 - Soft wrap with continuation markers (`Alt+Z` to toggle)
 - GPU-accelerated Direct3D 12 renderer with DirectWrite font metrics and ligatures
 - Built-in LSP client (completion, diagnostics, hover, go to definition, signature help) and save-time formatting
-- Embedded terminal panes powered by ConPTY and `libghostty-vt`
+- Embedded terminal panes powered by ConPTY and `libghostty-vt`, with configurable shell profiles
 - Fuzzy file finder, command palette, file tree, and split panes
 - Find in Files (`Ctrl+Shift+F`): search the open folder and press Enter on a result to jump to it; Esc cancels.
 - After a definition jump, use `Ctrl+Alt+Left` or `Ctrl+Alt+Right` to move through jump history.
