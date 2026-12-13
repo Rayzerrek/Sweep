@@ -335,11 +335,20 @@ pub fn mergeDeduplicate(
     }
     if (non_empty == 0) return .{};
 
+    const empty_bucket: u16 = std.math.maxInt(u16);
+    var head: [256]u16 = @splat(empty_bucket);
+    var tail: [256]u16 = @splat(empty_bucket);
+    var next: [types.max_diagnostics]u16 = @splat(empty_bucket);
+
     // Fast path for a single server: skip cross-source classification and word-overlap scans.
     if (non_empty == 1) {
         for (single_list) |d| {
+            const bucket: usize = d.line & 255;
             var matched: ?usize = null;
-            for (out.items, 0..) |ex, idx| {
+            var cur = head[bucket];
+            while (cur != empty_bucket) : (cur = next[cur]) {
+                const idx: usize = cur;
+                const ex = out.items[idx];
                 if (ex.line != d.line) continue;
                 if (!spansOverlap(d, ex)) continue;
                 if (messagesEqualNormalized(d.message, ex.message)) {
@@ -350,7 +359,10 @@ pub fn mergeDeduplicate(
             if (matched) |idx| {
                 if (preferCandidate(d, out.items[idx])) out.items[idx] = d;
             } else if (out.items.len < types.max_diagnostics) {
+                const new_idx: u16 = @intCast(out.items.len);
                 out.append(gpa, d) catch break;
+                if (head[bucket] == empty_bucket) head[bucket] = new_idx else next[tail[bucket]] = new_idx;
+                tail[bucket] = new_idx;
             }
         }
         return finalizeMerged(out);
@@ -359,9 +371,13 @@ pub fn mergeDeduplicate(
     var out_cats: [types.max_diagnostics]?DiagCategory = @splat(null);
     for (lists) |list| {
         for (list) |d| {
+            const bucket: usize = d.line & 255;
             var d_cat: ?DiagCategory = null;
             var matched: ?usize = null;
-            for (out.items, 0..) |ex, idx| {
+            var cur = head[bucket];
+            while (cur != empty_bucket) : (cur = next[cur]) {
+                const idx: usize = cur;
+                const ex = out.items[idx];
                 if (ex.line != d.line) continue;
                 if (isDuplicateWithCats(d, &d_cat, ex, &out_cats[idx])) {
                     matched = idx;
@@ -374,8 +390,11 @@ pub fn mergeDeduplicate(
                     out_cats[idx] = d_cat;
                 }
             } else if (out.items.len < types.max_diagnostics) {
+                const new_idx: u16 = @intCast(out.items.len);
                 out.append(gpa, d) catch break;
-                out_cats[out.items.len - 1] = d_cat;
+                out_cats[new_idx] = d_cat;
+                if (head[bucket] == empty_bucket) head[bucket] = new_idx else next[tail[bucket]] = new_idx;
+                tail[bucket] = new_idx;
             }
         }
     }

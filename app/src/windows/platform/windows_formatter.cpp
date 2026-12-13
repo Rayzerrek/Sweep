@@ -149,6 +149,15 @@ struct OutputBuffer {
 
     ~OutputBuffer() { free(bytes); }
 
+    void reserve(size_t initialCap) {
+        if (bytes || initialCap <= capacity) return;
+        auto* buf = static_cast<uint8_t*>(malloc(initialCap));
+        if (buf) {
+            bytes = buf;
+            capacity = initialCap;
+        }
+    }
+
     DWORD read(Pipe& pipe) {
         // Distinguish exactly-at-limit output from overflow without growing the buffer.
         if (size == kMaxOutput) return pipe.read(&extra, 1);
@@ -232,6 +241,8 @@ extern "C" int sweep_formatter_run(const char* const* argv, size_t argc, const c
 
     // Destruction closes the job first, then settles pipe I/O before freeing its buffers.
     OutputBuffer collected;
+    const size_t hint = input_len <= kMaxOutput - 4096 ? input_len + 4096 : kMaxOutput;
+    collected.reserve(hint > 4096 ? hint : 4096);
     Pipe writer;
     Pipe reader;
     Handle process;

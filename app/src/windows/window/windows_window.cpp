@@ -277,24 +277,22 @@ void drawToastOverlay() {
     float yOffset = 0.0f;
     float cardScale = 1.0f;
     const bool animEnabled = gAnimationsEnabled;
-    const float enterT = static_cast<float>((now - gToast.createdAt) / 220.0);
-    const float remain = static_cast<float>(gToast.expiresAt - now);
-    if (enterT < 1.0f) {
-        const float e = easeOutStrong(enterT);
-        animAlpha = e;
-        if (animEnabled) {
+    if (animEnabled) {
+        const float enterT = static_cast<float>((now - gToast.createdAt) / 220.0);
+        const float remain = static_cast<float>(gToast.expiresAt - now);
+        if (enterT < 1.0f) {
+            const float e = easeOutStrong(enterT);
+            animAlpha = e;
             yOffset = (1.0f - e) * 12.0f;
             cardScale = 0.96f + 0.04f * e;
-        }
-        sweep_window_request_animation_frame();
-    } else if (remain < 160.0f) {
-        const float exitE = easeOutStrong(remain / 160.0f);
-        animAlpha = exitE;
-        if (animEnabled) {
+            sweep_window_request_animation_frame();
+        } else if (remain < 160.0f) {
+            const float exitE = easeOutStrong(remain / 160.0f);
+            animAlpha = exitE;
             yOffset = (1.0f - exitE) * 8.0f;
             cardScale = 0.97f + 0.03f * exitE;
+            sweep_window_request_animation_frame();
         }
-        sweep_window_request_animation_frame();
     }
 
     const float baseW = 310.0f;

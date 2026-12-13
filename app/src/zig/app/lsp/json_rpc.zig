@@ -198,6 +198,7 @@ pub fn readEnvelope(tmp: Allocator, bytes: []const u8) !Envelope {
                     std.mem.eql(u8, method, "$/progress") or
                     std.mem.eql(u8, method, "telemetry/event")) return .{};
                 if (std.mem.eql(u8, method, "textDocument/publishDiagnostics") and bytes.len > 512 * 1024) {
+                    if (result.params != null) return .{};
                     skip_params = true;
                 }
             }

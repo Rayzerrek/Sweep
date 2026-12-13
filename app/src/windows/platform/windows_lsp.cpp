@@ -796,7 +796,109 @@ bool resolveWorkspace(const SweepLsp& server, const LaunchEnvironment& env, cons
     return false;
 }
 
-bool resolveInstalledCandidate(LaunchEnvironment& env, uint32_t kind, const wchar_t* binary,
+struct InstalledExeCache {
+    static constexpr size_t kCapacity = 64;
+    static constexpr ULONGLONG kNegativeTtlMs = 30000;
+
+    struct Entry {
+        uint32_t kind = 0;
+        wchar_t stem[64] = {};
+        bool skipRustup = false;
+        bool occupied = false;
+        bool found = false;
+        bool cmd = false;
+        wchar_t* image = nullptr;
+        wchar_t* prefix = nullptr;
+        uint64_t lastUsed = 0;
+        ULONGLONG timestampMs = 0;
+    };
+
+    SRWLOCK lock = SRWLOCK_INIT;
+    Entry entries[kCapacity] = {};
+    uint64_t clock = 0;
+
+    static bool matches(const Entry& e, uint32_t kind, const wchar_t* binary, bool skipRustup) {
+        return e.occupied && e.kind == kind && e.skipRustup == skipRustup && _wcsicmp(e.stem, binary) == 0;
+    }
+
+    bool lookup(uint32_t kind, const wchar_t* binary, bool skipRustup, wchar_t* prefix, wchar_t* image, bool* cmd, bool* outFound) {
+        AcquireSRWLockShared(&lock);
+        bool hit = false;
+        for (const auto& e : entries) {
+            if (!matches(e, kind, binary, skipRustup)) continue;
+            if (e.found) {
+                if (!e.image || GetFileAttributesW(e.image) == INVALID_FILE_ATTRIBUTES) {
+                    break;
+                }
+                const size_t imgLen = wcslen(e.image);
+                if (imgLen >= kCommandChars) break;
+                wmemcpy(image, e.image, imgLen + 1);
+                if (cmd) *cmd = e.cmd;
+                if (prefix) {
+                    if (e.prefix && e.prefix[0]) {
+                        const size_t prefLen = wcslen(e.prefix);
+                        if (prefLen >= kCommandChars) break;
+                        wmemcpy(prefix, e.prefix, prefLen + 1);
+                    } else {
+                        *prefix = L'\0';
+                    }
+                }
+                *outFound = true;
+                hit = true;
+            } else if (GetTickCount64() - e.timestampMs < kNegativeTtlMs) {
+                *outFound = false;
+                hit = true;
+            }
+            break;
+        }
+        ReleaseSRWLockShared(&lock);
+        return hit;
+    }
+
+    void store(uint32_t kind, const wchar_t* binary, bool skipRustup, bool found, const wchar_t* prefix, const wchar_t* image, bool cmd) {
+        if (wcslen(binary) >= ARRAYSIZE(entries[0].stem)) return;
+        wchar_t* dupImage = (found && image && image[0]) ? _wcsdup(image) : nullptr;
+        wchar_t* dupPrefix = (found && prefix && prefix[0]) ? _wcsdup(prefix) : nullptr;
+        if (found && (!dupImage || (prefix && prefix[0] && !dupPrefix))) {
+            free(dupImage);
+            free(dupPrefix);
+            return;
+        }
+
+        AcquireSRWLockExclusive(&lock);
+        Entry* target = nullptr;
+        for (auto& e : entries) {
+            if (matches(e, kind, binary, skipRustup)) {
+                target = &e;
+                break;
+            }
+            if (!e.occupied && !target) target = &e;
+        }
+        if (!target) {
+            target = &entries[0];
+            for (size_t i = 1; i < kCapacity; ++i) {
+                if (entries[i].lastUsed < target->lastUsed) target = &entries[i];
+            }
+        }
+        free(target->image);
+        free(target->prefix);
+        target->kind = kind;
+        wcscpy_s(target->stem, ARRAYSIZE(target->stem), binary);
+        target->skipRustup = skipRustup;
+        target->occupied = true;
+        target->found = found;
+        target->cmd = cmd;
+        target->image = dupImage;
+        target->prefix = dupPrefix;
+        target->lastUsed = ++clock;
+        target->timestampMs = GetTickCount64();
+        ReleaseSRWLockExclusive(&lock);
+    }
+};
+
+InstalledExeCache installedExeCache;
+
+bool resolveInstalledCandidateUncached(LaunchEnvironment& env, uint32_t kind, const wchar_t* binary,
     wchar_t* prefix, wchar_t* image, bool* cmd, bool skipRustup = false) {
     if (resolveFromPathString(env.get(L"PATH"), binary, image, cmd, skipRustup)) return true;
     env.loadRegistryPaths();
@@ -938,6 +1040,21 @@ bool resolveInstalledCandidate(LaunchEnvironment& env, uint32_t kind, const wcha
         }
     }
     return false;
+}
+
+bool resolveInstalledCandidate(LaunchEnvironment& env, uint32_t kind, const wchar_t* binary,
+    wchar_t* prefix, wchar_t* image, bool* cmd, bool skipRustup = false) {
+    bool cachedFound = false;
+    if (installedExeCache.lookup(kind, binary, skipRustup, prefix, image, cmd, &cachedFound)) {
+        return cachedFound;
+    }
+    wchar_t localPrefix[kPathChars] = {};
+    wchar_t* resolvedPrefix = prefix ? prefix : localPrefix;
+    bool localCmd = cmd ? *cmd : false;
+    const bool found = resolveInstalledCandidateUncached(env, kind, binary, resolvedPrefix, image, &localCmd, skipRustup);
+    if (found && cmd) *cmd = localCmd;
+    installedExeCache.store(kind, binary, skipRustup, found, resolvedPrefix, image, localCmd);
+    return found;
 }
 
 bool appendCommandArgs(CommandLine& command, const wchar_t* args, bool* hasData) {
@@ -1266,6 +1383,104 @@ struct PipeIo {
     }
 };
 
+bool skipJsonString(const uint8_t* data, size_t len, size_t* pos) {
+    if (*pos >= len || data[*pos] != '"') return false;
+    ++(*pos);
+    while (*pos < len) {
+        const uint8_t c = data[*pos];
+        ++(*pos);
+        if (c == '"') return true;
+        if (c == '\\') {
+            if (*pos >= len) return false;
+            ++(*pos);
+        }
+    }
+    return false;
+}
+
+bool skipJsonValue(const uint8_t* data, size_t len, size_t* pos) {
+    while (*pos < len && (data[*pos] == ' ' || data[*pos] == '\t' || data[*pos] == '\r' || data[*pos] == '\n')) ++(*pos);
+    if (*pos >= len) return false;
+    const uint8_t first = data[*pos];
+    if (first == '"') return skipJsonString(data, len, pos);
+    if (first == '{' || first == '[') {
+        size_t depth = 0;
+        while (*pos < len) {
+            const uint8_t c = data[*pos];
+            if (c == '"') {
+                if (!skipJsonString(data, len, pos)) return false;
+                continue;
+            }
+            if (c == '{' || c == '[') ++depth;
+            else if (c == '}' || c == ']') {
+                if (depth == 0) return false;
+                --depth;
+                ++(*pos);
+                if (depth == 0) return true;
+                continue;
+            }
+            ++(*pos);
+        }
+        return false;
+    }
+    while (*pos < len) {
+        const uint8_t c = data[*pos];
+        if (c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\r' || c == '\n') return true;
+        ++(*pos);
+    }
+    return true;
+}
+
+bool isIgnoredNotification(const uint8_t* data, size_t len) {
+    auto skipWs = [&](size_t& p) {
+        while (p < len && (data[p] == ' ' || data[p] == '\t' || data[p] == '\r' || data[p] == '\n')) ++p;
+    };
+    size_t pos = 0;
+    skipWs(pos);
+    if (pos >= len || data[pos] != '{') return false;
+    ++pos;
+    bool ignoredMethod = false;
+    for (;;) {
+        skipWs(pos);
+        if (pos >= len) return false;
+        if (data[pos] == '}') return ignoredMethod;
+        if (data[pos] == ',') {
+            ++pos;
+            continue;
+        }
+        const size_t keyStart = pos;
+        if (!skipJsonString(data, len, &pos)) return false;
+        const size_t keyLen = pos - keyStart;
+        skipWs(pos);
+        if (pos >= len || data[pos] != ':') return false;
+        ++pos;
+        skipWs(pos);
+        if (keyLen == 4 && memcmp(data + keyStart, "\"id\"", 4) == 0) {
+            if (pos + 4 <= len && memcmp(data + pos, "null", 4) == 0) {
+                pos += 4;
+                continue;
+            }
+            return false;
+        }
+        if ((keyLen == 8 && memcmp(data + keyStart, "\"result\"", 8) == 0) ||
+            (keyLen == 7 && memcmp(data + keyStart, "\"error\"", 7) == 0)) {
+            return false;
+        }
+        if (keyLen == 8 && memcmp(data + keyStart, "\"method\"", 8) == 0) {
+            const size_t valStart = pos;
+            if (!skipJsonString(data, len, &pos)) return false;
+            const size_t valLen = pos - valStart;
+            ignoredMethod =
+                (valLen == 12 && memcmp(data + valStart, "\"$/progress\"", 12) == 0) ||
+                (valLen == 19 && memcmp(data + valStart, "\"window/logMessage\"", 19) == 0) ||
+                (valLen == 17 && memcmp(data + valStart, "\"telemetry/event\"", 17) == 0);
+            if (!ignoredMethod) return false;
+            continue;
+        }
+        if (!skipJsonValue(data, len, &pos)) return false;
+    }
+}
+
 struct Reader {
     PipeIo io;
     uint8_t block[32768];
@@ -1295,6 +1510,13 @@ struct Reader {
         for (;;) {
             if (body && bodyLen == body->len) {
                 if (!validated) {
+                    if (isIgnoredNotification(body->data(), bodyLen)) {
+                        free(body);
+                        body = nullptr;
+                        bodyLen = 0;
+                        validated = false;
+                        continue;
+                    }
                     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, reinterpret_cast<const char*>(body->data()),
                         static_cast<int>(bodyLen), nullptr, 0)) return false;
                     validated = true;

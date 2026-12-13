@@ -413,8 +413,9 @@ pub fn onSessionWake(ctx: ?*anyopaque) callconv(.c) void {
 
 pub fn finishInitialLayout(app: *App) void {
     app.initial_layout_pending = false;
-    // Cold startup starts the scan early; the watch's first wake covers that gap.
-    _ = lifecycle_workspace.watchWorkspace(app);
+    // Cold startup already launched the initial ScanJob; skip the watcher's redundant arm rescan.
+    const had_index = app.workspace_index != null;
+    app.workspace_watch_initial_skip = had_index and lifecycle_workspace.watchWorkspace(app);
     if (app.workspace_index) |job| {
         if (job.ready()) lifecycle_workspace.onWorkspaceIndexWake(app) else platform.c.sweep_window_schedule_workspace_index_wake(true);
     }

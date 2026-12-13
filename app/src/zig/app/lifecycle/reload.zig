@@ -97,6 +97,14 @@ pub fn onFilesChanged(ctx: ?*anyopaque, id: usize, mask: u64) callconv(.c) void 
         }
         for (app.docs.items) |doc| {
             if (doc.watch_id == id and (mask == 0 or mask & nameMask(doc.display_name) != 0)) {
+                if (mask != 0 and !doc.isDirty()) {
+                    if (doc.last_save_stamp) |saved_stamp| {
+                        doc.last_save_stamp = null;
+                        if (platform.fileStamp(doc.path orelse "")) |disk_stamp| {
+                            if (disk_stamp.size == saved_stamp.size and disk_stamp.write_time == saved_stamp.write_time) continue;
+                        }
+                    }
+                }
                 doc.reload_pending = true;
             }
         }
@@ -108,6 +116,10 @@ pub fn onFilesChanged(ctx: ?*anyopaque, id: usize, mask: u64) callconv(.c) void 
 pub fn onWindowActivated(ctx: ?*anyopaque) callconv(.c) void {
     const app: *App = @ptrCast(@alignCast(ctx.?));
     if (app.initial_layout_pending) return;
+    if (app.settings.cursor_blink) {
+        app.cursor_visible = true;
+        platform.c.sweep_window_schedule_cursor_wake(530);
+    }
     // Retry unavailable directory watches on focus, not on a periodic timer.
     for (app.file_reload.watches.items) |*watch| {
         if (watch.stop != null) continue;

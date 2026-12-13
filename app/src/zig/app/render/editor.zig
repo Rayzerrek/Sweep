@@ -76,7 +76,10 @@ pub fn render(
             token_line = row.line;
             line_tokens = tokenize(app, doc, row.line, tracks_state, view.rows.cache != null);
         }
-        const bytes = editor_view.readSpan(&doc.table, row.start, draw_end, app.gpa, &app.line_buf) catch continue;
+        const bytes = if (line_tokens != null and line_tokens.?.start == row.start and line_tokens.?.end == draw_end)
+            line_tokens.?.bytes
+        else
+            editor_view.readSpan(&doc.table, row.start, draw_end, app.gpa, &app.line_buf) catch continue;
         const active = row.line == active_line;
         const gutter_color = if (active) sp.gutter_active_fg else sp.gutter_fg;
         if (app.settings.highlight_active_line and active) {
@@ -165,15 +168,15 @@ pub fn render(
     const h_t = scrollbar_mod.Target{ .editor_h = pane.id };
     const v_hover = app.scrollbars.hoverFor(v_t);
     const h_hover = app.scrollbars.hoverFor(h_t);
-    const vm = ui_layout.editorVMetrics(app, pane, doc, v_hover);
+    const vm = ui_layout.editorVMetricsForView(app, doc, view, v_hover);
     scrollbar_mod.render(vm, .vertical, cp, v_hover, app.scrollbars.isDragging(v_t), app.scrollbars.activity_t);
     if (view.rows.cache == null) {
-        const hm = ui_layout.editorHMetrics(app, pane, doc, h_hover);
+        const hm = ui_layout.editorHMetricsForView(app, doc, view, h_hover);
         scrollbar_mod.render(hm, .horizontal, cp, h_hover, app.scrollbars.isDragging(h_t), app.scrollbars.activity_t);
     }
 }
 
-const TokenSpan = struct { start: usize, end: usize };
+const TokenSpan = struct { start: usize, end: usize, bytes: []const u8 };
 
 fn tokenize(app: *App, doc: *Document, line: usize, tracks_state: bool, wrapped: bool) ?TokenSpan {
     if (tracks_state and doc.syntax_cache.dirty_from < line) return null;
@@ -187,7 +190,7 @@ fn tokenize(app: *App, doc: *Document, line: usize, tracks_state: bool, wrapped:
     if (tracks_state and doc.syntax_cache.dirty_from == line and end == range.end) {
         doc.syntax_cache.recordEndState(app.gpa, line, after) catch {};
     }
-    return .{ .start = range.start, .end = end };
+    return .{ .start = range.start, .end = end, .bytes = bytes };
 }
 
 fn firstToken(tokens: []const syntax.Token, start: usize) usize {

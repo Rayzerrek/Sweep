@@ -184,11 +184,20 @@ pub const ScrollbarManager = struct {
         if (self.dragging != .none) {
             self.activity_t = 1.0;
             self.last_activity_ms = now;
+            return self.hover_t != target;
         } else if (now - self.last_activity_ms > 500) {
             self.activity_t = @max(0.0, self.activity_t - dt / 900.0);
         }
 
-        return self.hover_t != target or self.activity_t > 0.001 or self.dragging != .none;
+        return self.hover_t != target or (self.activity_t > 0.001 and now - self.last_activity_ms > 500);
+    }
+
+    pub fn nextFadeWakeMs(self: *const ScrollbarManager, now: i64) ?i64 {
+        // Sleep during the 500ms plateau instead of requesting idle animation frames.
+        if (self.dragging == .none and self.activity_t > 0.001 and now - self.last_activity_ms <= 500) {
+            return self.last_activity_ms + 501;
+        }
+        return null;
     }
 };
 
@@ -203,4 +212,23 @@ test "vertical scrollbar geometry maps scroll to thumb and back" {
     try std.testing.expectApproxEqAbs(@as(f32, 900), back, 1.0);
     const fit = computeVertical(vp, 200, 0, 0, false);
     try std.testing.expect(!fit.scrollable);
+}
+
+test "scrollbar tick sleeps during 500ms plateau and stationary drag" {
+    var mgr: ScrollbarManager = .{};
+    mgr.notifyScroll(1000);
+
+    try std.testing.expect(!mgr.tick(1016));
+    try std.testing.expectEqual(@as(?i64, 1501), mgr.nextFadeWakeMs(1016));
+    try std.testing.expect(!mgr.tick(1500));
+    try std.testing.expectEqual(@as(f32, 1.0), mgr.activity_t);
+
+    try std.testing.expect(mgr.tick(1501));
+    try std.testing.expect(mgr.activity_t < 1.0);
+    try std.testing.expect(mgr.nextFadeWakeMs(1501) == null);
+
+    mgr.dragging = .{ .editor_v = 1 };
+    mgr.hover_t = 1.0;
+    try std.testing.expect(!mgr.tick(1520));
+    try std.testing.expect(mgr.nextFadeWakeMs(1520) == null);
 }

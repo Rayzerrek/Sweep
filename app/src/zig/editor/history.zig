@@ -163,15 +163,21 @@ pub const History = struct {
     }
 
     pub fn undo(self: *History, gpa: std.mem.Allocator, table: *PieceTable, cursors: *CursorSet) !bool {
-        if (self.undo_stack.items.len == 0) return false;
+        return (try self.undoEarliestOffset(gpa, table, cursors)) != null;
+    }
+
+    pub fn undoEarliestOffset(self: *History, gpa: std.mem.Allocator, table: *PieceTable, cursors: *CursorSet) !?usize {
+        if (self.undo_stack.items.len == 0) return null;
         var group = self.undo_stack.pop().?;
         errdefer group.deinit(gpa);
 
+        var earliest: usize = table.totalBytes();
         // Apply inverse operations in reverse order.
         var i = group.ops.items.len;
         while (i > 0) {
             i -= 1;
             const op = group.ops.items[i];
+            earliest = @min(earliest, op.offset);
             if (op.inserted.len > 0) {
                 try table.delete(gpa, op.offset, op.inserted.len);
             }
@@ -183,15 +189,21 @@ pub const History = struct {
         try cursors.restoreSlice(gpa, group.before_cursors, group.before_primary);
         self.current_seq = group.before_seq;
         try self.redo_stack.append(gpa, group);
-        return true;
+        return earliest;
     }
 
     pub fn redo(self: *History, gpa: std.mem.Allocator, table: *PieceTable, cursors: *CursorSet) !bool {
-        if (self.redo_stack.items.len == 0) return false;
+        return (try self.redoEarliestOffset(gpa, table, cursors)) != null;
+    }
+
+    pub fn redoEarliestOffset(self: *History, gpa: std.mem.Allocator, table: *PieceTable, cursors: *CursorSet) !?usize {
+        if (self.redo_stack.items.len == 0) return null;
         var group = self.redo_stack.pop().?;
         errdefer group.deinit(gpa);
 
+        var earliest: usize = table.totalBytes();
         for (group.ops.items) |op| {
+            earliest = @min(earliest, op.offset);
             if (op.deleted.len > 0) {
                 try table.delete(gpa, op.offset, op.deleted.len);
             }
@@ -203,7 +215,7 @@ pub const History = struct {
         try cursors.restoreSlice(gpa, group.after_cursors, group.after_primary);
         self.current_seq = group.after_seq;
         try self.undo_stack.append(gpa, group);
-        return true;
+        return earliest;
     }
 };
 

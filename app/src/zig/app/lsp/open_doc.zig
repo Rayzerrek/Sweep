@@ -36,6 +36,7 @@ pub const ServerAttachment = struct {
     pending_diag_revision: u64 = 0,
     diag_result_id_buf: [128]u8 = undefined,
     diag_result_id_len: u8 = 0,
+    diag_pull_pending: bool = false,
 
     pub fn deinit(self: *ServerAttachment, gpa: Allocator) void {
         self.diagnostics.deinit(gpa);
@@ -57,6 +58,7 @@ pub const ServerAttachment = struct {
         self.diag_arena = null;
         self.pending_diag_id = null;
         self.diag_result_id_len = 0;
+        self.diag_pull_pending = false;
     }
 
     pub fn diagResultId(self: *const ServerAttachment) ?[]const u8 {
@@ -78,6 +80,21 @@ pub const ServerAttachment = struct {
     }
 
     pub fn queueChange(self: *ServerAttachment, gpa: Allocator, table: *const PieceTable, start: usize, end: usize, text: []const u8) !void {
+        var cached_first: ?Position = null;
+        var cached_last: ?Position = null;
+        return self.queueChangeCached(gpa, table, start, end, text, &cached_first, &cached_last);
+    }
+
+    pub fn queueChangeCached(
+        self: *ServerAttachment,
+        gpa: Allocator,
+        table: *const PieceTable,
+        start: usize,
+        end: usize,
+        text: []const u8,
+        cached_first: *?Position,
+        cached_last: *?Position,
+    ) !void {
         if (text.len > types.max_change_text - self.text.items.len or !std.unicode.utf8ValidateSlice(text)) return error.ChangeTooLarge;
         // Adjacent typing extends the last insertion in its original UTF-16 range.
         if (start == end and self.insertion_end == start) {
@@ -88,8 +105,16 @@ pub const ServerAttachment = struct {
         }
         if (self.changes.items.len >= types.max_changes) return error.ChangeTooLarge;
         self.insertion_end = if (start == end) start + text.len else null;
-        const first = uri_mod.positionAt(table, start) orelse return error.InvalidPosition;
-        const last = if (start == end) first else uri_mod.positionAt(table, end) orelse return error.InvalidPosition;
+        const first = cached_first.* orelse blk: {
+            const pos = uri_mod.positionAt(table, start) orelse return error.InvalidPosition;
+            cached_first.* = pos;
+            break :blk pos;
+        };
+        const last = if (start == end) first else cached_last.* orelse blk: {
+            const pos = uri_mod.positionAt(table, end) orelse return error.InvalidPosition;
+            cached_last.* = pos;
+            break :blk pos;
+        };
         const offset = self.text.items.len;
         try self.text.appendSlice(gpa, text);
         try self.changes.append(gpa, .{ .range = .{ .start = first, .end = last }, .offset = offset, .len = text.len });
@@ -106,6 +131,8 @@ pub const OpenDoc = struct {
     attachments: [types.max_doc_servers]ServerAttachment = undefined,
     attachment_len: usize = 0,
     companions_probed: bool = false,
+    full_sync_deadline: i64 = 0,
+    diag_pull_deadline: i64 = 0,
     // Holds shallow copies of Diagnostic entries whose message/source/code slices live in
     // each attachment's diag_arena. Always call rebuildDiagnostics() or clear this list
     // before mutating or freeing any attachment's diag_arena.
@@ -221,10 +248,12 @@ pub const OpenDoc = struct {
         const edit_line = table.offsetToLineCol(start).line;
 
         shiftDiagSlice(self.diagnostics.items, start, end, text.len, delta, delta_lines, edit_line);
+        var cached_first: ?Position = null;
+        var cached_last: ?Position = null;
         for (self.slice()) |*att| {
             shiftDiagSlice(att.diagnostics.items, start, end, text.len, delta, delta_lines, edit_line);
             if (!att.opened or !att.incremental or att.collapsed) continue;
-            att.queueChange(self.gpa, table, start, end, text) catch {
+            att.queueChangeCached(self.gpa, table, start, end, text, &cached_first, &cached_last) catch {
                 // Keep incremental protocol semantics: replace the last transmitted range at flush.
                 att.resetChanges();
                 att.collapsed = true;

@@ -443,12 +443,16 @@ fn onTick(ctx: ?*anyopaque) callconv(.c) void {
 
     // Don't advance a new animation by time spent idle between ticks.
     app.last_tick_ms_f = if (any_anim) now_ms else 0;
-    if (any_anim) platform.c.sweep_window_request_animation_frame();
+    if (any_anim) {
+        platform.c.sweep_window_request_animation_frame();
+    } else if (app.scrollbars.nextFadeWakeMs(now) != null) {
+        ui_lsp.rescheduleLspWake(app);
+    }
 }
 
 fn onCursorWake(ctx: ?*anyopaque) callconv(.c) void {
     const app: *App = @ptrCast(@alignCast(ctx.?));
-    if (app.settings.cursor_blink) {
+    if (app.settings.cursor_blink and platform.c.sweep_window_is_active()) {
         app.cursor_visible = !app.cursor_visible;
         platform.c.sweep_window_schedule_cursor_wake(530);
         platform.c.sweep_window_invalidate();

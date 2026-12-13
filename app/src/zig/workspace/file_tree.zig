@@ -351,7 +351,24 @@ pub const FileTree = struct {
             }
             start = i + 1;
         }
+        // Ignore Sweep's transient `<GUID>.tmp` staging files so saving never rescans the tree.
+        if (isAtomicSaveTempName(relative_path[start..])) return false;
         // The notification does not distinguish files from directories in the final component.
+        return true;
+    }
+
+    fn isAtomicSaveTempName(name: []const u16) bool {
+        // StringFromGUID2 + ".tmp": `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}.tmp` (42 code units).
+        if (name.len != 42 or name[0] != '{' or name[37] != '}') return false;
+        if (!std.mem.eql(u16, name[38..42], std.unicode.utf8ToUtf16LeStringLiteral(".tmp"))) return false;
+        for (name[1..37], 0..) |ch, idx| {
+            if (idx == 8 or idx == 13 or idx == 18 or idx == 23) {
+                if (ch != '-') return false;
+            } else {
+                const is_hex = (ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f') or (ch >= 'A' and ch <= 'F');
+                if (!is_hex) return false;
+            }
+        }
         return true;
     }
 };
@@ -726,6 +743,10 @@ test "workspace notifications filter ignored ancestors and out-of-depth entries"
     try std.testing.expect(!FileTree.changeAffectsIndex(wide(".git\\objects\\pack")));
     try std.testing.expect(FileTree.changeAffectsIndex(wide("1\\2\\3\\4\\5\\6\\7\\8\\file")));
     try std.testing.expect(!FileTree.changeAffectsIndex(wide("1\\2\\3\\4\\5\\6\\7\\8\\9\\file")));
+    try std.testing.expect(!FileTree.changeAffectsIndex(wide("{12345678-1234-1234-1234-123456789abc}.tmp")));
+    try std.testing.expect(!FileTree.changeAffectsIndex(wide("src\\{12345678-1234-1234-1234-123456789ABC}.tmp")));
+    try std.testing.expect(FileTree.changeAffectsIndex(wide("src\\notes.tmp")));
+    try std.testing.expect(FileTree.changeAffectsIndex(wide("{short}.tmp")));
 }
 
 test "isSafeRelativeName blocks workspace-escaping paths" {

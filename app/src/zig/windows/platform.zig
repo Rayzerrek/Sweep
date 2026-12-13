@@ -25,6 +25,42 @@ pub fn timeMs() f64 {
     return c.sweep_time_ms();
 }
 
+pub const FileStamp = struct {
+    size: u64,
+    write_time: u64,
+};
+
+const Win32FileAttrData = extern struct {
+    dwFileAttributes: u32,
+    ftCreationTime: extern struct { dwLowDateTime: u32, dwHighDateTime: u32 },
+    ftLastAccessTime: extern struct { dwLowDateTime: u32, dwHighDateTime: u32 },
+    ftLastWriteTime: extern struct { dwLowDateTime: u32, dwHighDateTime: u32 },
+    nFileSizeHigh: u32,
+    nFileSizeLow: u32,
+};
+
+extern "kernel32" fn GetFileAttributesExW(
+    lpFileName: [*:0]const u16,
+    fInfoLevelId: u32,
+    lpFileInformation: *Win32FileAttrData,
+) callconv(.winapi) i32;
+
+pub fn fileStamp(path: []const u8) ?FileStamp {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return null;
+    var wide_buf: [4096]u16 = undefined;
+    const n = std.unicode.utf8ToUtf16Le(&wide_buf, path) catch return null;
+    if (n >= wide_buf.len) return null;
+    wide_buf[n] = 0;
+    var data: Win32FileAttrData = undefined;
+    if (GetFileAttributesExW(@ptrCast(&wide_buf), 0, &data) == 0) return null;
+    // Symlinks need target verification via the normal reload path.
+    if ((data.dwFileAttributes & 0x400) != 0) return null;
+    return .{
+        .size = (@as(u64, data.nFileSizeHigh) << 32) | data.nFileSizeLow,
+        .write_time = (@as(u64, data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime,
+    };
+}
+
 extern "kernel32" fn GetFullPathNameW(path: [*:0]const u16, cap: u32, out: [*]u16, part: ?*?[*]u16) callconv(.winapi) u32;
 
 pub fn absolutePath(gpa: std.mem.Allocator, path: []const u8) ![]u8 {

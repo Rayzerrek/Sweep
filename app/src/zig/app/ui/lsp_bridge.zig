@@ -33,6 +33,7 @@ pub fn observeLspFocus(app: *App, doc_id: ?u32, is_editor: bool) void {
 }
 
 pub fn rescheduleLspWake(app: *App) void {
+    const now = platform.tickMs();
     var earliest: ?i64 = null;
     inline for ([_]?i64{
         app.lsp_warm_deadline,
@@ -40,6 +41,8 @@ pub fn rescheduleLspWake(app: *App) void {
         app.doc_sync_deadline,
         app.hover_dwell_deadline,
         app.tab_bar.path_deadline,
+        app.lsp.nextPendingWakeMs(),
+        app.scrollbars.nextFadeWakeMs(now),
     }) |cand| {
         if (cand) |d| {
             earliest = if (earliest) |e| @min(e, d) else d;
@@ -53,7 +56,6 @@ pub fn rescheduleLspWake(app: *App) void {
         return;
     };
     if (app.lsp_wake_deadline != 0 and app.lsp_wake_deadline <= target) return;
-    const now = platform.tickMs();
     const delay: u32 = if (target <= now) 1 else @intCast(@min(target - now, 60_000));
     app.lsp_wake_deadline = target;
     platform.c.sweep_window_schedule_lsp_wake(delay);
@@ -82,8 +84,10 @@ pub fn markDocChanged(app: *App, doc: *Document) void {
             app.doc_sync_deadline = null;
         }
     }
+    const now = platform.tickMs();
+    app.lsp.noteDocEdited(doc, now);
     app.doc_sync_doc_id = doc.id;
-    app.doc_sync_deadline = app.lsp.syncDeadline(doc, platform.tickMs(), app.doc_sync_deadline);
+    app.doc_sync_deadline = app.lsp.syncDeadline(doc, now, app.doc_sync_deadline);
     rescheduleLspWake(app);
 }
 
@@ -91,6 +95,7 @@ pub fn triggerHoverAt(app: *App, doc: *Document, offset: usize) void {
     if (app.lsp.hasDiagnosticAt(doc, offset)) platform.c.sweep_window_invalidate();
     if (lsp_mod.supports(doc.path orelse "")) {
         app.lsp.requestHover(app.gpa, doc, app.tree.root_path, offset);
+        if (app.lsp.nextPendingWakeMs() != null) rescheduleLspWake(app);
     }
 }
 
@@ -276,11 +281,16 @@ pub fn scheduleCompletion(app: *App, doc: *Document, typed: []const u8) void {
         app.completion_pressed = null;
         app.lsp.resolveSelected(app.gpa);
         platform.c.sweep_window_invalidate();
+        if (emmet.formatFromPath(doc.path) == .none) {
+            rescheduleLspWake(app);
+            return;
+        }
     } else {
         app.completion_popup = null;
         app.completion_hover = null;
         app.completion_pressed = null;
     }
+    const want_lsp = request_lsp and !can_retarget;
     const debounce_ms: u32 = if (trigger != null) 10 else 25;
     app.completion_wake = .{
         .doc_id = doc.id,
@@ -288,7 +298,7 @@ pub fn scheduleCompletion(app: *App, doc: *Document, typed: []const u8) void {
         .head = doc.cursors.primarySelection().head,
         .deadline = platform.tickMs() + debounce_ms,
         .trigger = trigger,
-        .request_lsp = request_lsp,
+        .request_lsp = want_lsp,
     };
     rescheduleLspWake(app);
 }
@@ -302,6 +312,9 @@ pub fn onLspWake(ctx: ?*anyopaque) callconv(.c) void {
         if (!platform.c.sweep_animations_enabled()) _ = app.tab_bar.tickPath(0, false);
         platform.c.sweep_window_request_animation_frame();
         platform.c.sweep_window_invalidate();
+    }
+    if (app.scrollbars.dragging == .none and app.scrollbars.activity_t > 0.001 and now - app.scrollbars.last_activity_ms > 500) {
+        platform.c.sweep_window_request_animation_frame();
     }
 
     if (app.lsp_warm_deadline) |wd| {
@@ -336,11 +349,12 @@ pub fn onLspWake(ctx: ?*anyopaque) callconv(.c) void {
         if (sd <= now) {
             app.doc_sync_deadline = null;
             if (app.doc_sync_doc_id) |did| {
-                if (app.findDoc(did)) |doc| app.lsp.flushDoc(app.gpa, doc);
+                if (app.findDoc(did)) |doc| app.lsp.flushDocAt(app.gpa, doc, now);
             }
             app.doc_sync_doc_id = null;
         }
     }
+    app.lsp.flushPending(app.gpa, now);
 
     if (app.hover_dwell_deadline) |hd| {
         if (hd <= now) {
@@ -431,6 +445,7 @@ pub fn onLspMessage(ctx: ?*anyopaque, token: u32, bytes: [*c]const u8, len: usiz
         }
     }
     reportLspFailure(app);
+    if (app.lsp.nextPendingWakeMs() != null) rescheduleLspWake(app);
 }
 
 pub fn reportLspFailure(app: *App) void {

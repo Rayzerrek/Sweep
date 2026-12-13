@@ -152,6 +152,7 @@ fn resetSidebarState(app: *App) void {
 
 pub fn openFolder(app: *App, dir_path: []const u8, source: OpenFolderSource) !void {
     if (!app.initial_layout_pending) ui_commands.stopWorkspaceTools(app, null);
+    app.workspace_watch_initial_skip = false;
     app.css_frameworks.invalidate();
     try app.tree.setRoot(app.gpa, dir_path);
     const prompt_was_pending = app.trust_prompt_pending;
@@ -172,6 +173,7 @@ pub fn closeFolder(app: *App) void {
     if (app.tree.root_path == null) return;
     app.css_frameworks.invalidate();
     app.trust_prompt_pending = false;
+    app.workspace_watch_initial_skip = false;
     _ = platform.c.sweep_window_watch_workspace(null, 0, null);
     ui_commands.stopWorkspaceTools(app, null);
     app.tree.clear(app.gpa);
@@ -219,11 +221,16 @@ fn cancelWorkspaceIndex(app: *App) void {
     app.workspace_index_manual = false;
     app.workspace_index_pending = .none;
     app.workspace_index_deferred = false;
+    app.workspace_watch_initial_skip = false;
     if (!app.initial_layout_pending) platform.c.sweep_window_schedule_workspace_index_wake(false);
 }
 
 pub fn onWorkspaceChanged(ctx: ?*anyopaque, rescan: bool) callconv(.c) void {
     const app: *App = @ptrCast(@alignCast(ctx.?));
+    if (app.workspace_watch_initial_skip) {
+        app.workspace_watch_initial_skip = false;
+        return;
+    }
     if (rescan or (app.workspace_index_initial and app.workspace_index == null)) requestWorkspaceRefresh(app, false);
 }
 

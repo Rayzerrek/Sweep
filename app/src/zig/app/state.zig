@@ -240,6 +240,7 @@ pub const App = struct {
     workspace_index_manual: bool = false,
     workspace_index_pending: enum { none, automatic, manual } = .none,
     workspace_index_deferred: bool = false,
+    workspace_watch_initial_skip: bool = false,
     quick_open_query: std.ArrayList(u8) = .empty,
     project_search: @import("ui/project_search.zig").State = .{},
     startup_failed: bool = false,

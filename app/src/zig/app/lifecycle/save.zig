@@ -309,12 +309,8 @@ fn persistDocument(app: *App, doc: *Document, target_path: []const u8, bytes: []
     doc.markSaved();
     doc.disk_digest = session_mod.digest(saved_bytes);
     doc.disk_generation +%= 1;
-    if (doc.recovery_key != null) {
-        // Only rememberSession deletes the snapshot, after session.json drops it.
-        if (!lifecycle_startup.flushSession(app)) lifecycle_startup.scheduleSession(app);
-    } else {
-        lifecycle_startup.scheduleSession(app);
-    }
+    doc.last_save_stamp = if (platform.fileStamp(target_path)) |stamp| .{ .size = stamp.size, .write_time = stamp.write_time } else null;
+    lifecycle_startup.scheduleSession(app);
     app.lsp.saved(app.gpa, doc);
     ui_layout.updateWindowTitle(app);
     if (warning) |message| {

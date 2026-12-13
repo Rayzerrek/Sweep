@@ -301,7 +301,36 @@ pub fn bestCompletions(
         }
 
         const fallback_text = label;
-        var label_detail: []const u8 = "";
+        // Smart clangd signature split when label is "func(args)" and filter is "func" without labelDetails.
+        var clangd_split = false;
+        if (fields.labelDetails == null and filter.len > 0 and filter.len < label.len and label[filter.len] == '(' and
+            std.mem.startsWith(u8, label, filter))
+        {
+            clangd_split = true;
+        }
+        const split_label = if (clangd_split) label[0..filter.len] else label;
+        const split_label_detail = if (clangd_split) label[filter.len..] else "";
+
+        var candidate: Candidate = .{
+            .kind = kind,
+            .insert_format = @intCast(format),
+            .deprecated = false,
+            .tier = tier,
+            .preselect = is_preselect,
+            .score = score,
+            .label = split_label,
+            .label_detail = split_label_detail,
+            .detail = "",
+            .raw_documentation = fields.documentation orelse "",
+            .filter_text = filter,
+            .sort_text = sort_text,
+            .raw_item = raw,
+            .edit_set = .{ .len = 1, .primary = 0 },
+        };
+        var rank = ranked.insertion(&candidate);
+        if (rank == types.max_items) continue;
+
+        var label_detail = split_label_detail;
         var detail: []const u8 = "";
         if (fields.labelDetails) |ld| {
             if (ld.len != 0 and ld[0] == '{') {
@@ -313,41 +342,25 @@ pub fn bestCompletions(
                 if (json_rpc.optionalString(tmp, ld_fields.description, 120)) |d| {
                     detail = cleanDetail(d);
                 }
+                if (label_detail.len == 0 and filter.len > 0 and filter.len < candidate.label.len and candidate.label[filter.len] == '(' and
+                    std.mem.startsWith(u8, candidate.label, filter))
+                {
+                    label_detail = candidate.label[filter.len..];
+                    candidate.label = candidate.label[0..filter.len];
+                    rank = ranked.insertion(&candidate);
+                    if (rank == types.max_items) continue;
+                }
             }
         }
         if (json_rpc.optionalString(tmp, fields.detail, 160)) |d| {
             const cleaned = cleanDetail(d);
             if (cleaned.len != 0) detail = cleaned;
         }
-        // Smart clangd signature split when label is "func(args)" and filter is "func".
-        if (label_detail.len == 0 and filter.len > 0 and filter.len < label.len and label[filter.len] == '(' and
-            std.mem.startsWith(u8, label, filter))
-        {
-            label_detail = label[filter.len..];
-            label = label[0..filter.len];
-        }
-        if (std.mem.eql(u8, detail, label) or (kind == 14 and std.mem.eql(u8, detail, "keyword"))) {
+        if (std.mem.eql(u8, detail, candidate.label) or (kind == 14 and std.mem.eql(u8, detail, "keyword"))) {
             detail = "";
         }
-
-        var candidate: Candidate = .{
-            .kind = kind,
-            .insert_format = @intCast(format),
-            .deprecated = false,
-            .tier = tier,
-            .preselect = is_preselect,
-            .score = score,
-            .label = label,
-            .label_detail = label_detail,
-            .detail = detail,
-            .raw_documentation = fields.documentation orelse "",
-            .filter_text = filter,
-            .sort_text = sort_text,
-            .raw_item = raw,
-            .edit_set = .{ .len = 1, .primary = 0 },
-        };
-        const rank = ranked.insertion(&candidate);
-        if (rank == types.max_items) continue;
+        candidate.label_detail = label_detail;
+        candidate.detail = detail;
         candidate.edit_set.edits[0] = .{
             .start = range.start,
             .end = range.end,

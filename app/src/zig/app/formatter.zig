@@ -37,6 +37,185 @@ pub fn resolve(gpa: Allocator, io: std.Io, path: []const u8, ceiling: []const u8
     };
 }
 
+extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
+
+const cache_ttl_ms: u64 = 10_000;
+
+const ResolutionCache = struct {
+    const capacity = 16;
+
+    const Status = enum { missing, ambiguous, selected };
+
+    const Entry = struct {
+        occupied: bool = false,
+        kind: FileKind = .web,
+        directory: []u8 = &.{},
+        ceiling: []u8 = &.{},
+        ext: []u8 = &.{},
+        timestamp_ms: u64 = 0,
+        last_used: u64 = 0,
+        status: Status = .missing,
+        cwd: [:0]u8 = undefined,
+        has_cwd: bool = false,
+        name: []u8 = &.{},
+        argv: [8][:0]u8 = undefined,
+        argv_len: u8 = 0,
+        path_arg_idx: ?u8 = null,
+        script_arg_idx: ?u8 = null,
+
+        fn freeOwned(self: *Entry, alloc: Allocator) void {
+            if (!self.occupied) return;
+            alloc.free(self.directory);
+            alloc.free(self.ceiling);
+            if (self.ext.len > 0) alloc.free(self.ext);
+            if (self.has_cwd) alloc.free(self.cwd);
+            if (self.name.len > 0) alloc.free(self.name);
+            for (0..self.argv_len) |i| {
+                if (self.path_arg_idx != @as(u8, @intCast(i))) alloc.free(self.argv[i]);
+            }
+            self.* = .{};
+        }
+
+        fn matches(self: *const Entry, directory: []const u8, ceiling: []const u8, kind: FileKind, ext: []const u8) bool {
+            return self.occupied and self.kind == kind and
+                std.ascii.eqlIgnoreCase(self.directory, directory) and
+                std.ascii.eqlIgnoreCase(self.ceiling, ceiling) and
+                std.ascii.eqlIgnoreCase(self.ext, ext);
+        }
+    };
+
+    lock: std.atomic.Value(bool) = .init(false),
+    entries: [capacity]Entry = @splat(.{}),
+    clock: u64 = 0,
+
+    fn acquire(self: *ResolutionCache) void {
+        while (self.lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn release(self: *ResolutionCache) void {
+        self.lock.store(false, .release);
+    }
+
+    fn lookup(
+        self: *ResolutionCache,
+        gpa: Allocator,
+        directory: []const u8,
+        ceiling: []const u8,
+        kind: FileKind,
+        ext: []const u8,
+        path: []const u8,
+    ) ?Resolution {
+        const now = GetTickCount64();
+        self.acquire();
+        defer self.release();
+
+        for (&self.entries) |*entry| {
+            if (!entry.matches(directory, ceiling, kind, ext)) continue;
+            if (now -% entry.timestamp_ms >= cache_ttl_ms) {
+                entry.freeOwned(std.heap.c_allocator);
+                return null;
+            }
+            self.clock +%= 1;
+            entry.last_used = self.clock;
+            return switch (entry.status) {
+                .missing => .missing,
+                .ambiguous => .ambiguous,
+                .selected => blk: {
+                    const argv_out = gpa.alloc([:0]const u8, entry.argv_len) catch return null;
+                    for (0..entry.argv_len) |i| {
+                        const src: []const u8 = if (entry.path_arg_idx == @as(u8, @intCast(i))) path else entry.argv[i];
+                        argv_out[i] = gpa.dupeSentinel(u8, src, 0) catch return null;
+                    }
+                    const cwd_out = gpa.dupeSentinel(u8, entry.cwd, 0) catch return null;
+                    const name_out = gpa.dupe(u8, entry.name) catch return null;
+                    const script_out = if (entry.script_arg_idx) |si| argv_out[si] else null;
+                    break :blk .{ .selected = .{
+                        .argv = argv_out,
+                        .cwd = cwd_out,
+                        .name = name_out,
+                        .script = script_out,
+                    } };
+                },
+            };
+        }
+        return null;
+    }
+
+    fn store(
+        self: *ResolutionCache,
+        directory: []const u8,
+        ceiling: []const u8,
+        kind: FileKind,
+        ext: []const u8,
+        path: []const u8,
+        res: Resolution,
+    ) void {
+        const alloc = std.heap.c_allocator;
+        var next: Entry = .{
+            .occupied = true,
+            .kind = kind,
+            .timestamp_ms = GetTickCount64(),
+        };
+        next.directory = alloc.dupe(u8, directory) catch return;
+        var committed = false;
+        defer if (!committed) next.freeOwned(alloc);
+        next.ceiling = alloc.dupe(u8, ceiling) catch return;
+        if (ext.len > 0) next.ext = alloc.dupe(u8, ext) catch return;
+
+        switch (res) {
+            .missing => next.status = .missing,
+            .ambiguous => next.status = .ambiguous,
+            .selected => |cmd| {
+                if (cmd.argv.len > next.argv.len) return;
+                next.status = .selected;
+                next.cwd = alloc.dupeSentinel(u8, cmd.cwd, 0) catch return;
+                next.has_cwd = true;
+                next.name = alloc.dupe(u8, cmd.name) catch return;
+                next.argv_len = @intCast(cmd.argv.len);
+                for (cmd.argv, 0..) |arg, i| {
+                    if (cmd.script != null and arg.ptr == cmd.script.?.ptr) {
+                        next.script_arg_idx = @intCast(i);
+                    }
+                    if (next.path_arg_idx == null and std.mem.eql(u8, arg, path)) {
+                        next.path_arg_idx = @intCast(i);
+                    } else {
+                        next.argv[i] = alloc.dupeSentinel(u8, arg, 0) catch {
+                            next.argv_len = @intCast(i);
+                            return;
+                        };
+                    }
+                }
+            },
+        }
+
+        self.acquire();
+        defer self.release();
+        var target: ?*Entry = null;
+        for (&self.entries) |*entry| {
+            if (entry.matches(directory, ceiling, kind, ext)) {
+                target = entry;
+                break;
+            }
+            if (!entry.occupied and target == null) target = entry;
+        }
+        if (target == null) {
+            target = &self.entries[0];
+            for (self.entries[1..]) |*entry| {
+                if (entry.last_used < target.?.last_used) target = entry;
+            }
+        }
+        target.?.freeOwned(alloc);
+        self.clock +%= 1;
+        next.last_used = self.clock;
+        target.?.* = next;
+        committed = true;
+    }
+};
+
+var resolution_cache: ResolutionCache = .{};
+
 /// Same lifetime and trust boundary as `resolve`, reporting a runnable tie separately.
 pub fn resolveDetailed(gpa: Allocator, io: std.Io, path: []const u8, ceiling: []const u8) !Resolution {
     if (builtin.os.tag != .windows) return .missing;
@@ -45,6 +224,20 @@ pub fn resolveDetailed(gpa: Allocator, io: std.Io, path: []const u8, ceiling: []
     if (!workspace_trust.containsPath(ceiling, path)) return .missing;
     const kind = fileKind(path) orelse return .missing;
     const directory = paths.dirnameWindows(path) orelse return .missing;
+    const ext = if (kind == .web) paths.extension(paths.basenameWindows(path)) else "";
+
+    if (!builtin.is_test) {
+        if (resolution_cache.lookup(gpa, directory, ceiling, kind, ext, path)) |cached| return cached;
+    }
+
+    const res = try resolveDetailedUncached(gpa, io, path, ceiling, kind, directory);
+    if (!builtin.is_test) {
+        resolution_cache.store(directory, ceiling, kind, ext, path, res);
+    }
+    return res;
+}
+
+fn resolveDetailedUncached(gpa: Allocator, io: std.Io, path: []const u8, ceiling: []const u8, kind: FileKind, directory: []const u8) !Resolution {
     var search: Search = .{ .gpa = gpa, .io = io, .ceiling = ceiling };
 
     const exe = switch (kind) {

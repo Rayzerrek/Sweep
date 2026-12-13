@@ -261,19 +261,25 @@ fn editorHContentLen(app: *const App, doc: *const Document, viewport_w: f32) f32
     return gutterWidth(app, doc) + m.code_padding_left + doc.max_line_w + 24.0;
 }
 
+pub fn editorVMetricsForView(app: *const App, doc: *const Document, view: editor_view.EditorView, hover_t: f32) scrollbar_mod.Metrics {
+    const has_h = view.rows.cache == null and editorHContentLen(app, doc, view.viewport.width) > view.viewport.width + 1.0;
+    return scrollbar_mod.computeVertical(view.viewport, maxScrollY(app, view.rows.count(), view.viewport.height) + view.viewport.height, view.scroll_y, hover_t, has_h);
+}
+
 pub fn editorVMetrics(app: *const App, leaf: *const PaneSlot, doc: *Document, hover_t: f32) scrollbar_mod.Metrics {
     const vp = editorViewportRect(app, leaf);
-    const view = editorView(app, doc, vp);
-    const has_h = view.rows.cache == null and editorHContentLen(app, doc, vp.width) > vp.width + 1.0;
-    return scrollbar_mod.computeVertical(vp, maxScrollY(app, view.rows.count(), vp.height) + vp.height, view.scroll_y, hover_t, has_h);
+    return editorVMetricsForView(app, doc, editorView(app, doc, vp), hover_t);
+}
+
+pub fn editorHMetricsForView(app: *const App, doc: *const Document, view: editor_view.EditorView, hover_t: f32) scrollbar_mod.Metrics {
+    const has_v = maxScrollY(app, view.rows.count(), view.viewport.height) > 1.0;
+    const content = if (view.rows.cache != null) view.viewport.width else editorHContentLen(app, doc, view.viewport.width);
+    return scrollbar_mod.computeHorizontal(view.viewport, content, view.scroll_x, hover_t, has_v);
 }
 
 pub fn editorHMetrics(app: *const App, leaf: *const PaneSlot, doc: *Document, hover_t: f32) scrollbar_mod.Metrics {
     const vp = editorViewportRect(app, leaf);
-    const view = editorView(app, doc, vp);
-    const has_v = maxScrollY(app, view.rows.count(), vp.height) > 1.0;
-    const content = if (view.rows.cache != null) vp.width else editorHContentLen(app, doc, vp.width);
-    return scrollbar_mod.computeHorizontal(vp, content, view.scroll_x, hover_t, has_v);
+    return editorHMetricsForView(app, doc, editorView(app, doc, vp), hover_t);
 }
 
 pub fn sidebarScrollMetrics(app: *const App, hover_t: f32) scrollbar_mod.Metrics {

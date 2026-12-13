@@ -89,6 +89,10 @@ const SearchState = search.SearchState;
 pub const Document = struct {
     pub const Digest = [64]u8;
     pub const RecoveryKey = [32]u8;
+    pub const SaveStamp = struct {
+        size: u64,
+        write_time: u64,
+    };
     pub const View = struct {
         caret: usize,
         scroll_x: ?f32,
@@ -120,6 +124,7 @@ pub const Document = struct {
     disk_digest: ?Digest = null,
     disk_conflict: bool = false,
     disk_generation: u64 = 0,
+    last_save_stamp: ?SaveStamp = null,
     watch_id: ?usize = null,
     reload_pending: bool = false,
     recovery_key: ?RecoveryKey = null,
@@ -477,15 +482,17 @@ pub const Document = struct {
     }
 
     pub fn undo(self: *Document, gpa: std.mem.Allocator) !bool {
-        const ok = try self.history.undo(gpa, &self.table, &self.cursors);
-        if (ok) self.syntax_cache.reset();
-        return ok;
+        const off = (try self.history.undoEarliestOffset(gpa, &self.table, &self.cursors)) orelse return false;
+        const line = self.table.offsetToLineCol(@min(off, self.table.totalBytes())).line;
+        self.syntax_cache.invalidateFrom(line);
+        return true;
     }
 
     pub fn redo(self: *Document, gpa: std.mem.Allocator) !bool {
-        const ok = try self.history.redo(gpa, &self.table, &self.cursors);
-        if (ok) self.syntax_cache.reset();
-        return ok;
+        const off = (try self.history.redoEarliestOffset(gpa, &self.table, &self.cursors)) orelse return false;
+        const line = self.table.offsetToLineCol(@min(off, self.table.totalBytes())).line;
+        self.syntax_cache.invalidateFrom(line);
+        return true;
     }
 };
 
@@ -952,4 +959,30 @@ test "multi-cursor insertText, deleteForward, and replaceAll undo and redo clean
     try expectDocumentBytes(&doc, "uux bar uux");
     try std.testing.expect(try doc.redo(gpa));
     try expectDocumentBytes(&doc, "longer bar longer");
+}
+
+test "undo and redo preserve syntax_cache prefix above the modified line" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.initFromFileBytes(gpa, 1, "app.ts", "const a = 1;\nconst b = 2;\n/* c */\nconst d = 4;\n");
+    defer doc.deinit(gpa);
+
+    try doc.ensureSyntaxStateBefore(gpa, 4);
+    try std.testing.expectEqual(@as(usize, 4), doc.syntax_cache.dirty_from);
+
+    const line2_start = doc.table.lineRange(2).start;
+    try doc.cursors.setSingle(gpa, Selection.caret(line2_start));
+    try doc.insertText(gpa, "// ", 100);
+    try std.testing.expectEqual(@as(usize, 2), doc.syntax_cache.dirty_from);
+
+    try doc.ensureSyntaxStateBefore(gpa, 4);
+    try std.testing.expectEqual(@as(usize, 4), doc.syntax_cache.dirty_from);
+
+    try std.testing.expect(try doc.undo(gpa));
+    try std.testing.expectEqual(@as(usize, 2), doc.syntax_cache.dirty_from);
+
+    try doc.ensureSyntaxStateBefore(gpa, 4);
+    try std.testing.expectEqual(@as(usize, 4), doc.syntax_cache.dirty_from);
+
+    try std.testing.expect(try doc.redo(gpa));
+    try std.testing.expectEqual(@as(usize, 2), doc.syntax_cache.dirty_from);
 }

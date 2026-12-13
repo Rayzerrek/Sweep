@@ -157,6 +157,7 @@ const LinterProbeCache = struct {
         base_dir: []u8,
         ceiling: []u8,
         kind: ServerKind,
+        is_linter: bool,
         root: ?[]u8,
         last_used: u64,
 
@@ -167,7 +168,7 @@ const LinterProbeCache = struct {
         }
     };
 
-    entries: [16]Entry = undefined,
+    entries: [128]Entry = undefined,
     len: usize = 0,
     clock: u64 = 0,
 
@@ -177,18 +178,33 @@ const LinterProbeCache = struct {
         self.clock = 0;
     }
 
-    fn lookup(self: *LinterProbeCache, base_dir: []const u8, ceiling: []const u8, kind: ServerKind) ??[]const u8 {
+    const Lookup = union(enum) {
+        miss,
+        hit: ?[]const u8,
+    };
+
+    fn lookup(self: *LinterProbeCache, base_dir: []const u8, ceiling: []const u8, kind: ServerKind, is_linter: bool) Lookup {
         for (self.entries[0..self.len]) |*e| {
-            if (e.kind == kind and uri_mod.sameRoot(e.base_dir, base_dir) and uri_mod.sameRoot(e.ceiling, ceiling)) {
+            if (e.kind == kind and e.is_linter == is_linter and uri_mod.sameRoot(e.base_dir, base_dir) and uri_mod.sameRoot(e.ceiling, ceiling)) {
                 self.clock +%= 1;
                 e.last_used = self.clock;
-                return if (e.root) |r| r else null;
+                return .{ .hit = if (e.root) |r| r else null };
             }
         }
-        return null;
+        return .miss;
     }
 
-    fn insert(self: *LinterProbeCache, gpa: Allocator, base_dir: []const u8, ceiling: []const u8, kind: ServerKind, root: ?[]const u8) void {
+    fn insert(self: *LinterProbeCache, gpa: Allocator, base_dir: []const u8, ceiling: []const u8, kind: ServerKind, is_linter: bool, root: ?[]const u8) void {
+        for (self.entries[0..self.len]) |*e| {
+            if (e.kind == kind and e.is_linter == is_linter and uri_mod.sameRoot(e.base_dir, base_dir) and uri_mod.sameRoot(e.ceiling, ceiling)) {
+                const new_root: ?[]u8 = if (root) |r| (gpa.dupe(u8, r) catch return) else null;
+                if (e.root) |old_root| gpa.free(old_root);
+                e.root = new_root;
+                self.clock +%= 1;
+                e.last_used = self.clock;
+                return;
+            }
+        }
         const dup_base = gpa.dupe(u8, base_dir) catch return;
         const dup_ceil = gpa.dupe(u8, ceiling) catch {
             gpa.free(dup_base);
@@ -216,9 +232,78 @@ const LinterProbeCache = struct {
             .base_dir = dup_base,
             .ceiling = dup_ceil,
             .kind = kind,
+            .is_linter = is_linter,
             .root = dup_root,
             .last_used = self.clock,
         };
+    }
+};
+
+const BlockedRootCache = struct {
+    const Entry = struct {
+        kind: ServerKind,
+        root: []u8,
+        last_used: u64,
+    };
+
+    entries: [32]Entry = undefined,
+    len: usize = 0,
+    clock: u64 = 0,
+
+    fn deinit(self: *BlockedRootCache, gpa: Allocator) void {
+        for (self.entries[0..self.len]) |e| gpa.free(e.root);
+        self.len = 0;
+        self.clock = 0;
+    }
+
+    fn contains(self: *BlockedRootCache, kind: ServerKind, root: []const u8) bool {
+        for (self.entries[0..self.len]) |*e| {
+            if (e.kind == kind and uri_mod.sameRoot(e.root, root)) {
+                self.clock +%= 1;
+                e.last_used = self.clock;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn insert(self: *BlockedRootCache, gpa: Allocator, kind: ServerKind, root: []const u8) void {
+        for (self.entries[0..self.len]) |*e| {
+            if (e.kind == kind and uri_mod.sameRoot(e.root, root)) {
+                self.clock +%= 1;
+                e.last_used = self.clock;
+                return;
+            }
+        }
+        const dup = gpa.dupe(u8, root) catch return;
+        self.clock +%= 1;
+        const slot_idx: usize = if (self.len < self.entries.len) blk: {
+            defer self.len += 1;
+            break :blk self.len;
+        } else blk: {
+            var oldest: usize = 0;
+            for (self.entries[1..self.len], 1..) |e, i| {
+                if (e.last_used < self.entries[oldest].last_used) oldest = i;
+            }
+            gpa.free(self.entries[oldest].root);
+            break :blk oldest;
+        };
+        self.entries[slot_idx] = .{
+            .kind = kind,
+            .root = dup,
+            .last_used = self.clock,
+        };
+    }
+
+    fn remove(self: *BlockedRootCache, gpa: Allocator, kind: ServerKind, root: []const u8) void {
+        for (self.entries[0..self.len], 0..) |e, i| {
+            if (e.kind == kind and uri_mod.sameRoot(e.root, root)) {
+                gpa.free(e.root);
+                self.len -= 1;
+                if (i < self.len) self.entries[i] = self.entries[self.len];
+                return;
+            }
+        }
     }
 };
 
@@ -249,7 +334,7 @@ pub const Manager = struct {
     failure: ?ServerKind = null,
     failure_text: [192]u8 = undefined,
     failure_text_len: usize = 0,
-    blocked_roots: [types.kind_count]?[]u8 = @splat(null),
+    blocked_roots: BlockedRootCache = .{},
     probe_cache: LinterProbeCache = .{},
     workspace_tools: bool = true,
     trust: ?*trust_mod.Store = null,
@@ -393,10 +478,7 @@ pub const Manager = struct {
         if (self.def_result) |*dr| dr.deinit(gpa);
         self.def_result = null;
         self.pending_def = null;
-        for (&self.blocked_roots) |*slot| {
-            if (slot.*) |path| gpa.free(path);
-            slot.* = null;
-        }
+        self.blocked_roots.deinit(gpa);
         self.probe_cache.deinit(gpa);
         for (self.docs.items) |opened| opened.deinit();
         self.docs.clearRetainingCapacity();
@@ -657,14 +739,78 @@ pub const Manager = struct {
         return false;
     }
 
+    const PullMode = enum { none, defer_pull, immediate_pull };
+
+    pub fn noteDocEdited(self: *Manager, doc: *const Document, now: i64) void {
+        const opened = self.findDoc(@constCast(doc)) orelse return;
+        var has_full = false;
+        var has_pull = false;
+        for (opened.sliceConst()) |att| {
+            if (!att.opened) continue;
+            const session = self.findSessionConst(att.token) orelse continue;
+            if (session.phase != .ready) continue;
+            if (session.caps.sync == .full) has_full = true;
+            if (session.caps.diagnostic_provider) has_pull = true;
+        }
+        opened.full_sync_deadline = if (has_full) now + 120 else 0;
+        opened.diag_pull_deadline = if (has_pull) now + 250 else 0;
+    }
+
+    pub fn nextPendingWakeMs(self: *const Manager) ?i64 {
+        var earliest: ?i64 = null;
+        for (self.docs.items) |opened| {
+            if (opened.full_sync_deadline != 0) {
+                earliest = if (earliest) |e| @min(e, opened.full_sync_deadline) else opened.full_sync_deadline;
+            }
+            if (opened.diag_pull_deadline != 0) {
+                earliest = if (earliest) |e| @min(e, opened.diag_pull_deadline) else opened.diag_pull_deadline;
+            }
+        }
+        return earliest;
+    }
+
+    pub fn flushPending(self: *Manager, gpa: Allocator, now: i64) void {
+        for (self.docs.items) |opened| {
+            const full_due = opened.full_sync_deadline != 0 and now >= opened.full_sync_deadline;
+            const pull_due = opened.diag_pull_deadline != 0 and now >= opened.diag_pull_deadline;
+            if (full_due or pull_due) self.flushDocAt(gpa, opened.doc, now);
+        }
+    }
+
     pub fn flushDoc(self: *Manager, gpa: Allocator, doc: *Document) void {
         const opened = self.findDoc(doc) orelse return;
+        opened.full_sync_deadline = 0;
+        opened.diag_pull_deadline = 0;
         for (opened.slice()) |*att| {
             if (!att.opened) continue;
             const session = self.findSession(att.token) orelse continue;
             if (session.phase != .ready) continue;
-            self.flush(gpa, session, opened, att) catch {};
+            self.flush(gpa, session, opened, att, .immediate_pull) catch {};
         }
+    }
+
+    pub fn flushDocAt(self: *Manager, gpa: Allocator, doc: *Document, now: i64) void {
+        const opened = self.findDoc(doc) orelse return;
+        var any_full_pending = false;
+        const pull_due = opened.diag_pull_deadline != 0 and now >= opened.diag_pull_deadline;
+        for (opened.slice()) |*att| {
+            if (!att.opened) continue;
+            const session = self.findSession(att.token) orelse continue;
+            if (session.phase != .ready) continue;
+            if (att.synced_revision != doc.table.revision and session.caps.sync != .none) {
+                if (session.caps.sync == .full and opened.full_sync_deadline != 0 and now < opened.full_sync_deadline) {
+                    any_full_pending = true;
+                } else {
+                    self.flush(gpa, session, opened, att, .defer_pull) catch continue;
+                }
+            }
+            if (pull_due and att.diag_pull_pending) {
+                att.diag_pull_pending = false;
+                self.requestDiagnostics(gpa, session, opened, att);
+            }
+        }
+        if (!any_full_pending) opened.full_sync_deadline = 0;
+        if (pull_due) opened.diag_pull_deadline = 0;
     }
 
     pub fn reloaded(self: *Manager, gpa: Allocator, doc: *Document) void {
@@ -683,19 +829,21 @@ pub const Manager = struct {
 
     pub fn saved(self: *Manager, gpa: Allocator, doc: *Document) void {
         const opened = self.findDoc(doc) orelse return;
+        opened.full_sync_deadline = 0;
+        opened.diag_pull_deadline = 0;
         for (opened.slice()) |*att| {
             if (!att.opened) continue;
             const session = self.findSession(att.token) orelse continue;
             if (session.phase != .ready) continue;
-            const flushed = att.synced_revision != doc.table.revision and session.caps.sync != .none;
-            self.flush(gpa, session, opened, att) catch continue;
+            self.flush(gpa, session, opened, att, .none) catch continue;
             if (session.caps.save) {
                 self.notify(gpa, session.handle, "textDocument/didSave", .{
                     .textDocument = .{ .uri = opened.uri },
                     .text = if (session.caps.include_text) DocText{ .table = &doc.table } else null,
                 }) catch {};
             }
-            if (session.caps.diagnostic_provider and (session.caps.save or !flushed)) {
+            if (session.caps.diagnostic_provider) {
+                att.diag_pull_pending = false;
                 self.requestDiagnostics(gpa, session, opened, att);
             }
         }
@@ -711,10 +859,23 @@ pub const Manager = struct {
         return false;
     }
 
+    fn cachedProjectRoot(self: *Manager, gpa: Allocator, base_dir: []const u8, ceiling: []const u8, kind: ServerKind) []const u8 {
+        switch (self.probe_cache.lookup(base_dir, ceiling, kind, false)) {
+            .hit => |root| if (root) |r| return r,
+            .miss => {},
+        }
+        const found = uri_mod.findProjectRoot(base_dir, ceiling, kind);
+        self.probe_cache.insert(gpa, base_dir, ceiling, kind, false, found);
+        return found;
+    }
+
     fn cachedLinterRoot(self: *Manager, gpa: Allocator, base_dir: []const u8, ceiling: []const u8, kind: ServerKind) ?[]const u8 {
-        if (self.probe_cache.lookup(base_dir, ceiling, kind)) |hit| return hit;
+        switch (self.probe_cache.lookup(base_dir, ceiling, kind, true)) {
+            .hit => |root| return root,
+            .miss => {},
+        }
         const found = uri_mod.findLinterRoot(base_dir, ceiling, kind);
-        self.probe_cache.insert(gpa, base_dir, ceiling, kind, found);
+        self.probe_cache.insert(gpa, base_dir, ceiling, kind, true, found);
         return found;
     }
 
@@ -733,7 +894,7 @@ pub const Manager = struct {
         };
 
         if (opened.primary() == null) {
-            const root = uri_mod.findProjectRoot(base_dir, granted.folder, lang.kind);
+            const root = self.cachedProjectRoot(gpa, base_dir, granted.folder, lang.kind);
             if (self.ensureSessionAtRoot(gpa, lang.kind, root, false)) |token| {
                 _ = opened.addAttachment(token, lang.kind);
             } else |_| {}
@@ -815,7 +976,7 @@ pub const Manager = struct {
 
     fn sendDocRequest(self: *Manager, gpa: Allocator, ready: ReadyDoc, method: []const u8, params: anytype) ?u31 {
         self.open(gpa, ready.session, ready.opened, ready.att) catch return null;
-        self.flush(gpa, ready.session, ready.opened, ready.att) catch return null;
+        self.flush(gpa, ready.session, ready.opened, ready.att, .defer_pull) catch return null;
         const id = ready.session.nextId();
         self.send(gpa, ready.session.handle, .{
             .jsonrpc = "2.0",
@@ -954,13 +1115,7 @@ pub const Manager = struct {
         session.caps = json_rpc.parseCapabilities(gpa, tmp, result) catch return self.lose(gpa, token, active_doc);
         self.notify(gpa, session.handle, "initialized", struct {}{}) catch return self.lose(gpa, token, active_doc);
         session.phase = .ready;
-        const blocked = &self.blocked_roots[@backingInt(session.kind)];
-        if (blocked.*) |root| {
-            if (uri_mod.sameRoot(root, session.root)) {
-                gpa.free(root);
-                blocked.* = null;
-            }
-        }
+        self.blocked_roots.remove(gpa, session.kind, session.root);
         if (session.kind == .json and sessionIsBiome(session)) {
             for (self.docs.items) |opened| {
                 if (opened.findByTokenConst(token) == null) continue;
@@ -1304,7 +1459,7 @@ pub const Manager = struct {
             return error.InvalidPath;
         };
         const att = opened.primary() orelse blk: {
-            const root = uri_mod.findProjectRoot(base_dir, granted.folder, lang.kind);
+            const root = self.cachedProjectRoot(gpa, base_dir, granted.folder, lang.kind);
             const token = self.ensureSessionAtRoot(gpa, lang.kind, root, explicit) catch |err| {
                 if (opened.attachment_len == 0) self.removeEmptyDoc(opened);
                 return err;
@@ -1323,10 +1478,8 @@ pub const Manager = struct {
             if (session.kind == kind and (session.phase == .starting or session.phase == .ready) and uri_mod.sameRoot(session.root, root))
                 return session.token;
         }
-        if (!explicit) {
-            if (self.blocked_roots[@backingInt(kind)]) |blocked| {
-                if (uri_mod.sameRoot(blocked, root)) return error.LanguageServerUnavailable;
-            }
+        if (!explicit and self.blocked_roots.contains(kind, root)) {
+            return error.LanguageServerUnavailable;
         }
         if (self.sessions.items.len >= types.max_sessions) {
             for (self.sessions.items, 0..) |session, index| {
@@ -1434,11 +1587,7 @@ pub const Manager = struct {
     fn lose(self: *Manager, gpa: Allocator, token: u32, active_doc: ?*Document) bool {
         const session = self.findSession(token).?;
         if (session.phase == .starting) {
-            if (gpa.dupe(u8, session.root)) |path| {
-                const blocked = &self.blocked_roots[@backingInt(session.kind)];
-                if (blocked.*) |previous| gpa.free(previous);
-                blocked.* = path;
-            } else |_| {}
+            self.blocked_roots.insert(gpa, session.kind, session.root);
         }
         var repaint = false;
         if (self.pending) |pending| {
@@ -1505,7 +1654,7 @@ pub const Manager = struct {
         }
         const position = uri_mod.positionAt(&opened.doc.table, pending.context.caret) orelse return error.InvalidPosition;
         try self.open(gpa, session, opened, att);
-        try self.flush(gpa, session, opened, att);
+        try self.flush(gpa, session, opened, att, .defer_pull);
         const trigger_text: []const u8 = if (pending.trigger) |byte| &.{byte} else "";
         const trigger = trigger_text.len != 0 and session.caps.hasTrigger(trigger_text);
         const id = session.nextId();
@@ -1551,7 +1700,7 @@ pub const Manager = struct {
         self.requestDiagnostics(gpa, session, opened, att);
     }
 
-    fn flush(self: *Manager, gpa: Allocator, session: *Session, opened: *OpenDoc, att: *ServerAttachment) !void {
+    fn flush(self: *Manager, gpa: Allocator, session: *Session, opened: *OpenDoc, att: *ServerAttachment, pull_mode: PullMode) !void {
         if (opened.doc.usesLargeFileMode()) return error.DocumentTooLarge;
         const table = &opened.doc.table;
         if (session.caps.sync == .none or att.synced_revision == table.revision) return;
@@ -1579,7 +1728,19 @@ pub const Manager = struct {
         }
         att.version = id.version;
         att.synced_revision = table.revision;
-        self.requestDiagnostics(gpa, session, opened, att);
+        switch (pull_mode) {
+            .none => att.diag_pull_pending = false,
+            .defer_pull => if (session.caps.diagnostic_provider) {
+                att.diag_pull_pending = true;
+                if (opened.diag_pull_deadline == 0 and !builtin.is_test) {
+                    opened.diag_pull_deadline = @as(i64, @intCast(platform_mod.c.sweep_tick_ms())) + 250;
+                }
+            },
+            .immediate_pull => {
+                att.diag_pull_pending = false;
+                self.requestDiagnostics(gpa, session, opened, att);
+            },
+        }
     }
 
     fn requestDiagnostics(self: *Manager, gpa: Allocator, session: *Session, opened: *OpenDoc, att: *ServerAttachment) void {
@@ -1668,7 +1829,7 @@ pub const Manager = struct {
         var out = std.Io.Writer.Allocating.fromArrayList(gpa, &self.outbound);
         defer {
             self.outbound = out.toArrayList();
-            if (self.outbound.capacity > types.max_change_text) {
+            if (self.outbound.capacity > 1024 * 1024) {
                 self.outbound.deinit(gpa);
                 self.outbound = .empty;
             }
@@ -2202,4 +2363,49 @@ test "LSP 3.17 pull diagnostics parse diagnosticProvider, apply full reports, an
     ;
     try std.testing.expect(!mgr.handleReadyResponse(allocator, scratch.allocator(), &mgr.sessions.items[0], 9, 42, unchanged_resp, &doc));
     try std.testing.expectEqual(@as(usize, 1), mgr.diagnosticsFor(&doc).len);
+}
+
+test "LinterProbeCache separates project and linter probes and evicts LRU entries" {
+    const gpa = std.testing.allocator;
+    var cache: LinterProbeCache = .{};
+    defer cache.deinit(gpa);
+
+    cache.insert(gpa, "C:\\repo\\pkg1", "C:\\repo", .typescript, false, "C:\\repo\\pkg1");
+    cache.insert(gpa, "C:\\repo\\pkg1", "C:\\repo", .typescript, true, null);
+    try std.testing.expectEqualStrings("C:\\repo\\pkg1", cache.lookup("C:\\repo\\pkg1", "C:\\repo", .typescript, false).hit.?);
+    try std.testing.expectEqual(@as(?[]const u8, null), cache.lookup("C:\\repo\\pkg1", "C:\\repo", .typescript, true).hit);
+
+    var buf: [64]u8 = undefined;
+    for (0..130) |i| {
+        const dir = try std.fmt.bufPrint(&buf, "C:\\repo\\sub{d}", .{i});
+        cache.insert(gpa, dir, "C:\\repo", .eslint, true, dir);
+    }
+    try std.testing.expectEqual(@as(usize, 128), cache.len);
+    // Entry 0..1 were evicted when inserting 130 entries plus the initial 2.
+    try std.testing.expect(cache.lookup("C:\\repo\\pkg1", "C:\\repo", .typescript, false) == .miss);
+    try std.testing.expectEqualStrings("C:\\repo\\sub129", cache.lookup("C:\\repo\\sub129", "C:\\repo", .eslint, true).hit.?);
+}
+
+test "BlockedRootCache tracks multiple monorepo roots per kind and removes unblocked roots" {
+    const gpa = std.testing.allocator;
+    var blocked: BlockedRootCache = .{};
+    defer blocked.deinit(gpa);
+
+    blocked.insert(gpa, .eslint, "C:\\repo\\app-a");
+    blocked.insert(gpa, .eslint, "C:\\repo\\app-b");
+    try std.testing.expect(blocked.contains(.eslint, "C:\\repo\\app-a"));
+    try std.testing.expect(blocked.contains(.eslint, "C:\\repo\\app-b"));
+    try std.testing.expect(!blocked.contains(.oxlint, "C:\\repo\\app-a"));
+
+    blocked.remove(gpa, .eslint, "C:\\repo\\app-a");
+    try std.testing.expect(!blocked.contains(.eslint, "C:\\repo\\app-a"));
+    try std.testing.expect(blocked.contains(.eslint, "C:\\repo\\app-b"));
+
+    var buf: [64]u8 = undefined;
+    for (0..35) |i| {
+        const root = try std.fmt.bufPrint(&buf, "C:\\repo\\pkg-{d}", .{i});
+        blocked.insert(gpa, .eslint, root);
+    }
+    try std.testing.expectEqual(@as(usize, 32), blocked.len);
+    try std.testing.expect(blocked.contains(.eslint, "C:\\repo\\pkg-34"));
 }
