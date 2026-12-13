@@ -1013,7 +1013,8 @@ fn updateEditorHover(app: *App, leaf: *const PaneSlot, x: f32, y: f32, mods: u32
                     ui_lsp.clearHover(app);
                     app.hover_dwell_doc_id = doc.id;
                     app.hover_dwell_offset = off;
-                    app.hover_dwell_deadline = platform.tickMs() + 380;
+                    const dwell_ms: i64 = if (app.lsp.hasDiagnosticAt(doc, off)) 90 else 380;
+                    app.hover_dwell_deadline = platform.tickMs() + dwell_ms;
                     ui_lsp.rescheduleLspWake(app);
                 }
             }

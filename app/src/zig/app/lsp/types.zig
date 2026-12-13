@@ -6,7 +6,8 @@ const Allocator = std.mem.Allocator;
 pub const Edit = editor.TextEdit;
 
 pub const max_frame = 8 * 1024 * 1024; // Matches the native transport.
-pub const max_sessions = 16;
+pub const max_sessions = 24;
+pub const max_doc_servers = 4;
 pub const max_changes = 256;
 pub const max_change_text = 256 * 1024;
 pub const max_items = 64;
@@ -32,6 +33,12 @@ pub const ServerKind = enum(u32) {
     html = 9,
     css = 10,
     svelte = 11,
+    oxlint = 12,
+    biome = 13,
+    eslint = 14,
+    stylelint = 15,
+    ruff = 16,
+    golangci_lint = 17,
 
     pub fn label(self: ServerKind) []const u8 {
         return switch (self) {
@@ -47,6 +54,12 @@ pub const ServerKind = enum(u32) {
             .html => "HTML",
             .css => "CSS",
             .svelte => "Svelte",
+            .oxlint => "Oxlint",
+            .biome => "Biome",
+            .eslint => "ESLint",
+            .stylelint => "Stylelint",
+            .ruff => "Ruff",
+            .golangci_lint => "golangci-lint",
         };
     }
 
@@ -64,6 +77,19 @@ pub const ServerKind = enum(u32) {
             .html => "html-ls",
             .css => "css-ls",
             .svelte => "svelte-ls",
+            .oxlint => "oxlint",
+            .biome => "biome",
+            .eslint => "eslint",
+            .stylelint => "stylelint",
+            .ruff => "ruff",
+            .golangci_lint => "golangci-lint",
+        };
+    }
+
+    pub fn isLinter(self: ServerKind) bool {
+        return switch (self) {
+            .oxlint, .biome, .eslint, .stylelint, .ruff, .golangci_lint => true,
+            else => false,
         };
     }
 };
@@ -149,6 +175,8 @@ pub const Diagnostic = struct {
     line: u32,
     severity: u8,
     source: []const u8 = "",
+    code: []const u8 = "",
+    from_linter: bool = false,
     message: []const u8,
 };
 
@@ -207,6 +235,7 @@ pub const Capabilities = struct {
     sig_retriggers: std.ArrayList([]u8) = .empty,
     hover: bool = false,
     definition: bool = false,
+    diagnostic_provider: bool = false,
 
     pub fn deinit(self: *Capabilities, gpa: Allocator) void {
         for (self.triggers.items) |text| gpa.free(text);

@@ -281,6 +281,7 @@ pub fn parseCapabilities(gpa: Allocator, tmp: Allocator, result: []const u8) !Ca
             signatureHelpProvider: ?std.json.Value = null,
             hoverProvider: ?std.json.Value = null,
             definitionProvider: ?std.json.Value = null,
+            diagnosticProvider: ?std.json.Value = null,
         } = null,
     };
     const parsed = std.json.parseFromSliceLeaky(Wire, tmp, result, .{ .ignore_unknown_fields = true }) catch return error.InvalidCapabilities;
@@ -326,6 +327,7 @@ pub fn parseCapabilities(gpa: Allocator, tmp: Allocator, result: []const u8) !Ca
     };
     caps.hover = providerEnabledVal(fields.hoverProvider);
     caps.definition = providerEnabledVal(fields.definitionProvider);
+    caps.diagnostic_provider = providerEnabledVal(fields.diagnosticProvider);
     return caps;
 }
 

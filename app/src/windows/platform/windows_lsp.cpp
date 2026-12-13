@@ -251,6 +251,31 @@ constexpr CandidateSpec kSvelteCandidates[] = {
     { L"svelteserver", "svelte-ls", L"--stdio" },
 };
 
+constexpr CandidateSpec kOxlintCandidates[] = {
+    { L"oxlint", "oxlint", L"--lsp" },
+    { L"oxc_language_server", "oxlint", nullptr },
+};
+
+constexpr CandidateSpec kBiomeCandidates[] = {
+    { L"biome", "biome", L"lsp-proxy" },
+};
+
+constexpr CandidateSpec kEslintCandidates[] = {
+    { L"vscode-eslint-language-server", "eslint", L"--stdio" },
+};
+
+constexpr CandidateSpec kStylelintCandidates[] = {
+    { L"stylelint-lsp", "stylelint", L"--stdio" },
+};
+
+constexpr CandidateSpec kRuffCandidates[] = {
+    { L"ruff", "ruff", L"server" },
+};
+
+constexpr CandidateSpec kGolangciLintCandidates[] = {
+    { L"golangci-lint-langserver", "golangci-lint", nullptr },
+};
+
 constexpr struct ServerKindSpec {
     const wchar_t* overrideEnv;
     const CandidateSpec* candidates;
@@ -269,6 +294,12 @@ constexpr struct ServerKindSpec {
     { L"SWEEP_LSP_HTML", kHtmlCandidates, ARRAYSIZE(kHtmlCandidates), true },
     { L"SWEEP_LSP_CSS", kCssCandidates, ARRAYSIZE(kCssCandidates), true },
     { L"SWEEP_LSP_SVELTE", kSvelteCandidates, ARRAYSIZE(kSvelteCandidates), true },
+    { L"SWEEP_LSP_OXLINT", kOxlintCandidates, ARRAYSIZE(kOxlintCandidates), true },
+    { L"SWEEP_LSP_BIOME", kBiomeCandidates, ARRAYSIZE(kBiomeCandidates), true },
+    { L"SWEEP_LSP_ESLINT", kEslintCandidates, ARRAYSIZE(kEslintCandidates), true },
+    { L"SWEEP_LSP_STYLELINT", kStylelintCandidates, ARRAYSIZE(kStylelintCandidates), true },
+    { L"SWEEP_LSP_RUFF", kRuffCandidates, ARRAYSIZE(kRuffCandidates) },
+    { L"SWEEP_LSP_GOLANGCI_LINT", kGolangciLintCandidates, ARRAYSIZE(kGolangciLintCandidates) },
 };
 
 // Windows Conda/Pixi activation puts these directories before PATH.
@@ -732,7 +763,7 @@ bool resolveWorkspace(const SweepLsp& server, const LaunchEnvironment& env, cons
                 }
             }
         }
-        if (server.kind == 1) {
+        if (server.kind == 1 || server.kind == 16) {
             for (size_t i = 0; i < kindSpec.candidateCount; ++i) {
                 if (findLauncher(root, len, L".venv\\Scripts", kindSpec.candidates[i].binary, image, cmd) ||
                     findLauncher(root, len, L"venv\\Scripts", kindSpec.candidates[i].binary, image, cmd)) {
@@ -864,8 +895,10 @@ bool resolveInstalledCandidate(LaunchEnvironment& env, uint32_t kind, const wcha
         { 5, L"APPDATA", L"Code\\User\\globalStorage\\rust-lang.rust-analyzer\\server" },
         { 5, L"APPDATA", L"VSCodium\\User\\globalStorage\\rust-lang.rust-analyzer\\server" },
     };
+    // Share Python/Go tool probe paths with companion linters (ruff, golangci-lint).
+    const uint32_t probeKind = (kind == 16) ? 1 : (kind == 17) ? 6 : kind;
     for (const auto& loc : kKindDirect) {
-        if (loc.kind != kind) continue;
+        if (loc.kind != probeKind) continue;
         if (loc.envKey ? checkEnvLoc(loc.envKey, loc.rel) : checkAbsLoc(loc.rel, L"")) return true;
     }
 
@@ -896,7 +929,7 @@ bool resolveInstalledCandidate(LaunchEnvironment& env, uint32_t kind, const wcha
     };
     wchar_t probeDir[kPathChars];
     for (const auto& probe : kSubdirProbes) {
-        if (probe.kind != kAnyKind && probe.kind != kind) continue;
+        if (probe.kind != kAnyKind && probe.kind != probeKind) continue;
         const wchar_t* base = env.get(probe.envKey);
         if (!base) continue;
         if (joinDirectory(probeDir, base, wcslen(base), probe.relDir, ARRAYSIZE(probeDir)) &&

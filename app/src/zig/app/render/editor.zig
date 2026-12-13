@@ -62,7 +62,7 @@ pub fn render(
 
     var num_buf: [16]u8 = undefined;
     var max_vis_cols: usize = 0;
-    const diags = app.lsp.diagnosticsFor(doc);
+    var diags = app.lsp.diagnosticsFor(doc);
     const search_matches = doc.search.matches.items;
     var token_line: ?usize = null;
     var line_tokens: ?TokenSpan = null;
@@ -121,6 +121,8 @@ pub fn render(
             platform.drawRect(x, ly, w, view.cell_h, sp.selection_bg, 255);
         }
 
+        // Rows advance monotonically. Keep overlapping multiline spans and point markers.
+        while (diags.len != 0 and diags[0].end < row.start) diags = diags[1..];
         intellisense_ui.drawLineDiagnostics(diags, row.start, row.end, row.last, bytes, doc.tab_size, b.x, code_x, view.scroll_x, ly, view.cell_w, view.cell_h, b.x + b.width, cp);
 
         if (bytes.len != 0) {

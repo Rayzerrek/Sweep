@@ -28,6 +28,7 @@ pub const HoverInfo = types.HoverInfo;
 pub const DefinitionTarget = types.DefinitionTarget;
 pub const ByteRange = types.ByteRange;
 pub const Status = types.Status;
+pub const max_doc_servers = types.max_doc_servers;
 pub const utf16ToOffset = uri_mod.utf16ToOffset;
 pub const uriToWindowsPath = uri_mod.uriToWindowsPath;
 
@@ -42,7 +43,13 @@ const Raw = json_rpc.Raw;
 const DocText = json_rpc.DocText;
 const Ranked = completion.Ranked;
 const OpenDoc = open_doc.OpenDoc;
+const ServerAttachment = open_doc.ServerAttachment;
 const ContentChanges = open_doc.ContentChanges;
+
+pub const LinterStatus = struct {
+    token: u32,
+    status: Status,
+};
 
 fn lspStart(kind: u32, token: u32, root: []const u8, workspace_tools: bool, search_paths: []const u8) ?*LspHandle {
     if (builtin.is_test) return null;
@@ -141,7 +148,78 @@ const PendingDef = struct {
 
 const ReadyDoc = struct {
     opened: *OpenDoc,
+    att: *ServerAttachment,
     session: *Session,
+};
+
+const LinterProbeCache = struct {
+    const Entry = struct {
+        base_dir: []u8,
+        ceiling: []u8,
+        kind: ServerKind,
+        root: ?[]u8,
+        last_used: u64,
+
+        fn deinit(self: *Entry, gpa: Allocator) void {
+            gpa.free(self.base_dir);
+            gpa.free(self.ceiling);
+            if (self.root) |r| gpa.free(r);
+        }
+    };
+
+    entries: [16]Entry = undefined,
+    len: usize = 0,
+    clock: u64 = 0,
+
+    fn deinit(self: *LinterProbeCache, gpa: Allocator) void {
+        for (self.entries[0..self.len]) |*e| e.deinit(gpa);
+        self.len = 0;
+        self.clock = 0;
+    }
+
+    fn lookup(self: *LinterProbeCache, base_dir: []const u8, ceiling: []const u8, kind: ServerKind) ??[]const u8 {
+        for (self.entries[0..self.len]) |*e| {
+            if (e.kind == kind and uri_mod.sameRoot(e.base_dir, base_dir) and uri_mod.sameRoot(e.ceiling, ceiling)) {
+                self.clock +%= 1;
+                e.last_used = self.clock;
+                return if (e.root) |r| r else null;
+            }
+        }
+        return null;
+    }
+
+    fn insert(self: *LinterProbeCache, gpa: Allocator, base_dir: []const u8, ceiling: []const u8, kind: ServerKind, root: ?[]const u8) void {
+        const dup_base = gpa.dupe(u8, base_dir) catch return;
+        const dup_ceil = gpa.dupe(u8, ceiling) catch {
+            gpa.free(dup_base);
+            return;
+        };
+        const dup_root: ?[]u8 = if (root) |r| (gpa.dupe(u8, r) catch {
+            gpa.free(dup_ceil);
+            gpa.free(dup_base);
+            return;
+        }) else null;
+
+        self.clock +%= 1;
+        const slot_idx: usize = if (self.len < self.entries.len) blk: {
+            defer self.len += 1;
+            break :blk self.len;
+        } else blk: {
+            var oldest: usize = 0;
+            for (self.entries[1..self.len], 1..) |e, i| {
+                if (e.last_used < self.entries[oldest].last_used) oldest = i;
+            }
+            self.entries[oldest].deinit(gpa);
+            break :blk oldest;
+        };
+        self.entries[slot_idx] = .{
+            .base_dir = dup_base,
+            .ceiling = dup_ceil,
+            .kind = kind,
+            .root = dup_root,
+            .last_used = self.clock,
+        };
+    }
 };
 
 pub const Manager = struct {
@@ -172,6 +250,7 @@ pub const Manager = struct {
     failure_text: [192]u8 = undefined,
     failure_text_len: usize = 0,
     blocked_roots: [types.kind_count]?[]u8 = @splat(null),
+    probe_cache: LinterProbeCache = .{},
     workspace_tools: bool = true,
     trust: ?*trust_mod.Store = null,
     search_paths: [4096]u8 = undefined,
@@ -187,9 +266,7 @@ pub const Manager = struct {
         self.search_paths_len = len;
     }
 
-    pub fn statusFor(self: *const Manager, doc: *const Document) ?Status {
-        const opened = self.findDocConst(doc) orelse return null;
-        const session = self.findSessionConst(opened.token) orelse return null;
+    fn sessionStatus(session: *const Session) ?Status {
         const phase: @FieldType(Status, "phase") = switch (session.phase) {
             .starting => .starting,
             .ready => .ready,
@@ -208,18 +285,44 @@ pub const Manager = struct {
         return out;
     }
 
+    pub fn statusFor(self: *const Manager, doc: *const Document) ?Status {
+        const opened = self.findDocConst(doc) orelse return null;
+        const primary = opened.primaryConst() orelse return null;
+        const session = self.findSessionConst(primary.token) orelse return null;
+        return sessionStatus(session);
+    }
+
+    pub fn linterStatusesFor(self: *const Manager, doc: *const Document, out: []LinterStatus) []LinterStatus {
+        const opened = self.findDocConst(doc) orelse return out[0..0];
+        var count: usize = 0;
+        for (opened.sliceConst()) |att| {
+            if (!att.kind.isLinter() or count >= out.len) continue;
+            const session = self.findSessionConst(att.token) orelse continue;
+            const status = sessionStatus(session) orelse continue;
+            out[count] = .{ .token = att.token, .status = status };
+            count += 1;
+        }
+        return out[0..count];
+    }
+
     pub fn sessionRootFor(self: *const Manager, doc: *const Document) ?[]const u8 {
         const opened = self.findDocConst(doc) orelse return null;
-        const session = self.findSessionConst(opened.token) orelse return null;
+        const primary = opened.primaryConst() orelse return null;
+        const session = self.findSessionConst(primary.token) orelse return null;
         return session.root;
     }
 
-    pub fn serverPathFor(self: *const Manager, doc: *const Document, out: []u8) []const u8 {
+    pub fn serverPathForToken(self: *const Manager, token: u32, out: []u8) []const u8 {
         if (builtin.is_test) return "";
-        const opened = self.findDocConst(doc) orelse return "";
-        const session = self.findSessionConst(opened.token) orelse return "";
+        const session = self.findSessionConst(token) orelse return "";
         const len = platform_mod.c.sweep_lsp_server_path(session.handle, out.ptr, out.len);
         return out[0..len];
+    }
+
+    pub fn serverPathFor(self: *const Manager, doc: *const Document, out: []u8) []const u8 {
+        const opened = self.findDocConst(doc) orelse return "";
+        const primary = opened.primaryConst() orelse return "";
+        return self.serverPathForToken(primary.token, out);
     }
 
     pub fn diagnosticsFor(self: *const Manager, doc: *const Document) []const Diagnostic {
@@ -249,9 +352,11 @@ pub const Manager = struct {
         // Identifier characters already schedule an invoked completion.
         if (types.wordByte(ch)) return false;
         if (self.findDocConst(doc)) |opened| {
-            if (self.findSessionConst(opened.token)) |session| {
-                if (session.phase == .ready) {
-                    return session.caps.completion and session.caps.hasTrigger(&.{ch});
+            if (opened.primaryConst()) |primary| {
+                if (self.findSessionConst(primary.token)) |session| {
+                    if (session.phase == .ready) {
+                        return session.caps.completion and session.caps.hasTrigger(&.{ch});
+                    }
                 }
             }
         }
@@ -262,7 +367,8 @@ pub const Manager = struct {
     pub fn isSignatureTrigger(self: *const Manager, doc: *const Document, ch: u8) bool {
         if (ch == '(' or ch == ',') return true;
         const opened = self.findDocConst(doc) orelse return false;
-        const session = self.findSessionConst(opened.token) orelse return false;
+        const primary = opened.primaryConst() orelse return false;
+        const session = self.findSessionConst(primary.token) orelse return false;
         return session.caps.hasSigTrigger(&.{ch});
     }
 
@@ -291,6 +397,7 @@ pub const Manager = struct {
             if (slot.*) |path| gpa.free(path);
             slot.* = null;
         }
+        self.probe_cache.deinit(gpa);
         for (self.docs.items) |opened| opened.deinit();
         self.docs.clearRetainingCapacity();
         for (self.sessions.items) |*session| session.deinit(gpa);
@@ -496,6 +603,13 @@ pub const Manager = struct {
         };
     }
 
+    fn sessionHasDocs(self: *const Manager, token: u32) bool {
+        for (self.docs.items) |opened| {
+            if (opened.findByTokenConst(token) != null) return true;
+        }
+        return false;
+    }
+
     pub fn forget(self: *Manager, gpa: Allocator, doc: *Document) void {
         if (self.pending != null and self.pending.?.context.doc == doc) self.clear(gpa);
         if (self.display_context != null and self.display_context.?.doc == doc) self.hide();
@@ -507,27 +621,50 @@ pub const Manager = struct {
         for (self.docs.items, 0..) |opened, index| {
             if (opened.doc != doc) continue;
             _ = self.docs.swapRemove(index);
-            const token = opened.token;
-            if (self.findSession(token)) |session| {
-                if (opened.opened and session.caps.open_close) {
-                    self.notify(gpa, session.handle, "textDocument/didClose", .{ .textDocument = .{ .uri = opened.uri } }) catch {};
+            var tokens: [types.max_doc_servers]u32 = undefined;
+            const token_count = opened.attachment_len;
+            for (opened.sliceConst(), 0..) |att, i| {
+                tokens[i] = att.token;
+                if (att.opened) {
+                    if (self.findSession(att.token)) |session| {
+                        if (session.caps.open_close) {
+                            self.notify(gpa, session.handle, "textDocument/didClose", .{ .textDocument = .{ .uri = opened.uri } }) catch {};
+                        }
+                    }
                 }
             }
             opened.deinit();
-            for (self.docs.items) |other| {
-                if (other.token == token) return;
+            for (tokens[0..token_count]) |token| {
+                if (!self.sessionHasDocs(token)) self.retire(gpa, token);
             }
-            self.retire(gpa, token);
             return;
         }
     }
 
+    pub fn syncDeadline(self: *const Manager, doc: *const Document, now: i64, pending: ?i64) i64 {
+        // Bound latency during continuous typing, but debounce expensive full snapshots.
+        if (self.findDocConst(doc)) |opened| {
+            if (opened.hasIncrementalSync()) return pending orelse now + 40;
+        }
+        return now + 120;
+    }
+
+    pub fn hasDiagnosticAt(self: *const Manager, doc: *const Document, offset: usize) bool {
+        for (self.diagnosticsFor(doc)) |d| {
+            if (d.start > offset) break;
+            if (offset <= @max(d.end, d.start + 1)) return true;
+        }
+        return false;
+    }
+
     pub fn flushDoc(self: *Manager, gpa: Allocator, doc: *Document) void {
         const opened = self.findDoc(doc) orelse return;
-        if (!opened.opened) return;
-        const session = self.findSession(opened.token) orelse return;
-        if (session.phase != .ready) return;
-        self.flush(gpa, session, opened) catch {};
+        for (opened.slice()) |*att| {
+            if (!att.opened) continue;
+            const session = self.findSession(att.token) orelse continue;
+            if (session.phase != .ready) continue;
+            self.flush(gpa, session, opened, att) catch {};
+        }
     }
 
     pub fn reloaded(self: *Manager, gpa: Allocator, doc: *Document) void {
@@ -536,34 +673,104 @@ pub const Manager = struct {
         if (self.sig_doc == doc or (self.pending_sig != null and self.pending_sig.?.doc == doc)) self.dismissSignatureHelp();
         if (self.hover_doc == doc or (self.pending_hover != null and self.pending_hover.?.doc == doc)) self.dismissHover();
         const opened = self.findDoc(doc) orelse return;
-        opened.resetChanges();
-        opened.collapsed = true;
-        opened.diagnostics.clearRetainingCapacity();
-        if (opened.diag_arena) |*arena| arena.deinit();
-        opened.diag_arena = null;
-        opened.error_count = 0;
-        opened.warning_count = 0;
+        opened.clearAllDiagnostics();
+        for (opened.slice()) |*att| {
+            att.resetChanges();
+            att.collapsed = true;
+        }
         self.flushDoc(gpa, doc);
     }
 
     pub fn saved(self: *Manager, gpa: Allocator, doc: *Document) void {
         const opened = self.findDoc(doc) orelse return;
-        if (!opened.opened) return;
-        const session = self.findSession(opened.token) orelse return;
-        self.flush(gpa, session, opened) catch return;
-        if (!session.caps.save) return;
-        self.notify(gpa, session.handle, "textDocument/didSave", .{
-            .textDocument = .{ .uri = opened.uri },
-            .text = if (session.caps.include_text) DocText{ .table = &doc.table } else null,
-        }) catch {};
+        for (opened.slice()) |*att| {
+            if (!att.opened) continue;
+            const session = self.findSession(att.token) orelse continue;
+            if (session.phase != .ready) continue;
+            const flushed = att.synced_revision != doc.table.revision and session.caps.sync != .none;
+            self.flush(gpa, session, opened, att) catch continue;
+            if (session.caps.save) {
+                self.notify(gpa, session.handle, "textDocument/didSave", .{
+                    .textDocument = .{ .uri = opened.uri },
+                    .text = if (session.caps.include_text) DocText{ .table = &doc.table } else null,
+                }) catch {};
+            }
+            if (session.caps.diagnostic_provider and (session.caps.save or !flushed)) {
+                self.requestDiagnostics(gpa, session, opened, att);
+            }
+        }
+    }
+
+    fn sessionIsBiome(session: *const Session) bool {
+        if (session.kind == .biome) return true;
+        if (!builtin.is_test) {
+            var buf: [32]u8 = undefined;
+            const n = lspServerName(session.handle, &buf);
+            if (n > 0) return std.ascii.eqlIgnoreCase(buf[0..@min(n, buf.len)], "biome");
+        }
+        return false;
+    }
+
+    fn cachedLinterRoot(self: *Manager, gpa: Allocator, base_dir: []const u8, ceiling: []const u8, kind: ServerKind) ?[]const u8 {
+        if (self.probe_cache.lookup(base_dir, ceiling, kind)) |hit| return hit;
+        const found = uri_mod.findLinterRoot(base_dir, ceiling, kind);
+        self.probe_cache.insert(gpa, base_dir, ceiling, kind, found);
+        return found;
     }
 
     pub fn activate(self: *Manager, gpa: Allocator, doc: *Document, workspace: ?[]const u8) void {
         const path = doc.path orelse return;
         const lang = types.language(path) orelse return;
-        const opened = self.ensureDoc(gpa, doc, path, workspace, lang, false) catch return;
-        const session = self.findSession(opened.token) orelse return;
-        if (session.phase == .ready) self.open(gpa, session, opened) catch {};
+        if (doc.usesLargeFileMode()) return;
+        const trust = self.trust orelse return;
+        trust.ensureLoaded(gpa);
+        var scratch: trust_mod.Paths = .{};
+        const granted = trust.authorize(workspace, path, false, &scratch) catch return;
+        const opened = self.ensureDocShell(gpa, doc, granted, lang) catch return;
+        const base_dir = std.fs.path.dirnameWindows(granted.path) orelse {
+            if (opened.attachment_len == 0) self.removeEmptyDoc(opened);
+            return;
+        };
+
+        if (opened.primary() == null) {
+            const root = uri_mod.findProjectRoot(base_dir, granted.folder, lang.kind);
+            if (self.ensureSessionAtRoot(gpa, lang.kind, root, false)) |token| {
+                _ = opened.addAttachment(token, lang.kind);
+            } else |_| {}
+        }
+
+        if (!opened.companions_probed) {
+            const primary_is_biome = if (opened.primaryConst()) |primary|
+                if (self.findSessionConst(primary.token)) |s| sessionIsBiome(s) else false
+            else
+                false;
+
+            for (uri_mod.companionLinters(lang)) |linter_kind| {
+                if (opened.attachment_len >= types.max_doc_servers) break;
+                var already_attached = false;
+                for (opened.sliceConst()) |att| {
+                    if (att.kind == linter_kind) {
+                        already_attached = true;
+                        break;
+                    }
+                }
+                if (already_attached) continue;
+                if (linter_kind == .biome and primary_is_biome) continue;
+                const linter_root = self.cachedLinterRoot(gpa, base_dir, granted.folder, linter_kind) orelse continue;
+                const token = self.ensureSessionAtRoot(gpa, linter_kind, linter_root, false) catch continue;
+                _ = opened.addAttachment(token, linter_kind);
+            }
+            opened.companions_probed = true;
+        }
+
+        if (opened.attachment_len == 0) {
+            self.removeEmptyDoc(opened);
+            return;
+        }
+        for (opened.slice()) |*att| {
+            const session = self.findSession(att.token) orelse continue;
+            if (session.phase == .ready) self.open(gpa, session, opened, att) catch {};
+        }
     }
 
     pub fn request(self: *Manager, gpa: Allocator, doc: *Document, workspace: ?[]const u8, trigger: ?[]const u8) !void {
@@ -583,7 +790,7 @@ pub const Manager = struct {
         if (doc.cursors.items.items.len != 1 or !selection.isEmpty()) return;
         const report_failure = explicit and !self.hasLocalEmmet(doc);
         if (explicit) self.failure = null;
-        const opened = self.ensureDoc(gpa, doc, path, workspace, lang, explicit) catch |err| {
+        const ready = self.ensureDocPrimary(gpa, doc, path, workspace, lang, explicit) catch |err| {
             if (err == error.WorkspaceRestricted) return;
             if (report_failure) self.failure = lang.kind;
             return err;
@@ -592,26 +799,23 @@ pub const Manager = struct {
             self.pending = null;
             if (report_failure) self.failure = lang.kind;
         }
-        const session = self.findSession(opened.token).?;
         self.pending = .{
-            .context = .{ .doc = doc, .token = opened.token, .revision = doc.table.revision, .caret = selection.head },
+            .context = .{ .doc = doc, .token = ready.att.token, .revision = doc.table.revision, .caret = selection.head },
             .trigger = if (trigger) |text| if (text.len == 1) text[0] else null else null,
             .explicit = explicit,
         };
-        if (session.phase == .ready) try self.submit(gpa, session, opened);
+        if (ready.session.phase == .ready) try self.submit(gpa, ready.session, ready.opened, ready.att);
     }
 
     fn prepareReadyDoc(self: *Manager, gpa: Allocator, doc: *Document, workspace: ?[]const u8, explicit: bool) ?ReadyDoc {
         const path = doc.path orelse return null;
         const lang = types.language(path) orelse return null;
-        const opened = self.ensureDoc(gpa, doc, path, workspace, lang, explicit) catch return null;
-        const session = self.findSession(opened.token) orelse return null;
-        return .{ .opened = opened, .session = session };
+        return self.ensureDocPrimary(gpa, doc, path, workspace, lang, explicit) catch null;
     }
 
     fn sendDocRequest(self: *Manager, gpa: Allocator, ready: ReadyDoc, method: []const u8, params: anytype) ?u31 {
-        self.open(gpa, ready.session, ready.opened) catch return null;
-        self.flush(gpa, ready.session, ready.opened) catch return null;
+        self.open(gpa, ready.session, ready.opened, ready.att) catch return null;
+        self.flush(gpa, ready.session, ready.opened, ready.att) catch return null;
         const id = ready.session.nextId();
         self.send(gpa, ready.session.handle, .{
             .jsonrpc = "2.0",
@@ -649,14 +853,14 @@ pub const Manager = struct {
                 .isRetrigger = is_retrigger,
             },
         }) orelse return;
-        self.pending_sig = .{ .token = ready.opened.token, .id = id, .doc = doc, .line = pos.line };
+        self.pending_sig = .{ .token = ready.att.token, .id = id, .doc = doc, .line = pos.line };
     }
 
     pub fn requestHover(self: *Manager, gpa: Allocator, doc: *Document, workspace: ?[]const u8, offset: usize) void {
         const ready = self.prepareReadyDoc(gpa, doc, workspace, false) orelse return;
         if (ready.session.phase != .ready or !ready.session.caps.hover) return;
         if (self.pending_hover) |ph| {
-            if (ph.token == ready.opened.token and ph.doc == doc and ph.revision == doc.table.revision and ph.offset == offset) return;
+            if (ph.token == ready.att.token and ph.doc == doc and ph.revision == doc.table.revision and ph.offset == offset) return;
             self.cancelRequest(gpa, ph.token, ph.id);
             self.pending_hover = null;
         }
@@ -665,7 +869,7 @@ pub const Manager = struct {
             .textDocument = .{ .uri = ready.opened.uri },
             .position = pos,
         }) orelse return;
-        self.pending_hover = .{ .token = ready.opened.token, .id = id, .doc = doc, .revision = doc.table.revision, .offset = offset };
+        self.pending_hover = .{ .token = ready.att.token, .id = id, .doc = doc, .revision = doc.table.revision, .offset = offset };
     }
 
     pub fn requestDefinition(self: *Manager, gpa: Allocator, doc: *Document, workspace: ?[]const u8, offset: usize, explicit: bool) void {
@@ -683,7 +887,7 @@ pub const Manager = struct {
             .position = pos,
         }) orelse return;
         self.pending_def = .{
-            .token = ready.opened.token,
+            .token = ready.att.token,
             .id = id,
             .explicit = explicit,
             .doc_id = doc.id,
@@ -742,7 +946,7 @@ pub const Manager = struct {
         if (id != types.initialize_id) return false;
         const result = envelope.result orelse {
             const active = if (active_doc) |doc| self.findDoc(doc) else null;
-            if (active != null and active.?.token == token) {
+            if (active != null and active.?.findByTokenConst(token) != null) {
                 if (envelope.failure) |raw| self.recordInitializeError(tmp, session.kind, raw);
             }
             return self.lose(gpa, token, active_doc);
@@ -757,9 +961,30 @@ pub const Manager = struct {
                 blocked.* = null;
             }
         }
-        if (active_doc) |doc| {
-            if (self.findDoc(doc)) |opened| {
-                if (opened.token == token) self.open(gpa, session, opened) catch {};
+        if (session.kind == .json and sessionIsBiome(session)) {
+            for (self.docs.items) |opened| {
+                if (opened.findByTokenConst(token) == null) continue;
+                var biome_token: ?u32 = null;
+                for (opened.sliceConst()) |att| {
+                    if (att.kind == .biome) {
+                        biome_token = att.token;
+                        break;
+                    }
+                }
+                if (biome_token) |bt| {
+                    if (self.findSession(bt)) |bs| {
+                        if (bs.caps.open_close) {
+                            self.notify(gpa, bs.handle, "textDocument/didClose", .{ .textDocument = .{ .uri = opened.uri } }) catch {};
+                        }
+                    }
+                    _ = opened.removeAttachment(bt);
+                    if (!self.sessionHasDocs(bt)) self.retire(gpa, bt);
+                }
+            }
+        }
+        for (self.docs.items) |opened| {
+            if (opened.findByToken(token)) |att| {
+                self.open(gpa, session, opened, att) catch {};
             }
         }
         const pending = self.pending orelse return false;
@@ -773,7 +998,8 @@ pub const Manager = struct {
             return false;
         }
         const opened = self.findDoc(doc) orelse return false;
-        self.submit(gpa, session, opened) catch {
+        const att = opened.findByToken(token) orelse return false;
+        self.submit(gpa, session, opened, att) catch {
             self.pending = null;
             if (pending.explicit) self.failure = session.kind;
             return pending.explicit;
@@ -866,7 +1092,50 @@ pub const Manager = struct {
                 return false;
             }
         }
+        for (self.docs.items) |opened| {
+            const att = opened.findByToken(token) orelse continue;
+            const diag_id = att.pending_diag_id orelse continue;
+            if (diag_id != id) continue;
+            att.pending_diag_id = null;
+            if (att.pending_diag_revision != opened.doc.table.revision) return false;
+            const result = result_opt orelse return false;
+            return self.handlePullDiagnostics(gpa, tmp, session, token, opened, att, result, active_doc);
+        }
         return false;
+    }
+
+    fn handlePullDiagnostics(
+        self: *const Manager,
+        gpa: Allocator,
+        tmp: Allocator,
+        session: *const Session,
+        token: u32,
+        opened: *OpenDoc,
+        att: *ServerAttachment,
+        result: []const u8,
+        active_doc: ?*Document,
+    ) bool {
+        if (result.len == 0 or result[0] != '{') return false;
+        const fields = json_rpc.objectFields(tmp, result, struct {
+            kind: ?[]const u8 = null,
+            resultId: ?[]const u8 = null,
+            items: ?[]const u8 = null,
+        }) catch return false;
+        const kind = json_rpc.optionalString(tmp, fields.kind, 32) orelse return false;
+        if (json_rpc.optionalString(tmp, fields.resultId, 128)) |rid| {
+            att.setDiagResultId(rid);
+        } else if (std.mem.eql(u8, kind, "full")) {
+            att.setDiagResultId(null);
+        }
+        if (std.mem.eql(u8, kind, "unchanged")) return false;
+        if (!std.mem.eql(u8, kind, "full")) return false;
+        const items_raw = fields.items orelse return false;
+        var fallback_buf: [32]u8 = undefined;
+        const fallback_source = self.diagnosticFallbackSource(token, &fallback_buf);
+        opened.diagnostics.clearRetainingCapacity();
+        responses.parseDiagnostics(gpa, tmp, &att.diagnostics, &att.diag_arena, opened.doc, items_raw, fallback_source, session.kind.isLinter());
+        opened.rebuildDiagnostics();
+        return active_doc != null and opened.doc == active_doc.?;
     }
 
     fn diagnosticFallbackSource(self: *const Manager, token: u32, buf: *[32]u8) []const u8 {
@@ -879,14 +1148,23 @@ pub const Manager = struct {
     }
 
     fn handleDiagnostics(self: *Manager, gpa: Allocator, tmp: Allocator, token: u32, params: []const u8, active_doc: ?*Document) bool {
-        const fields = json_rpc.objectFields(tmp, params, struct { uri: ?[]const u8 = null, diagnostics: ?[]const u8 = null }) catch return false;
+        const fields = json_rpc.objectFields(tmp, params, struct { uri: ?[]const u8 = null, version: ?[]const u8 = null, diagnostics: ?[]const u8 = null }) catch return false;
         const uri = json_rpc.optionalString(tmp, fields.uri, 4096) orelse return false;
-        const opened = self.findDocByUri(tmp, token, uri) orelse return false;
+        const match = self.findDocByUri(tmp, token, uri) orelse return false;
+        // Local edits may already have shifted the markers before didChange is sent.
+        if (json_rpc.optionalUInt(fields.version)) |version| {
+            if (version != match.att.version or match.att.synced_revision != match.opened.doc.table.revision) return false;
+        }
         const diags_raw = fields.diagnostics orelse return false;
+        const session = self.findSessionConst(token) orelse return false;
         var fallback_buf: [32]u8 = undefined;
         const fallback_source = self.diagnosticFallbackSource(token, &fallback_buf);
-        responses.parseDiagnostics(gpa, tmp, opened, diags_raw, fallback_source);
-        return active_doc != null and opened.doc == active_doc.?;
+        // Clear merged shallow copies before replacing the attachment's arena.
+        match.opened.diagnostics.clearRetainingCapacity();
+        match.att.setDiagResultId(null);
+        responses.parseDiagnostics(gpa, tmp, &match.att.diagnostics, &match.att.diag_arena, match.opened.doc, diags_raw, fallback_source, session.kind.isLinter());
+        match.opened.rebuildDiagnostics();
+        return active_doc != null and match.opened.doc == active_doc.?;
     }
 
     fn applyResolvedItem(self: *Manager, tmp: Allocator, pr: PendingResolve, result: []const u8) bool {
@@ -946,13 +1224,19 @@ pub const Manager = struct {
         return null;
     }
 
-    fn findDocByUri(self: *Manager, tmp: Allocator, token: u32, uri: []const u8) ?*OpenDoc {
+    const DocMatch = struct { opened: *OpenDoc, att: *ServerAttachment };
+
+    fn findDocByUri(self: *Manager, tmp: Allocator, token: u32, uri: []const u8) ?DocMatch {
         for (self.docs.items) |opened| {
-            if (opened.token == token and std.ascii.eqlIgnoreCase(opened.uri, uri)) return opened;
+            if (std.ascii.eqlIgnoreCase(opened.uri, uri)) {
+                if (opened.findByToken(token)) |att| return .{ .opened = opened, .att = att };
+            }
         }
         const path = uri_mod.uriToWindowsPath(tmp, uri) catch return null;
         for (self.docs.items) |opened| {
-            if (opened.token == token and std.ascii.eqlIgnoreCase(opened.path_lower, path)) return opened;
+            if (std.ascii.eqlIgnoreCase(opened.path_lower, path)) {
+                if (opened.findByToken(token)) |att| return .{ .opened = opened, .att = att };
+            }
         }
         return null;
     }
@@ -971,12 +1255,17 @@ pub const Manager = struct {
         return null;
     }
 
-    fn ensureDoc(self: *Manager, gpa: Allocator, doc: *Document, path: []const u8, workspace: ?[]const u8, lang: Language, explicit: bool) !*OpenDoc {
-        if (doc.usesLargeFileMode()) return error.WorkspaceRestricted;
-        const trust = self.trust orelse return error.WorkspaceRestricted;
-        trust.ensureLoaded(gpa);
-        var scratch: trust_mod.Paths = .{};
-        const granted = try trust.authorize(workspace, path, false, &scratch);
+    fn removeEmptyDoc(self: *Manager, target: *OpenDoc) void {
+        for (self.docs.items, 0..) |opened, index| {
+            if (opened == target) {
+                _ = self.docs.swapRemove(index);
+                opened.deinit();
+                return;
+            }
+        }
+    }
+
+    fn ensureDocShell(self: *Manager, gpa: Allocator, doc: *Document, granted: trust_mod.Authorization, lang: Language) !*OpenDoc {
         if (self.findDoc(doc)) |opened| {
             if (uri_mod.sameWorkspace(opened.workspace, granted.folder) and std.mem.eql(u8, opened.path_lower, granted.path)) return opened;
             self.forget(gpa, doc);
@@ -991,10 +1280,8 @@ pub const Manager = struct {
         const opened = try gpa.create(OpenDoc);
         errdefer gpa.destroy(opened);
         try self.docs.ensureUnusedCapacity(gpa, 1);
-        const token = try self.ensureSession(gpa, lang.kind, granted, explicit);
         opened.* = .{
             .doc = doc,
-            .token = token,
             .uri = uri,
             .path_lower = path_lower,
             .workspace = workspace_copy,
@@ -1005,9 +1292,33 @@ pub const Manager = struct {
         return opened;
     }
 
-    fn ensureSession(self: *Manager, gpa: Allocator, kind: ServerKind, granted: trust_mod.Authorization, explicit: bool) !u32 {
-        const base_dir = std.fs.path.dirnameWindows(granted.path) orelse return error.InvalidPath;
-        const root = uri_mod.findProjectRoot(base_dir, granted.folder, kind);
+    fn ensureDocPrimary(self: *Manager, gpa: Allocator, doc: *Document, path: []const u8, workspace: ?[]const u8, lang: Language, explicit: bool) !ReadyDoc {
+        if (doc.usesLargeFileMode()) return error.WorkspaceRestricted;
+        const trust = self.trust orelse return error.WorkspaceRestricted;
+        trust.ensureLoaded(gpa);
+        var scratch: trust_mod.Paths = .{};
+        const granted = try trust.authorize(workspace, path, false, &scratch);
+        const opened = try self.ensureDocShell(gpa, doc, granted, lang);
+        const base_dir = std.fs.path.dirnameWindows(granted.path) orelse {
+            if (opened.attachment_len == 0) self.removeEmptyDoc(opened);
+            return error.InvalidPath;
+        };
+        const att = opened.primary() orelse blk: {
+            const root = uri_mod.findProjectRoot(base_dir, granted.folder, lang.kind);
+            const token = self.ensureSessionAtRoot(gpa, lang.kind, root, explicit) catch |err| {
+                if (opened.attachment_len == 0) self.removeEmptyDoc(opened);
+                return err;
+            };
+            break :blk opened.addAttachment(token, lang.kind) orelse {
+                if (opened.attachment_len == 0) self.removeEmptyDoc(opened);
+                return error.TooManyLanguageServers;
+            };
+        };
+        const session = self.findSession(att.token) orelse return error.LanguageServerUnavailable;
+        return .{ .opened = opened, .att = att, .session = session };
+    }
+
+    fn ensureSessionAtRoot(self: *Manager, gpa: Allocator, kind: ServerKind, root: []const u8, explicit: bool) !u32 {
         for (self.sessions.items) |session| {
             if (session.kind == kind and (session.phase == .starting or session.phase == .ready) and uri_mod.sameRoot(session.root, root))
                 return session.token;
@@ -1062,7 +1373,11 @@ pub const Manager = struct {
                 .workspaceFolders = &.{.{ .uri = root_uri, .name = uri_mod.folderName(root) }},
                 .capabilities = .{
                     .general = .{ .positionEncodings = &.{"utf-16"} },
-                    .workspace = .{ .workspaceFolders = true, .configuration = true },
+                    .workspace = .{
+                        .workspaceFolders = true,
+                        .configuration = true,
+                        .diagnostics = .{ .refreshSupport = true },
+                    },
                     .textDocument = .{
                         .synchronization = .{ .didSave = true },
                         .completion = .{
@@ -1085,6 +1400,7 @@ pub const Manager = struct {
                         .hover = .{ .contentFormat = &.{ "markdown", "plaintext" } },
                         .definition = .{ .linkSupport = true },
                         .publishDiagnostics = .{ .relatedInformation = false },
+                        .diagnostic = .{ .dynamicRegistration = false },
                     },
                 },
             },
@@ -1155,13 +1471,20 @@ pub const Manager = struct {
         var index = self.docs.items.len;
         while (index != 0) {
             index -= 1;
-            if (self.docs.items[index].token == token) self.docs.swapRemove(index).deinit();
+            const opened = self.docs.items[index];
+            const had_diags = if (opened.findByTokenConst(token)) |att| att.diagnostics.items.len > 0 else false;
+            if (opened.removeAttachment(token)) {
+                if (had_diags and active_doc != null and opened.doc == active_doc.?) repaint = true;
+                if (opened.attachment_len == 0) {
+                    self.docs.swapRemove(index).deinit();
+                }
+            }
         }
         self.removeSession(gpa, token);
         return repaint;
     }
 
-    fn submit(self: *Manager, gpa: Allocator, session: *Session, opened: *OpenDoc) !void {
+    fn submit(self: *Manager, gpa: Allocator, session: *Session, opened: *OpenDoc, att: *ServerAttachment) !void {
         if (!session.caps.completion) return error.CompletionUnsupported;
         const pending = &self.pending.?;
         if (!pending.explicit) {
@@ -1181,8 +1504,8 @@ pub const Manager = struct {
             }
         }
         const position = uri_mod.positionAt(&opened.doc.table, pending.context.caret) orelse return error.InvalidPosition;
-        try self.open(gpa, session, opened);
-        try self.flush(gpa, session, opened);
+        try self.open(gpa, session, opened, att);
+        try self.flush(gpa, session, opened, att);
         const trigger_text: []const u8 = if (pending.trigger) |byte| &.{byte} else "";
         const trigger = trigger_text.len != 0 and session.caps.hasTrigger(trigger_text);
         const id = session.nextId();
@@ -1199,8 +1522,8 @@ pub const Manager = struct {
         pending.id = id;
     }
 
-    fn open(self: *Manager, gpa: Allocator, session: *Session, opened: *OpenDoc) !void {
-        if (opened.opened) return;
+    fn open(self: *Manager, gpa: Allocator, session: *Session, opened: *OpenDoc, att: *ServerAttachment) !void {
+        if (att.opened) return;
         const doc = opened.doc;
         if (doc.usesLargeFileMode()) return error.DocumentTooLarge;
         const end = if (session.caps.sync == .incremental)
@@ -1209,28 +1532,30 @@ pub const Manager = struct {
             types.zero_position;
         if (session.caps.open_close) {
             try self.notify(gpa, session.handle, "textDocument/didOpen", .{
-                .textDocument = .{ .uri = opened.uri, .languageId = opened.language_id, .version = opened.version, .text = DocText{ .table = &doc.table } },
+                .textDocument = .{ .uri = opened.uri, .languageId = opened.language_id, .version = att.version, .text = DocText{ .table = &doc.table } },
             });
         } else if (doc.isDirty() and session.caps.sync != .none) {
             // Without didOpen, the server starts from disk. Seed it before using incremental ranges.
             try self.notify(gpa, session.handle, "textDocument/didChange", .{
-                .textDocument = .{ .uri = opened.uri, .version = opened.version },
+                .textDocument = .{ .uri = opened.uri, .version = att.version },
                 .contentChanges = &.{.{ .text = DocText{ .table = &doc.table } }},
             });
         }
-        if (session.caps.sync == .incremental) {
+        att.incremental = session.caps.sync == .incremental;
+        if (doc.table.change_observer == null) {
             doc.table.change_observer = .{ .context = opened, .before = OpenDoc.beforeChange };
         }
-        opened.opened = true;
-        opened.synced_revision = doc.table.revision;
-        opened.synced_end = end;
+        att.opened = true;
+        att.synced_revision = doc.table.revision;
+        att.synced_end = end;
+        self.requestDiagnostics(gpa, session, opened, att);
     }
 
-    fn flush(self: *Manager, gpa: Allocator, session: *Session, opened: *OpenDoc) !void {
+    fn flush(self: *Manager, gpa: Allocator, session: *Session, opened: *OpenDoc, att: *ServerAttachment) !void {
         if (opened.doc.usesLargeFileMode()) return error.DocumentTooLarge;
         const table = &opened.doc.table;
-        if (session.caps.sync == .none or opened.synced_revision == table.revision) return;
-        const id = .{ .uri = opened.uri, .version = opened.version +| 1 };
+        if (session.caps.sync == .none or att.synced_revision == table.revision) return;
+        const id = .{ .uri = opened.uri, .version = att.version +| 1 };
         if (session.caps.sync == .full) {
             try self.notify(gpa, session.handle, "textDocument/didChange", .{
                 .textDocument = id,
@@ -1238,23 +1563,59 @@ pub const Manager = struct {
             });
         } else {
             const end = uri_mod.positionAt(table, table.totalBytes()) orelse return error.InvalidPosition;
-            if (opened.collapsed or opened.changes.items.len == 0) {
+            if (att.collapsed or att.changes.items.len == 0) {
                 try self.notify(gpa, session.handle, "textDocument/didChange", .{
                     .textDocument = id,
-                    .contentChanges = &.{.{ .range = Range{ .start = types.zero_position, .end = opened.synced_end }, .text = DocText{ .table = table } }},
+                    .contentChanges = &.{.{ .range = Range{ .start = types.zero_position, .end = att.synced_end }, .text = DocText{ .table = table } }},
                 });
             } else {
                 try self.notify(gpa, session.handle, "textDocument/didChange", .{
                     .textDocument = id,
-                    .contentChanges = ContentChanges{ .opened = opened },
+                    .contentChanges = ContentChanges{ .att = att },
                 });
             }
-            opened.synced_end = end;
-            opened.resetChanges();
+            att.synced_end = end;
+            att.resetChanges();
         }
-        opened.version = id.version;
-        opened.synced_revision = table.revision;
+        att.version = id.version;
+        att.synced_revision = table.revision;
+        self.requestDiagnostics(gpa, session, opened, att);
     }
+
+    fn requestDiagnostics(self: *Manager, gpa: Allocator, session: *Session, opened: *OpenDoc, att: *ServerAttachment) void {
+        if (session.phase != .ready or !session.caps.diagnostic_provider or !att.opened) return;
+        if (att.pending_diag_id) |old_id| {
+            self.cancelRequest(gpa, att.token, old_id);
+            att.pending_diag_id = null;
+        }
+        const id = session.nextId();
+        self.send(gpa, session.handle, .{
+            .jsonrpc = "2.0",
+            .id = id,
+            .method = "textDocument/diagnostic",
+            .params = .{
+                .textDocument = .{ .uri = opened.uri },
+                .previousResultId = att.diagResultId(),
+            },
+        }) catch return;
+        att.pending_diag_id = id;
+        att.pending_diag_revision = opened.doc.table.revision;
+    }
+
+    const ConfigArray = struct {
+        len: usize,
+        item_json: []const u8,
+
+        pub fn jsonStringify(self: ConfigArray, out: *std.json.Stringify) !void {
+            try out.beginArray();
+            for (0..self.len) |_| {
+                try out.beginWriteRaw();
+                try out.writer.writeAll(self.item_json);
+                out.endWriteRaw();
+            }
+            try out.endArray();
+        }
+    };
 
     fn answer(self: *Manager, gpa: Allocator, tmp: Allocator, session: *Session, method: []const u8, id: []const u8, params: ?[]const u8) !void {
         const reply_id: Raw = .{ .bytes = id };
@@ -1263,7 +1624,30 @@ pub const Manager = struct {
         } else if (std.mem.eql(u8, method, "workspace/configuration")) {
             const fields = try json_rpc.objectFields(tmp, params orelse return, struct { items: ?[]const u8 = null });
             const count = try json_rpc.arraySize(tmp, fields.items orelse return, 256);
-            try self.send(gpa, session.handle, .{ .jsonrpc = "2.0", .id = reply_id, .result = NullArray{ .len = count } });
+            if (session.kind == .eslint) {
+                try self.send(gpa, session.handle, .{
+                    .jsonrpc = "2.0",
+                    .id = reply_id,
+                    .result = ConfigArray{ .len = count, .item_json = "{\"validate\":\"on\",\"workingDirectory\":{\"mode\":\"auto\"},\"quiet\":false}" },
+                });
+            } else if (session.kind.isLinter()) {
+                try self.send(gpa, session.handle, .{
+                    .jsonrpc = "2.0",
+                    .id = reply_id,
+                    .result = ConfigArray{ .len = count, .item_json = "{}" },
+                });
+            } else {
+                try self.send(gpa, session.handle, .{ .jsonrpc = "2.0", .id = reply_id, .result = NullArray{ .len = count } });
+            }
+        } else if (std.mem.eql(u8, method, "workspace/diagnostic/refresh")) {
+            try self.send(gpa, session.handle, .{ .jsonrpc = "2.0", .id = reply_id, .result = ExplicitNull{} });
+            if (session.phase == .ready and session.caps.diagnostic_provider) {
+                for (self.docs.items) |opened| {
+                    if (opened.findByToken(session.token)) |att| {
+                        self.requestDiagnostics(gpa, session, opened, att);
+                    }
+                }
+            }
         } else if (std.mem.eql(u8, method, "window/workDoneProgress/create") or
             std.mem.eql(u8, method, "window/showMessageRequest") or
             std.mem.eql(u8, method, "client/registerCapability") or
@@ -1398,9 +1782,8 @@ test "ZLS completion triggers follow server capabilities after startup" {
     var mgr: Manager = .{};
     try std.testing.expect(mgr.isCompletionTrigger(&doc, ']'));
     try std.testing.expect(!mgr.isCompletionTrigger(&doc, 'a'));
-    var opened: OpenDoc = undefined;
-    opened.doc = &doc;
-    opened.token = 1;
+    var opened: OpenDoc = .{ .doc = &doc, .gpa = allocator, .uri = "", .path_lower = "", .workspace = null, .language_id = "zig" };
+    _ = opened.addAttachment(1, .zig).?;
     var docs = [_]*OpenDoc{&opened};
     mgr.docs = .initBuffer(&docs);
     mgr.docs.items.len = docs.len;
@@ -1513,13 +1896,13 @@ test "LSP diagnostics preserve explicit source and fall back to server label" {
     const opened = try allocator.create(OpenDoc);
     opened.* = .{
         .doc = &doc,
-        .token = 7,
         .uri = try allocator.dupe(u8, "file:///C:/proj/main.zig"),
         .path_lower = try allocator.dupe(u8, "c:\\proj\\main.zig"),
         .workspace = null,
         .language_id = "zig",
         .gpa = allocator,
     };
+    const att = opened.addAttachment(7, .zig).?;
     try mgr.docs.append(allocator, opened);
 
     const params =
@@ -1530,10 +1913,108 @@ test "LSP diagnostics preserve explicit source and fall back to server label" {
     try std.testing.expectEqual(@as(usize, 2), diags.len);
     try std.testing.expectEqualStrings("zig-lint", diags[0].source);
     try std.testing.expectEqualStrings("zls", diags[1].source);
-    mgr.sessions.items[0].caps.deinit(allocator);
-    allocator.free(mgr.sessions.items[0].root);
-    allocator.free(mgr.sessions.items[0].root_uri);
-    mgr.sessions.clearRetainingCapacity();
+
+    try std.testing.expect(mgr.hasDiagnosticAt(&doc, 11));
+    try std.testing.expect(!mgr.hasDiagnosticAt(&doc, 15));
+    try std.testing.expectEqual(130, mgr.syncDeadline(&doc, 10, 40));
+    att.opened = true;
+    att.incremental = true;
+    doc.table.change_observer = .{ .context = opened, .before = OpenDoc.beforeChange };
+    try std.testing.expectEqual(50, mgr.syncDeadline(&doc, 10, null));
+    try std.testing.expectEqual(50, mgr.syncDeadline(&doc, 35, 50));
+    att.version = 2;
+    att.synced_revision = doc.table.revision;
+    const stale =
+        \\{"uri":"file:///C:/proj/main.zig","version":1,"diagnostics":[]}
+    ;
+    try std.testing.expect(!mgr.handleDiagnostics(allocator, scratch.allocator(), 7, stale, &doc));
+    try std.testing.expectEqual(2, mgr.diagnosticsFor(&doc).len);
+    const current =
+        \\{"uri":"file:///C:/proj/main.zig","version":2,"diagnostics":[]}
+    ;
+    try std.testing.expect(mgr.handleDiagnostics(allocator, scratch.allocator(), 7, current, &doc));
+    try doc.insertText(allocator, "a", 10);
+    try std.testing.expect(!mgr.handleDiagnostics(allocator, scratch.allocator(), 7, current, &doc));
+}
+
+test "LSP batches consecutive typing without replacing the full document" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.initFromFileBytes(gpa, 1, "main.zig", "");
+    defer doc.deinit(gpa);
+    var opened: OpenDoc = .{ .doc = &doc, .gpa = gpa, .uri = "", .path_lower = "", .workspace = null, .language_id = "zig" };
+    const att = opened.addAttachment(1, .zig).?;
+    att.opened = true;
+    att.incremental = true;
+    defer att.deinit(gpa);
+    doc.table.change_observer = .{ .context = &opened, .before = OpenDoc.beforeChange };
+    for (0..types.max_changes + 1) |i| try doc.insertText(gpa, "ą", @intCast(i));
+    try std.testing.expect(!att.collapsed);
+    try std.testing.expectEqual(1, att.changes.items.len);
+    try std.testing.expectEqual(2 * (types.max_changes + 1), att.text.items.len);
+    try std.testing.expectEqual(att.text.items.len, att.changes.items[0].len);
+}
+
+test "LSP merges primary server and companion linter diagnostics with deduplication" {
+    const allocator = std.testing.allocator;
+    var doc = try Document.initFromFileBytes(allocator, 1, "C:\\proj\\index.ts", "const unused = 1;\nconst z = 42;\n");
+    defer doc.deinit(allocator);
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+
+    var mgr: Manager = .{};
+    defer mgr.deinit(allocator);
+    try mgr.sessions.append(allocator, .{
+        .kind = .typescript,
+        .token = 1,
+        .handle = undefined,
+        .root = try allocator.dupe(u8, "C:\\proj"),
+        .root_uri = try allocator.dupe(u8, "file:///C:/proj"),
+    });
+    try mgr.sessions.append(allocator, .{
+        .kind = .oxlint,
+        .token = 2,
+        .handle = undefined,
+        .root = try allocator.dupe(u8, "C:\\proj"),
+        .root_uri = try allocator.dupe(u8, "file:///C:/proj"),
+    });
+
+    const opened = try allocator.create(OpenDoc);
+    opened.* = .{
+        .doc = &doc,
+        .uri = try allocator.dupe(u8, "file:///C:/proj/index.ts"),
+        .path_lower = try allocator.dupe(u8, "c:\\proj\\index.ts"),
+        .workspace = null,
+        .language_id = "typescript",
+        .gpa = allocator,
+    };
+    _ = opened.addAttachment(1, .typescript).?;
+    _ = opened.addAttachment(2, .oxlint).?;
+    try mgr.docs.append(allocator, opened);
+
+    const ts_params =
+        \\{"uri":"file:///C:/proj/index.ts","diagnostics":[{"range":{"start":{"line":0,"character":6},"end":{"line":0,"character":12}},"severity":2,"code":6133,"source":"typescript","message":"'unused' is declared but its value is never read."},{"range":{"start":{"line":1,"character":6},"end":{"line":1,"character":7}},"severity":1,"code":2322,"source":"typescript","message":"Type 'number' is not assignable to type 'string'."}]}
+    ;
+    try std.testing.expect(mgr.handleDiagnostics(allocator, scratch.allocator(), 1, ts_params, &doc));
+
+    const ox_params =
+        \\{"uri":"file:///C:/proj/index.ts","diagnostics":[{"range":{"start":{"line":0,"character":6},"end":{"line":0,"character":12}},"severity":2,"code":"eslint(no-unused-vars)","source":"oxc","message":"Identifier 'unused' is declared but never used."}]}
+    ;
+    try std.testing.expect(mgr.handleDiagnostics(allocator, scratch.allocator(), 2, ox_params, &doc));
+
+    const diags = mgr.diagnosticsFor(&doc);
+    try std.testing.expectEqual(@as(usize, 2), diags.len);
+    try std.testing.expectEqualStrings("oxlint", diags[0].source);
+    try std.testing.expect(diags[0].from_linter);
+    try std.testing.expectEqualStrings("eslint(no-unused-vars)", diags[0].code);
+    try std.testing.expectEqualStrings("ts", diags[1].source);
+    try std.testing.expect(!diags[1].from_linter);
+
+    // Losing oxlint removes only its diagnostics and restores ts diagnostics that were deduplicated.
+    try std.testing.expect(mgr.lose(allocator, 2, &doc));
+    const remaining = mgr.diagnosticsFor(&doc);
+    try std.testing.expectEqual(@as(usize, 2), remaining.len);
+    try std.testing.expectEqualStrings("ts", remaining[0].source);
+    try std.testing.expectEqualStrings("ts", remaining[1].source);
 }
 
 test "definition results are discarded after the source caret moves" {
@@ -1609,4 +2090,116 @@ test "LSP merges completion items into an existing Emmet suggestion" {
     const text = try doc.exportBytes(gpa);
     defer gpa.free(text);
     try std.testing.expectEqualStrings("div", text);
+}
+
+test "LSP clamps zero severity, preserves long rule codes, and shifts full-sync diagnostics" {
+    const allocator = std.testing.allocator;
+    var doc = try Document.initFromFileBytes(allocator, 1, "C:\\proj\\app.ts", "const x = foo;\n");
+    defer doc.deinit(allocator);
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+
+    var mgr: Manager = .{};
+    defer mgr.deinit(allocator);
+    try mgr.sessions.append(allocator, .{
+        .kind = .eslint,
+        .token = 3,
+        .handle = undefined,
+        .root = try allocator.dupe(u8, "C:\\proj"),
+        .root_uri = try allocator.dupe(u8, "file:///C:/proj"),
+    });
+    const opened = try allocator.create(OpenDoc);
+    opened.* = .{
+        .doc = &doc,
+        .uri = try allocator.dupe(u8, "file:///C:/proj/app.ts"),
+        .path_lower = try allocator.dupe(u8, "c:\\proj\\app.ts"),
+        .workspace = null,
+        .language_id = "typescript",
+        .gpa = allocator,
+    };
+    const att = opened.addAttachment(3, .eslint).?;
+    att.opened = true;
+    att.incremental = false;
+    try mgr.docs.append(allocator, opened);
+    doc.table.change_observer = .{ .context = opened, .before = OpenDoc.beforeChange };
+
+    // 74-char scoped rule code (> 64 and <= 96) and out-of-range severity 0.
+    const long_code = "@typescript-eslint/no-unsafe-member-access-and-very-long-rule-identifier-x";
+    const params =
+        \\{"uri":"file:///C:/proj/app.ts","diagnostics":[{"range":{"start":{"line":0,"character":10},"end":{"line":0,"character":13}},"severity":0,"code":"@typescript-eslint/no-unsafe-member-access-and-very-long-rule-identifier-x","source":"eslint","message":"Unsafe member access."}]}
+    ;
+    try std.testing.expect(mgr.handleDiagnostics(allocator, scratch.allocator(), 3, params, &doc));
+    const diags = mgr.diagnosticsFor(&doc);
+    try std.testing.expectEqual(@as(usize, 1), diags.len);
+    try std.testing.expectEqual(@as(u8, 1), diags[0].severity);
+    try std.testing.expectEqualStrings(long_code, diags[0].code);
+    try std.testing.expectEqual(@as(usize, 10), diags[0].start);
+
+    // Full-sync attachment still shifts diagnostic offsets on local edits without queueing incremental changes.
+    try doc.insertText(allocator, "/*pad*/", 0);
+    try std.testing.expectEqual(@as(usize, 17), mgr.diagnosticsFor(&doc)[0].start);
+    try std.testing.expectEqual(@as(usize, 0), att.changes.items.len);
+    try std.testing.expect(!opened.hasIncrementalSync());
+}
+
+test "LSP 3.17 pull diagnostics parse diagnosticProvider, apply full reports, and honor unchanged" {
+    const allocator = std.testing.allocator;
+    var doc = try Document.initFromFileBytes(allocator, 1, "C:\\proj\\index.ts", "const x: any = 1;\n");
+    defer doc.deinit(allocator);
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+
+    var caps = try json_rpc.parseCapabilities(allocator, scratch.allocator(),
+        \\{"capabilities":{"textDocumentSync":{"openClose":true,"change":1},"diagnosticProvider":{"interFileDependencies":false,"workspaceDiagnostics":false}}}
+    );
+    defer caps.deinit(allocator);
+    try std.testing.expect(caps.diagnostic_provider);
+
+    var mgr: Manager = .{};
+    defer mgr.deinit(allocator);
+    try mgr.sessions.append(allocator, .{
+        .kind = .oxlint,
+        .token = 9,
+        .handle = undefined,
+        .root = try allocator.dupe(u8, "C:\\proj"),
+        .root_uri = try allocator.dupe(u8, "file:///C:/proj"),
+        .phase = .ready,
+        .caps = caps,
+    });
+    mgr.sessions.items[0].caps = .{};
+
+    const opened = try allocator.create(OpenDoc);
+    opened.* = .{
+        .doc = &doc,
+        .uri = try allocator.dupe(u8, "file:///C:/proj/index.ts"),
+        .path_lower = try allocator.dupe(u8, "c:\\proj\\index.ts"),
+        .workspace = null,
+        .language_id = "typescript",
+        .gpa = allocator,
+    };
+    const att = opened.addAttachment(9, .oxlint).?;
+    att.opened = true;
+    att.pending_diag_id = 41;
+    att.pending_diag_revision = doc.table.revision;
+    try mgr.docs.append(allocator, opened);
+
+    const full_resp =
+        \\{"kind":"full","resultId":"rev-1","items":[{"range":{"start":{"line":0,"character":9},"end":{"line":0,"character":12}},"severity":2,"code":"typescript(no-explicit-any)","source":"oxc","message":"Unexpected any. Specify a different type."}]}
+    ;
+    try std.testing.expect(mgr.handleReadyResponse(allocator, scratch.allocator(), &mgr.sessions.items[0], 9, 41, full_resp, &doc));
+    try std.testing.expect(att.pending_diag_id == null);
+    try std.testing.expectEqualStrings("rev-1", att.diagResultId().?);
+    const diags = mgr.diagnosticsFor(&doc);
+    try std.testing.expectEqual(@as(usize, 1), diags.len);
+    try std.testing.expect(diags[0].from_linter);
+    try std.testing.expectEqualStrings("oxlint", diags[0].source);
+    try std.testing.expectEqualStrings("typescript(no-explicit-any)", diags[0].code);
+
+    att.pending_diag_id = 42;
+    att.pending_diag_revision = doc.table.revision;
+    const unchanged_resp =
+        \\{"kind":"unchanged","resultId":"rev-1"}
+    ;
+    try std.testing.expect(!mgr.handleReadyResponse(allocator, scratch.allocator(), &mgr.sessions.items[0], 9, 42, unchanged_resp, &doc));
+    try std.testing.expectEqual(@as(usize, 1), mgr.diagnosticsFor(&doc).len);
 }

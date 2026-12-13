@@ -5,7 +5,7 @@ const types = @import("types.zig");
 const uri_mod = @import("uri.zig");
 const json_rpc = @import("json_rpc.zig");
 const completion = @import("completion.zig");
-const open_doc = @import("open_doc.zig");
+const diagnostics_mod = @import("diagnostics.zig");
 
 const Document = editor.Document;
 const Allocator = std.mem.Allocator;
@@ -20,28 +20,39 @@ const ByteRange = types.ByteRange;
 const PositionCache = uri_mod.PositionCache;
 const Json = json_rpc.Json;
 const Ranked = completion.Ranked;
-const OpenDoc = open_doc.OpenDoc;
+
+fn parseDiagCode(tmp: Allocator, raw_opt: ?[]const u8) []const u8 {
+    const raw = raw_opt orelse return "";
+    if (raw.len == 0) return "";
+    if (raw[0] == '"') {
+        const s = json_rpc.jsonString(tmp, raw, 96) orelse return "";
+        return completion.cleanDetail(s);
+    }
+    if (json_rpc.jsonUInt(raw) != null and raw.len <= 96) return raw;
+    return "";
+}
 
 pub fn parseDiagnostics(
     gpa: Allocator,
     tmp: Allocator,
-    opened: *OpenDoc,
+    target_list: *std.ArrayList(Diagnostic),
+    target_arena: *?std.heap.ArenaAllocator,
+    doc: *const Document,
     diags_raw: []const u8,
     fallback_source: []const u8,
+    from_linter: bool,
 ) void {
-    if (opened.diag_arena) |*a| a.deinit();
-    opened.diag_arena = .init(gpa);
-    opened.diagnostics.clearRetainingCapacity();
-    opened.error_count = 0;
-    opened.warning_count = 0;
+    if (target_arena.*) |*a| a.deinit();
+    target_arena.* = .init(gpa);
+    target_list.clearRetainingCapacity();
 
-    const arena = opened.diag_arena.?.allocator();
+    const arena = target_arena.*.?.allocator();
     var json = Json.init(tmp, diags_raw);
     json.bind();
     defer json.scanner.deinit();
     if (!(json.take(.array_begin) catch return)) return;
 
-    var positions: PositionCache = .{ .table = &opened.doc.table };
+    var positions: PositionCache = .{ .table = &doc.table };
     var count: usize = 0;
     while (count < types.max_diagnostics) : (count += 1) {
         if (json.take(.array_end) catch true) break;
@@ -50,6 +61,7 @@ pub fn parseDiagnostics(
         const df = json_rpc.objectFields(tmp, raw, struct {
             range: ?[]const u8 = null,
             severity: ?[]const u8 = null,
+            code: ?[]const u8 = null,
             source: ?[]const u8 = null,
             message: ?[]const u8 = null,
         }) catch continue;
@@ -60,19 +72,22 @@ pub fn parseDiagnostics(
         if (msg_clean.len == 0) continue;
         const src_raw = json_rpc.optionalString(tmp, df.source, 64) orelse "";
         const src_clean = completion.cleanDetail(src_raw);
-        const src_effective = if (src_clean.len > 0) src_clean else fallback_source;
-        const sev: u8 = @intCast(@min(json_rpc.optionalUInt(df.severity) orelse 1, 4));
+        const src_effective = diagnostics_mod.normalizeSource(if (src_clean.len > 0) src_clean else fallback_source);
+        const code_clean = parseDiagCode(tmp, df.code);
+        const sev: u8 = @intCast(std.math.clamp(json_rpc.optionalUInt(df.severity) orelse 1, 1, 4));
         const owned_msg = arena.dupe(u8, msg_clean) catch break;
         const owned_src = if (src_effective.len > 0) (arena.dupe(u8, src_effective) catch break) else "";
-        opened.diagnostics.append(gpa, .{
+        const owned_code = if (code_clean.len > 0) (arena.dupe(u8, code_clean) catch break) else "";
+        target_list.append(gpa, .{
             .start = br.start,
             .end = br.end,
             .line = @intCast(range_wire.start.line),
             .severity = sev,
             .source = owned_src,
+            .code = owned_code,
+            .from_linter = from_linter,
             .message = owned_msg,
         }) catch break;
-        if (sev == 1) opened.error_count +|= 1 else if (sev == 2) opened.warning_count +|= 1;
     }
     const Cmp = struct {
         fn less(_: void, a: Diagnostic, b: Diagnostic) bool {
@@ -80,7 +95,7 @@ pub fn parseDiagnostics(
             return a.severity < b.severity;
         }
     };
-    std.mem.sort(Diagnostic, opened.diagnostics.items, {}, Cmp.less);
+    std.mem.sort(Diagnostic, target_list.items, {}, Cmp.less);
 }
 
 pub fn applyResolvedItem(

@@ -28,6 +28,7 @@ pub const Job = struct {
 
     pub const Result = enum {
         skipped,
+        unchanged,
         formatted,
         failed,
         timed_out,
@@ -36,7 +37,7 @@ pub const Job = struct {
 
         pub fn issue(self: Result) ?[]const u8 {
             return switch (self) {
-                .formatted => null,
+                .unchanged, .formatted => null,
                 .skipped => "No compatible formatter was found for this document.",
                 .failed => "Formatter failed.",
                 .timed_out => "Formatter timed out.",
@@ -47,7 +48,7 @@ pub const Job = struct {
 
         pub fn warning(self: Result) ?[]const u8 {
             return switch (self) {
-                .skipped, .formatted => null,
+                .skipped, .unchanged, .formatted => null,
                 .failed => "Formatter failed; saved without formatting.",
                 .timed_out => "Formatter timed out; saved without formatting.",
                 .too_large => "Formatter output was too large; saved without formatting.",
@@ -102,6 +103,8 @@ pub const Job = struct {
             else => return .failed,
         }
         const bytes = self.formattedBytes();
+        // Identical output is already validated. Keep the full comparison off the UI thread.
+        if (std.mem.eql(u8, self.input, bytes)) return .unchanged;
         if (!isText(bytes) or (bytes.len == 0 and std.mem.trim(u8, self.input, " \t\r\n").len != 0)) {
             return .invalid_output;
         }

@@ -76,22 +76,19 @@ pub fn markDocChanged(app: *App, doc: *Document) void {
         app.lsp.forget(app.gpa, doc);
         return;
     }
+    if (app.doc_sync_doc_id) |previous| {
+        if (previous != doc.id) {
+            if (app.findDoc(previous)) |other| app.lsp.flushDoc(app.gpa, other);
+            app.doc_sync_deadline = null;
+        }
+    }
     app.doc_sync_doc_id = doc.id;
-    app.doc_sync_deadline = platform.tickMs() + 120;
+    app.doc_sync_deadline = app.lsp.syncDeadline(doc, platform.tickMs(), app.doc_sync_deadline);
     rescheduleLspWake(app);
 }
 
 pub fn triggerHoverAt(app: *App, doc: *Document, offset: usize) void {
-    const diags = app.lsp.diagnosticsFor(doc);
-    var has_diag = false;
-    for (diags) |d| {
-        if (d.start > offset) break;
-        if (offset >= d.start and offset <= @max(d.end, d.start + 1)) {
-            has_diag = true;
-            break;
-        }
-    }
-    if (has_diag) platform.c.sweep_window_invalidate();
+    if (app.lsp.hasDiagnosticAt(doc, offset)) platform.c.sweep_window_invalidate();
     if (lsp_mod.supports(doc.path orelse "")) {
         app.lsp.requestHover(app.gpa, doc, app.tree.root_path, offset);
     }

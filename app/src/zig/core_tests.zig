@@ -14,6 +14,7 @@ test {
     _ = @import("app/snippet.zig");
     _ = @import("app/css_frameworks.zig");
     _ = @import("app/lsp.zig");
+    _ = @import("app/lsp/diagnostics.zig");
     _ = @import("app/navigation_history.zig");
     _ = @import("app/formatter.zig");
     _ = @import("app/motion.zig");

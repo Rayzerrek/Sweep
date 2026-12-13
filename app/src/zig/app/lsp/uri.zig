@@ -186,11 +186,139 @@ fn hasLanguageMarker(dir: []const u8, kind: ServerKind) bool {
         .json => &.{ "package.json", "tsconfig.json" },
         .html, .css => &.{"package.json"},
         .svelte => &.{ "svelte.config.js", "svelte.config.mjs", "svelte.config.cjs", "svelte.config.ts", "package.json" },
+        .oxlint => &.{ ".oxlintrc.json", ".oxlintrc.jsonc", "oxlint.config.ts", "oxlint.config.mts", "oxlint.config.js", "oxlint.config.mjs", "oxlint.config.cjs", "package.json" },
+        .biome => &.{ "biome.json", "biome.jsonc", "package.json" },
+        .eslint => &.{ "eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", "eslint.config.mts", "eslint.config.cts", ".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json", ".eslintrc.yaml", ".eslintrc.yml", "package.json" },
+        .stylelint => &.{ ".stylelintrc", ".stylelintrc.json", ".stylelintrc.js", ".stylelintrc.cjs", ".stylelintrc.mjs", ".stylelintrc.yml", ".stylelintrc.yaml", "stylelint.config.js", "stylelint.config.mjs", "stylelint.config.cjs", "package.json" },
+        .ruff => &.{ "ruff.toml", ".ruff.toml", "pyproject.toml" },
+        .golangci_lint => &.{ ".golangci.yml", ".golangci.yaml", ".golangci.toml", ".golangci.json", "go.work", "go.mod" },
     };
     for (markers) |marker| {
         if (hasMarker(dir, marker)) return true;
     }
     return false;
+}
+
+pub fn companionLinters(lang: types.Language) []const ServerKind {
+    return switch (lang.kind) {
+        .typescript => &.{ .oxlint, .biome, .eslint },
+        .svelte => &.{ .oxlint, .biome, .eslint, .stylelint },
+        .json => &.{.biome},
+        .css => &.{ .stylelint, .biome },
+        .html => &.{ .biome, .eslint },
+        .python => &.{.ruff},
+        .go => &.{.golangci_lint},
+        else => &.{},
+    };
+}
+
+fn pyprojectHasRuff(dir: []const u8) bool {
+    if (builtin.is_test) return false;
+    var path_buf: [4096]u8 = undefined;
+    const trimmed = std.mem.trimEnd(u8, dir, "\\");
+    const marker = "pyproject.toml";
+    if (trimmed.len + 1 + marker.len > path_buf.len) return false;
+    @memcpy(path_buf[0..trimmed.len], trimmed);
+    path_buf[trimmed.len] = '\\';
+    @memcpy(path_buf[trimmed.len + 1 ..][0..marker.len], marker);
+    const path = path_buf[0 .. trimmed.len + 1 + marker.len];
+
+    var io_impl: std.Io.Threaded = .init_single_threaded;
+    defer io_impl.deinit();
+    const io = io_impl.io();
+    const file = std.Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false, .allow_directory = false }) catch return false;
+    defer file.close(io);
+    var buf: [64 * 1024]u8 = undefined;
+    var reader = file.reader(io, &.{});
+    const n = reader.interface.readSliceShort(&buf) catch return false;
+    return std.mem.indexOf(u8, buf[0..n], "[tool.ruff") != null;
+}
+
+fn hasLinterEvidence(dir: []const u8, kind: ServerKind) bool {
+    const markers: []const []const u8 = switch (kind) {
+        .oxlint => &.{
+            ".oxlintrc.json",
+            ".oxlintrc.jsonc",
+            "oxlint.config.ts",
+            "oxlint.config.mts",
+            "oxlint.config.js",
+            "oxlint.config.mjs",
+            "oxlint.config.cjs",
+            "node_modules\\.bin\\oxlint.cmd",
+            "node_modules\\.bin\\oxlint.exe",
+            "node_modules\\oxlint\\package.json",
+        },
+        .biome => &.{
+            "biome.json",
+            "biome.jsonc",
+            "node_modules\\.bin\\biome.cmd",
+            "node_modules\\.bin\\biome.exe",
+            "node_modules\\@biomejs\\biome\\package.json",
+        },
+        .eslint => &.{
+            "eslint.config.js",
+            "eslint.config.mjs",
+            "eslint.config.cjs",
+            "eslint.config.ts",
+            "eslint.config.mts",
+            "eslint.config.cts",
+            ".eslintrc",
+            ".eslintrc.js",
+            ".eslintrc.cjs",
+            ".eslintrc.json",
+            ".eslintrc.yaml",
+            ".eslintrc.yml",
+            "node_modules\\.bin\\eslint.cmd",
+            "node_modules\\.bin\\eslint.exe",
+        },
+        .stylelint => &.{
+            ".stylelintrc",
+            ".stylelintrc.json",
+            ".stylelintrc.js",
+            ".stylelintrc.cjs",
+            ".stylelintrc.mjs",
+            ".stylelintrc.yml",
+            ".stylelintrc.yaml",
+            "stylelint.config.js",
+            "stylelint.config.mjs",
+            "stylelint.config.cjs",
+            "node_modules\\.bin\\stylelint.cmd",
+            "node_modules\\.bin\\stylelint.exe",
+        },
+        .ruff => &.{
+            "ruff.toml",
+            ".ruff.toml",
+            ".venv\\Scripts\\ruff.exe",
+            "venv\\Scripts\\ruff.exe",
+            ".pixi\\envs\\default\\Scripts\\ruff.exe",
+        },
+        .golangci_lint => &.{
+            ".golangci.yml",
+            ".golangci.yaml",
+            ".golangci.toml",
+            ".golangci.json",
+        },
+        else => return false,
+    };
+    for (markers) |marker| {
+        if (hasMarker(dir, marker)) return true;
+    }
+    if (kind == .ruff and hasMarker(dir, "pyproject.toml")) {
+        return pyprojectHasRuff(dir);
+    }
+    return false;
+}
+
+pub fn findLinterRoot(base_dir: []const u8, ceiling: []const u8, kind: ServerKind) ?[]const u8 {
+    var cur = base_dir;
+    for (0..16) |_| {
+        const at_ceiling = sameRoot(cur, ceiling);
+        if (!at_ceiling and !trust_mod.containsPath(ceiling, cur)) break;
+        if (hasLinterEvidence(cur, kind)) return cur;
+        if (at_ceiling) break;
+        cur = std.fs.path.dirnameWindows(cur) orelse break;
+    }
+    return null;
 }
 
 pub fn findProjectRoot(base_dir: []const u8, ceiling: []const u8, kind: ServerKind) []const u8 {

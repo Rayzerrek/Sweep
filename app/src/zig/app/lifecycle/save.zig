@@ -135,8 +135,31 @@ pub fn showToolStatus(app: *App, doc_opt: ?*const Document) void {
         "Unsupported file type"
     else
         "No active server (use LSP: Restart Language Servers to retry)";
-    const report = std.fmt.allocPrint(gpa, "Project: {s}\r\n\r\nLSP: {s}\r\n\r\nFormatter: {s}\r\nFormat on save: {s}", .{
-        app.lsp.sessionRootFor(doc) orelse granted.folder, lsp_text, format_text, if (app.settings.format_on_save) "On" else "Off",
+
+    var linter_buf: [lsp.max_doc_servers]lsp.LinterStatus = undefined;
+    const linters = app.lsp.linterStatusesFor(doc, &linter_buf);
+    const linter_text = if (!app.lsp_enabled or large)
+        "Disabled"
+    else if (linters.len == 0)
+        "None active"
+    else blk: {
+        var list: std.ArrayList(u8) = .empty;
+        for (linters, 0..) |ls, i| {
+            if (i > 0) list.appendSlice(gpa, "\r\n") catch return;
+            var lpath_buf: workspace_trust.PathBuffer = undefined;
+            const lpath = app.lsp.serverPathForToken(ls.token, &lpath_buf);
+            const entry = std.fmt.allocPrint(gpa, "{s} ({s}){s}{s}", .{
+                ls.status.name(), @tagName(ls.status.phase),
+                if (lpath.len != 0) " — " else "",
+                lpath,
+            }) catch return;
+            list.appendSlice(gpa, entry) catch return;
+        }
+        break :blk list.items;
+    };
+
+    const report = std.fmt.allocPrint(gpa, "Project: {s}\r\n\r\nLSP: {s}\r\n\r\nLinters: {s}\r\n\r\nFormatter: {s}\r\nFormat on save: {s}", .{
+        app.lsp.sessionRootFor(doc) orelse granted.folder, lsp_text, linter_text, format_text, if (app.settings.format_on_save) "On" else "Off",
     }) catch return;
     ui_dialogs.prepareForModal(app, false);
     platform.c.sweep_window_tool_status(platform.text(report));

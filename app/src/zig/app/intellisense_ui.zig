@@ -177,7 +177,8 @@ fn offsetAnchor(view: EditorView, offset: usize, line_buf: *std.ArrayList(u8), g
 }
 
 fn drawPopoverBox(r: Rect, bg: u32, border: u32, alpha: u8) void {
-    platform.drawRoundedRect(r.x - 2, r.y - 1, r.width + 4, r.height + 4, 8, 0, 0x000000, alpha / 6);
+    platform.drawRoundedRect(r.x - 3, r.y - 1.5, r.width + 6, r.height + 5.5, 9, 0, 0x000000, alpha / 8);
+    platform.drawRoundedRect(r.x - 1, r.y - 0.5, r.width + 2, r.height + 2.5, 7, 0, 0x000000, alpha / 5);
     platform.drawRoundedRect(r.x, r.y, r.width, r.height, 6, 0, border, alpha);
     platform.drawRoundedRect(r.x + 1, r.y + 1, r.width - 2, r.height - 2, 5, 0, bg, alpha);
 }
@@ -591,13 +592,14 @@ pub fn drawLineDiagnostics(
         const rel_s = @min(if (d.start <= line_start) 0 else d.start - line_start, line_bytes.len);
         const rel_e = @min(if (d.end >= line_end) line_bytes.len else d.end - line_start, line_bytes.len);
         const vs = visual_col.visualColAtByte(line_bytes, rel_s, tab_size);
-        var ve = visual_col.visualColAtByte(line_bytes, rel_e, tab_size);
-        if (ve <= vs) ve = vs + 1;
         const sx = code_x + @as(f32, @floatFromInt(vs)) * ed_cell_w - scroll_x;
-        const sw = @max(@as(f32, @floatFromInt(ve - vs)) * ed_cell_w, ed_cell_w * 0.8);
-        if (sx + sw < code_x or sx > pane_right) continue;
-        const col = diagColor(d.severity, cp);
-        drawSquiggle(sx, ly + ed_cell_h - 2.0, sw, col);
+        if (sx >= pane_right) continue;
+        const cols = @max(1, visual_col.visualSpanWidth(line_bytes[rel_s..rel_e], vs, tab_size));
+        // Bound native draw calls by viewport width, even on very long lines.
+        const left = @max(code_x, sx);
+        const right = @min(pane_right, sx + @as(f32, @floatFromInt(cols)) * ed_cell_w);
+        if (right <= left) continue;
+        drawSquiggle(left, ly + ed_cell_h - 2.0, right - left, diagColor(d.severity, cp));
     }
 
     if (worst_sev <= 2) {
@@ -641,6 +643,28 @@ fn diagSeverityLabel(severity: u8) []const u8 {
     };
 }
 
+fn drawDiagSeverityIcon(severity: u8, x: f32, y: f32, bg: u32, cp: theme.ChromePalette) void {
+    const col = diagColor(severity, cp);
+    const tile_bg = theme.mix(bg, col, 0.16);
+    platform.drawRoundedRect(x, y, 14.0, 14.0, 3.5, 0, tile_bg, 255);
+    const cx = x + 7.0;
+    const cy = y + 7.0;
+    switch (severity) {
+        1 => {
+            platform.drawLine(cx - 2.6, cy - 2.6, cx + 2.6, cy + 2.6, 1.35, true, col, 255);
+            platform.drawLine(cx + 2.6, cy - 2.6, cx - 2.6, cy + 2.6, 1.35, true, col, 255);
+        },
+        2 => {
+            platform.drawLine(cx, cy - 3.3, cx, cy + 0.6, 1.45, true, col, 255);
+            platform.drawEllipse(cx, cy + 2.8, 0.9, 0.9, 0, col, 255);
+        },
+        else => {
+            platform.drawEllipse(cx, cy - 2.8, 0.9, 0.9, 0, col, 255);
+            platform.drawLine(cx, cy - 0.5, cx, cy + 3.2, 1.4, true, col, 255);
+        },
+    }
+}
+
 pub fn drawHoverPopover(
     hover_opt: ?lsp_mod.HoverInfo,
     diags: []const lsp_mod.Diagnostic,
@@ -651,14 +675,17 @@ pub fn drawHoverPopover(
     cp: theme.ChromePalette,
 ) ?Rect {
     const off = hover_offset orelse (if (hover_opt) |hi| hi.offset else return null);
-    var matching_diags: [3]lsp_mod.Diagnostic = undefined;
+    var matching_diags: [4]lsp_mod.Diagnostic = undefined;
     var matching_count: usize = 0;
+    var total_matching: usize = 0;
     for (diags) |d| {
         if (d.start > off) break;
         if (off >= d.start and off <= @max(d.end, d.start + 1)) {
-            matching_diags[matching_count] = d;
-            matching_count += 1;
-            if (matching_count == matching_diags.len) break;
+            if (matching_count < matching_diags.len) {
+                matching_diags[matching_count] = d;
+                matching_count += 1;
+            }
+            total_matching += 1;
         }
     }
     if (matching_count == 0 and hover_opt == null) return null;
@@ -667,12 +694,13 @@ pub fn drawHoverPopover(
     const vp = view.viewport;
     const code_x = view.code_x;
 
-    var w: f32 = 240.0;
+    var w: f32 = 248.0;
     for (matching_diags[0..matching_count]) |d| {
         const sev_w = platform.measureTextUi(diagSeverityLabel(d.severity), 5);
-        const src_w: f32 = if (d.source.len > 0) platform.measureTextUi(d.source, 4) + 18.0 else 0.0;
-        w = @max(w, 34.0 + sev_w + src_w);
-        w = @max(w, @min(platform.measureTextUi(d.message, 4) + 28.0, 460.0));
+        const src_w: f32 = if (d.source.len > 0) platform.measureTextUi(d.source, 5) + 18.0 else 0.0;
+        const code_w: f32 = if (d.code.len > 0) platform.measureTextUi(d.code, 4) + 10.0 else 0.0;
+        w = @max(w, @min(24.0 + 19.0 + sev_w + 14.0 + code_w + src_w, 480.0));
+        w = @max(w, @min(platform.measureTextUi(d.message, 4) + 32.0, 480.0));
     }
     if (hover_opt) |hv| {
         var max_line_len: usize = 0;
@@ -680,23 +708,24 @@ pub fn drawHoverPopover(
         while (it.next()) |ln| {
             max_line_len = @max(max_line_len, ln.len);
         }
-        w = @max(w, @min(@as(f32, @floatFromInt(@min(max_line_len, 60))) * 7.2 + 24.0, 460.0));
+        w = @max(w, @min(@as(f32, @floatFromInt(@min(max_line_len, 60))) * 7.2 + 28.0, 480.0));
     }
     w = @min(w, @max(vp.width - 16.0, 140.0));
 
-    const inner_w = @max(w - 20.0, 20.0);
-    var h: f32 = 14.0;
+    const inner_w = @max(w - 24.0, 20.0);
+    var h: f32 = 16.0;
     for (matching_diags[0..matching_count], 0..) |d, idx| {
-        if (idx > 0) h += 6.0;
+        if (idx > 0) h += 10.0;
         const msg_lines = countWrappedSmallLines(d.message, inner_w, 5);
-        h += 18.0 + @as(f32, @floatFromInt(msg_lines)) * 15.5;
+        h += 22.0 + @as(f32, @floatFromInt(msg_lines)) * 15.5;
     }
+    if (total_matching > matching_count) h += 17.0;
     if (hover_opt) |hv| {
-        if (matching_count > 0) h += 6.0;
+        if (matching_count > 0) h += 10.0;
         const hv_lines = countWrappedSmallLines(hv.text, inner_w, 10);
         h += @as(f32, @floatFromInt(hv_lines)) * 15.5;
     }
-    h = std.math.clamp(h, 36.0, @min(260.0, @max(vp.height - 16.0, 40.0)));
+    h = std.math.clamp(h, 40.0, @min(300.0, @max(vp.height - 16.0, 40.0)));
 
     const open_below = (anchor.top - vp.y - 2.0) < h + 8.0;
     const x = std.math.clamp(anchor.x - 16.0, code_x, @max(code_x, vp.x + vp.width - w - 8.0));
@@ -715,34 +744,67 @@ pub fn drawHoverPopover(
     var cy = y + 8.0;
     const max_y = y + h - 6.0;
     for (matching_diags[0..matching_count], 0..) |d, idx| {
-        if (cy + 16.0 > max_y) break;
+        if (cy + 18.0 > max_y) break;
         if (idx > 0) {
-            platform.drawLine(x + 10.0, cy, x + w - 10.0, cy, 1.0, false, cp.border, 110);
-            cy += 5.0;
+            cy += 4.0;
+            platform.drawLine(x + 12.0, cy, x + w - 12.0, cy, 1.0, false, cp.border, 115);
+            cy += 6.0;
         }
+        const sev_col = diagColor(d.severity, cp);
         const sev_label = diagSeverityLabel(d.severity);
         const sev_w = platform.measureTextUi(sev_label, 5);
-        platform.drawEllipse(x + 14.0, cy + 7.5, 3.0, 3.0, 0, diagColor(d.severity, cp), 255);
-        platform.drawTextUi(x + 22.0, cy, @min(sev_w + 4.0, inner_w - 12.0), 16.0, sev_label, 5, cp.text_muted, 240);
-        if (d.source.len > 0) {
-            const pill_x = x + 22.0 + sev_w + 8.0;
-            const avail_pill = x + w - 10.0 - pill_x;
-            if (avail_pill > 20.0) {
-                const pill_w = @min(platform.measureTextUi(d.source, 4) + 10.0, avail_pill);
-                platform.drawRoundedRect(pill_x, cy, pill_w, 15.0, 3.5, 0, theme.mix(bg, cp.text_primary, 0.10), 255);
-                platform.drawTextUi(pill_x + 5.0, cy - 0.5, @max(pill_w - 10.0, 4.0), 16.0, d.source, 4, cp.text_muted, 235);
+        drawDiagSeverityIcon(d.severity, x + 12.0, cy + 1.0, bg, cp);
+        platform.drawTextUi(
+            x + 31.0,
+            cy,
+            @min(sev_w + 4.0, @max(inner_w - 20.0, 10.0)),
+            16.0,
+            sev_label,
+            5,
+            theme.mix(sev_col, cp.text_primary, 0.22),
+            250,
+        );
+
+        var right_edge = x + w - 12.0;
+        const left_limit = x + 31.0 + sev_w + 10.0;
+        if (d.source.len > 0 and right_edge > left_limit + 20.0) {
+            const avail = right_edge - left_limit;
+            const pill_w = @min(platform.measureTextUi(d.source, 5) + 12.0, avail);
+            const pill_x = right_edge - pill_w;
+            const pill_fill = if (d.from_linter) theme.mix(bg, cp.accent, 0.13) else theme.mix(bg, cp.text_primary, 0.08);
+            const pill_border = if (d.from_linter) theme.mix(bg, cp.accent, 0.34) else theme.mix(bg, cp.text_primary, 0.18);
+            const pill_fg = if (d.from_linter) theme.mix(cp.accent, cp.text_primary, 0.35) else cp.text_muted;
+            const pill_alpha: u8 = if (d.from_linter) 250 else 240;
+            platform.drawRoundedRect(pill_x, cy, pill_w, 16.0, 4.0, 0, pill_fill, 255);
+            platform.drawRoundedRect(pill_x + 0.5, cy + 0.5, pill_w - 1.0, 15.0, 3.5, 1.0, pill_border, 255);
+            platform.drawTextUi(pill_x + 6.0, cy, @max(pill_w - 12.0, 4.0), 16.0, d.source, 5, pill_fg, pill_alpha);
+            right_edge = pill_x - 6.0;
+        }
+        if (d.code.len > 0 and right_edge > left_limit + 12.0) {
+            const code_w = platform.measureTextUi(d.code, 4);
+            if (code_w <= right_edge - left_limit) {
+                platform.drawTextUi(right_edge - code_w, cy + 0.5, code_w + 2.0, 16.0, d.code, 4, cp.text_muted, 185);
             }
         }
-        cy += 18.0;
-        cy = drawWrappedSmallLines(x + 10.0, cy, inner_w, max_y, d.message, cp.text_primary, 255);
+        cy += 22.0;
+        const diag_max_y = @min(max_y, cy + 5.0 * 15.5 + 1.0);
+        cy = drawWrappedSmallLines(x + 12.0, cy, inner_w, diag_max_y, d.message, cp.text_primary, 255);
+    }
+    if (total_matching > matching_count and cy + 16.0 <= max_y) {
+        var more_buf: [24]u8 = undefined;
+        const more_txt = std.fmt.bufPrint(&more_buf, "+{d} more", .{total_matching - matching_count}) catch "";
+        if (more_txt.len > 0) {
+            platform.drawTextUi(x + 12.0, cy, inner_w, 16.0, more_txt, 4, cp.text_muted, 200);
+            cy += 17.0;
+        }
     }
     if (hover_opt) |hv| {
         if (matching_count > 0 and cy + 18.0 <= max_y) {
-            cy += 2.0;
-            platform.drawLine(x + 10.0, cy, x + w - 10.0, cy, 1.0, false, cp.border, 140);
-            cy += 5.0;
+            cy += 4.0;
+            platform.drawLine(x + 12.0, cy, x + w - 12.0, cy, 1.0, false, cp.border, 140);
+            cy += 6.0;
         }
-        _ = drawWrappedSmallLines(x + 10.0, cy, inner_w, max_y, hv.text, cp.text_muted, 245);
+        _ = drawWrappedSmallLines(x + 12.0, cy, inner_w, max_y, hv.text, cp.text_muted, 245);
     }
     return .{ .x = x, .y = y, .width = w, .height = h };
 }
