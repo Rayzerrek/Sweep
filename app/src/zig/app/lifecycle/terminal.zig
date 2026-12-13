@@ -26,26 +26,109 @@ pub fn ensureGhostty(app: *App) ?*const ghostty_api.Api {
     return if (app.ghostty) |*api| api else null;
 }
 
+const TerminalSplitPlan = struct {
+    target_id: u32,
+    axis: pane_tree.SplitAxis,
+    ratio: f32,
+};
+
+fn hasHiddenTerminals(app: *const App) bool {
+    for (app.terminals.items) |term| {
+        if (term.pane_id == null) return true;
+    }
+    return false;
+}
+
+fn showNoSpaceToast(app: *const App) void {
+    ui_layout.showToast(app, platform.c.SWEEP_NOTICE_INFO, "Not enough space", "Resize the window or close a pane before splitting.");
+}
+
+fn terminalSplitPlan(app: *App) ?TerminalSplitPlan {
+    const wr = ui_layout.workspaceRect(app);
+    const gap = app.settings.metrics().pane_gap;
+    const focused = app.panes.focusedLeaf() orelse return null;
+
+    if (focused.kind == .terminal) {
+        const bounds = app.panes.unzoomedLeafBounds(wr, gap, focused.id) orelse return null;
+        const ratio = pane_tree.fitSplitRatio(bounds, .horizontal, 0.5, gap) orelse return null;
+        return .{ .target_id = focused.id, .axis = .horizontal, .ratio = ratio };
+    }
+
+    app.render_leaves.clearRetainingCapacity();
+    app.panes.collectLeaves(app.gpa, &app.render_leaves) catch return null;
+
+    var last_term: ?u32 = null;
+    var widest_term: ?u32 = null;
+    var widest_width: f32 = -1.0;
+    for (app.render_leaves.items) |leaf| {
+        if (leaf.kind != .terminal) continue;
+        last_term = leaf.id;
+        if (app.panes.unzoomedLeafBounds(wr, gap, leaf.id)) |b| {
+            if (b.width > widest_width) {
+                widest_width = b.width;
+                widest_term = leaf.id;
+            }
+        }
+    }
+
+    if (last_term) |tid| {
+        if (app.panes.unzoomedLeafBounds(wr, gap, tid)) |bounds| {
+            if (pane_tree.fitSplitRatio(bounds, .horizontal, 0.5, gap)) |ratio| {
+                return .{ .target_id = tid, .axis = .horizontal, .ratio = ratio };
+            }
+        }
+        if (widest_term) |wtid| {
+            if (wtid != tid) {
+                if (app.panes.unzoomedLeafBounds(wr, gap, wtid)) |bounds| {
+                    if (pane_tree.fitSplitRatio(bounds, .horizontal, 0.5, gap)) |ratio| {
+                        return .{ .target_id = wtid, .axis = .horizontal, .ratio = ratio };
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    const bounds = app.panes.unzoomedLeafBounds(wr, gap, focused.id) orelse return null;
+    const ratio = pane_tree.fitSplitRatio(bounds, .vertical, 0.74, gap) orelse return null;
+    return .{ .target_id = focused.id, .axis = .vertical, .ratio = ratio };
+}
+
 pub fn toggleTerminal(app: *App) !void {
     // If focused pane is terminal, hide it; if another terminal is visible, focus it;
     // otherwise restore any hidden terminal sessions or open a new split.
-    app.render_leaves.clearRetainingCapacity();
-    try app.panes.collectLeaves(app.gpa, &app.render_leaves);
-
-    for (app.render_leaves.items) |leaf| {
-        if (leaf.kind == .terminal) {
-            if (app.panes.focused_pane_id == leaf.id) {
-                hideTerminalPane(app, leaf.id);
-                return;
-            } else {
-                app.panes.focused_pane_id = leaf.id;
-                platform.c.sweep_window_invalidate();
+    if (!app.sidebar_focused) {
+        if (app.panes.focusedLeaf()) |focused| {
+            if (focused.kind == .terminal) {
+                hideTerminalPane(app, focused.id);
                 return;
             }
         }
     }
 
-    if (try restoreHiddenTerminals(app)) return;
+    app.render_leaves.clearRetainingCapacity();
+    try app.panes.collectLeaves(app.gpa, &app.render_leaves);
+
+    for (app.render_leaves.items) |leaf| {
+        if (leaf.kind == .terminal) {
+            app.sidebar_focused = false;
+            app.panes.focused_pane_id = leaf.id;
+            if (app.panes.zoomed_pane_id) |zid| {
+                if (zid != leaf.id) {
+                    app.panes.zoomed_pane_id = null;
+                    ui_layout.layoutWorkspace(app);
+                }
+            }
+            syncTerminalFocus(app);
+            platform.c.sweep_window_invalidate();
+            return;
+        }
+    }
+
+    if (hasHiddenTerminals(app)) {
+        if (!try restoreHiddenTerminals(app)) showNoSpaceToast(app);
+        return;
+    }
 
     openNewTerminalSplit(app, null);
 }
@@ -54,15 +137,16 @@ fn restoreHiddenTerminals(app: *App) !bool {
     var restored = false;
     for (app.terminals.items) |term| {
         if (term.pane_id != null) continue;
-        const target = app.panes.focusedLeaf() orelse break;
-        const ratio: f32 = if (target.kind == .terminal) 0.5 else 0.74;
-        const pane_id = try app.panes.splitPane(app.gpa, target.id, .vertical, ratio, .terminal, null, term.id);
+        const plan = terminalSplitPlan(app) orelse break;
+        const pane_id = try app.panes.splitPane(app.gpa, plan.target_id, plan.axis, plan.ratio, .terminal, null, term.id);
         term.pane_id = pane_id;
         term.force_full_snapshot = true;
         term.dirty = true;
         restored = true;
+        ui_layout.layoutWorkspaceImpl(app, false);
     }
     if (restored) {
+        app.sidebar_focused = false;
         ui_layout.layoutWorkspace(app);
         syncTerminalFocus(app);
         platform.c.sweep_window_invalidate();
@@ -217,8 +301,12 @@ pub fn openNewTerminalSplit(app: *App, requested: ?shell_profiles.Profile) void 
         ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Terminal unavailable", "No installed shell profile was found.");
         return;
     };
-    spawnTerminal(app, profile) catch {
-        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Could not open terminal", profile.label());
+    spawnTerminal(app, profile) catch |err| {
+        if (err == error.NoSpaceToSplit) {
+            showNoSpaceToast(app);
+        } else {
+            ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Could not open terminal", profile.label());
+        }
     };
 }
 
@@ -235,6 +323,7 @@ pub fn defaultShell(app: *App) ?shell_profiles.Profile {
 }
 
 fn spawnTerminal(app: *App, profile: shell_profiles.Profile) !void {
+    const plan = terminalSplitPlan(app) orelse return error.NoSpaceToSplit;
     const api_ptr = ensureGhostty(app) orelse {
         ui_layout.showToast(app, platform.c.SWEEP_NOTICE_ERROR, "Terminal unavailable", "ghostty-vt.dll could not be loaded");
         return;
@@ -250,15 +339,14 @@ fn spawnTerminal(app: *App, profile: shell_profiles.Profile) !void {
     errdefer app.gpa.destroy(sess);
     const old_focus = app.panes.focused_pane_id;
     const old_zoom = app.panes.zoomed_pane_id;
-    const leaf = app.panes.focusedLeaf() orelse return error.PaneNotFound;
-    const ratio: f32 = if (leaf.kind == .terminal) 0.5 else 0.74;
-    const pane_id = try app.panes.splitPane(app.gpa, old_focus, .vertical, ratio, .terminal, null, tid);
+    const pane_id = try app.panes.splitPane(app.gpa, plan.target_id, plan.axis, plan.ratio, .terminal, null, tid);
     errdefer {
         _ = app.panes.closePane(app.gpa, pane_id);
         app.panes.focused_pane_id = old_focus;
         app.panes.zoomed_pane_id = old_zoom;
         ui_layout.layoutWorkspaceImpl(app, false);
     }
+    app.sidebar_focused = false;
     ui_layout.layoutWorkspaceImpl(app, false);
     const pane = app.panes.focusedLeaf() orelse unreachable;
     sess.* = try TerminalSession.init(tid, pane_id, tok, api_ptr, ui_layout.terminalGrid(app, pane.bounds), profile, app.tree.root_path, ui_layout.currentAppearance(app).terminal);

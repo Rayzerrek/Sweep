@@ -5,6 +5,34 @@ pub const SplitAxis = enum {
     vertical, // top / bottom
 };
 
+pub const min_pane_width: f32 = 120.0;
+pub const min_pane_height: f32 = 72.0;
+
+pub fn minSizeForAxis(axis: SplitAxis) f32 {
+    return switch (axis) {
+        .horizontal => min_pane_width,
+        .vertical => min_pane_height,
+    };
+}
+
+pub fn fitSplitRatio(area: Rect, axis: SplitAxis, preferred_ratio: f32, gap: f32) ?f32 {
+    const eff_gap = @max(gap, 1.0);
+    const min_size = minSizeForAxis(axis);
+    const span = if (axis == .horizontal) area.width else area.height;
+    const usable = span - eff_gap;
+    if (usable < min_size * 2.0) return null;
+
+    const lo = @max(@as(f32, 0.15), min_size / usable);
+    const hi = @min(@as(f32, 0.85), 1.0 - min_size / usable);
+    if (lo > hi) return null;
+
+    const clamped = std.math.clamp(preferred_ratio, lo, hi);
+    const first = @round(usable * clamped);
+    const second = usable - first;
+    if (first < min_size or second < min_size) return null;
+    return clamped;
+}
+
 pub const Direction = enum {
     left,
     right,
@@ -80,6 +108,7 @@ pub const SplitNode = struct {
             ratio: f32,
             first: *SplitNode,
             second: *SplitNode,
+            bounds: Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
             divider_rect: Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
         },
     },
@@ -360,39 +389,96 @@ pub const PaneTree = struct {
         layoutNode(self.root, area, gap);
     }
 
+    fn splitRects(area: Rect, axis: SplitAxis, ratio: f32, gap: f32) struct {
+        first: Rect,
+        second: Rect,
+        divider: Rect,
+    } {
+        if (axis == .horizontal) {
+            const eff_gap = @min(@max(gap, 1.0), area.width);
+            const usable = @max(area.width - eff_gap, 0.0);
+            const w1 = @min(@round(usable * ratio), usable);
+            const w2 = @max(usable - w1, 0.0);
+            return .{
+                .first = .{ .x = area.x, .y = area.y, .width = w1, .height = area.height },
+                .second = .{ .x = area.x + w1 + eff_gap, .y = area.y, .width = w2, .height = area.height },
+                .divider = .{ .x = area.x + w1, .y = area.y, .width = eff_gap, .height = area.height },
+            };
+        } else {
+            const eff_gap = @min(@max(gap, 1.0), area.height);
+            const usable = @max(area.height - eff_gap, 0.0);
+            const h1 = @min(@round(usable * ratio), usable);
+            const h2 = @max(usable - h1, 0.0);
+            return .{
+                .first = .{ .x = area.x, .y = area.y, .width = area.width, .height = h1 },
+                .second = .{ .x = area.x, .y = area.y + h1 + eff_gap, .width = area.width, .height = h2 },
+                .divider = .{ .x = area.x, .y = area.y + h1, .width = area.width, .height = eff_gap },
+            };
+        }
+    }
+
     fn layoutNode(node_opt: ?*SplitNode, area: Rect, gap: f32) void {
         const node = node_opt orelse return;
         switch (node.kind) {
             .leaf => |*leaf| leaf.bounds = area,
             .branch => |*b| {
-                const eff_gap = @max(gap, 1.0);
-                if (b.axis == .horizontal) {
-                    const usable = @max(area.width - eff_gap, 40.0);
-                    const w1 = @round(usable * b.ratio);
-                    const w2 = @max(usable - w1, 20.0);
-                    b.divider_rect = .{
-                        .x = area.x + w1,
-                        .y = area.y,
-                        .width = eff_gap,
-                        .height = area.height,
-                    };
-                    layoutNode(b.first, .{ .x = area.x, .y = area.y, .width = w1, .height = area.height }, gap);
-                    layoutNode(b.second, .{ .x = area.x + w1 + eff_gap, .y = area.y, .width = w2, .height = area.height }, gap);
-                } else {
-                    const usable = @max(area.height - eff_gap, 40.0);
-                    const h1 = @round(usable * b.ratio);
-                    const h2 = @max(usable - h1, 20.0);
-                    b.divider_rect = .{
-                        .x = area.x,
-                        .y = area.y + h1,
-                        .width = area.width,
-                        .height = eff_gap,
-                    };
-                    layoutNode(b.first, .{ .x = area.x, .y = area.y, .width = area.width, .height = h1 }, gap);
-                    layoutNode(b.second, .{ .x = area.x, .y = area.y + h1 + eff_gap, .width = area.width, .height = h2 }, gap);
-                }
+                b.bounds = area;
+                const rects = splitRects(area, b.axis, b.ratio, gap);
+                b.divider_rect = rects.divider;
+                layoutNode(b.first, rects.first, gap);
+                layoutNode(b.second, rects.second, gap);
             },
         }
+    }
+
+    pub fn unzoomedLeafBounds(self: *const PaneTree, area: Rect, gap: f32, pane_id: u32) ?Rect {
+        return unzoomedLeafBoundsIn(self.root, area, gap, pane_id);
+    }
+
+    fn unzoomedLeafBoundsIn(node_opt: ?*const SplitNode, area: Rect, gap: f32, pane_id: u32) ?Rect {
+        const node = node_opt orelse return null;
+        switch (node.kind) {
+            .leaf => |leaf| return if (leaf.id == pane_id) area else null,
+            .branch => |b| {
+                const rects = splitRects(area, b.axis, b.ratio, gap);
+                if (unzoomedLeafBoundsIn(b.first, rects.first, gap, pane_id)) |r| return r;
+                return unzoomedLeafBoundsIn(b.second, rects.second, gap, pane_id);
+            },
+        }
+    }
+
+    fn minExtent(node_opt: ?*const SplitNode, axis: SplitAxis, gap: f32) f32 {
+        const node = node_opt orelse return minSizeForAxis(axis);
+        switch (node.kind) {
+            .leaf => return minSizeForAxis(axis),
+            .branch => |b| {
+                const first_min = minExtent(b.first, axis, gap);
+                const second_min = minExtent(b.second, axis, gap);
+                if (b.axis == axis) {
+                    return first_min + @max(gap, 1.0) + second_min;
+                }
+                return @max(first_min, second_min);
+            },
+        }
+    }
+
+    pub fn dragDivider(self: *PaneTree, branch_id: u32, x: f32, y: f32, gap: f32) ?SplitAxis {
+        const branch = self.findBranch(branch_id) orelse return null;
+        const b = &branch.kind.branch;
+        const span = if (b.axis == .horizontal) b.bounds.width else b.bounds.height;
+        const eff_gap = @min(@max(gap, 1.0), span);
+        const usable = @max(span - eff_gap, 1.0);
+        const raw = if (b.axis == .horizontal)
+            (x - b.bounds.x - eff_gap * 0.5) / usable
+        else
+            (y - b.bounds.y - eff_gap * 0.5) / usable;
+
+        const min_first = minExtent(b.first, b.axis, gap);
+        const min_second = minExtent(b.second, b.axis, gap);
+        const lo = @max(@as(f32, 0.15), min_first / usable);
+        const hi = @min(@as(f32, 0.85), 1.0 - min_second / usable);
+        b.ratio = if (lo <= hi) std.math.clamp(raw, lo, hi) else std.math.clamp(raw, 0.15, 0.85);
+        return b.axis;
     }
 
     pub fn hitTestPane(self: *const PaneTree, px: f32, py: f32) ?u32 {
@@ -426,13 +512,15 @@ pub const PaneTree = struct {
         switch (node.kind) {
             .leaf => return null,
             .branch => |b| {
-                const expanded = Rect{
-                    .x = b.divider_rect.x - pad,
-                    .y = b.divider_rect.y - pad,
-                    .width = b.divider_rect.width + pad * 2,
-                    .height = b.divider_rect.height + pad * 2,
-                };
-                if (expanded.contains(px, py)) return node.id;
+                if (b.divider_rect.width > 0 and b.divider_rect.height > 0) {
+                    const expanded = Rect{
+                        .x = b.divider_rect.x - pad,
+                        .y = b.divider_rect.y - pad,
+                        .width = b.divider_rect.width + pad * 2,
+                        .height = b.divider_rect.height + pad * 2,
+                    };
+                    if (expanded.contains(px, py)) return node.id;
+                }
                 if (hitTestDividerIn(b.first, px, py, pad)) |id| return id;
                 return hitTestDividerIn(b.second, px, py, pad);
             },
@@ -592,4 +680,95 @@ test "pane tree counts leaves by kind" {
     try std.testing.expect(tree.closePane(gpa, term_pane));
     try std.testing.expectEqual(@as(usize, 1), tree.countKind(.editor));
     try std.testing.expectEqual(@as(usize, 0), tree.countKind(.terminal));
+}
+
+test "pane tree layout never overflows parent bounds on small areas" {
+    const gpa = std.testing.allocator;
+    var tree = try PaneTree.initEditor(gpa, 1);
+    defer tree.deinit(gpa);
+
+    var cur: u32 = 1;
+    for (0..6) |i| {
+        cur = try tree.splitPane(gpa, cur, .vertical, 0.74, .terminal, null, @intCast(i + 1));
+    }
+
+    const area = Rect{ .x = 10, .y = 20, .width = 300, .height = 180 };
+    tree.layout(area, 6);
+
+    var leaves: std.ArrayList(*PaneSlot) = .empty;
+    defer leaves.deinit(gpa);
+    try tree.collectLeaves(gpa, &leaves);
+    for (leaves.items) |leaf| {
+        try std.testing.expect(leaf.bounds.x >= area.x);
+        try std.testing.expect(leaf.bounds.y >= area.y);
+        try std.testing.expect(leaf.bounds.x + leaf.bounds.width <= area.x + area.width + 0.01);
+        try std.testing.expect(leaf.bounds.y + leaf.bounds.height <= area.y + area.height + 0.01);
+        try std.testing.expect(leaf.bounds.width >= 0);
+        try std.testing.expect(leaf.bounds.height >= 0);
+    }
+}
+
+test "fitSplitRatio adjusts for short panes and rejects impossible splits" {
+    const big = Rect{ .x = 0, .y = 0, .width = 800, .height = 600 };
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), fitSplitRatio(big, .horizontal, 0.5, 6).?, 0.001);
+
+    // 200px tall area with 6px gap => 194px usable. 0.74 would leave ~50px (< 72),
+    // so ratio is adjusted down to keep both panes >= 72px.
+    const short = Rect{ .x = 0, .y = 0, .width = 800, .height = 200 };
+    const adjusted = fitSplitRatio(short, .vertical, 0.74, 6).?;
+    const usable_short: f32 = 200.0 - 6.0;
+    const h1 = @round(usable_short * adjusted);
+    const h2 = usable_short - h1;
+    try std.testing.expect(h1 >= min_pane_height);
+    try std.testing.expect(h2 >= min_pane_height);
+
+    // Too small to split either axis.
+    const too_narrow = Rect{ .x = 0, .y = 0, .width = 240, .height = 400 };
+    try std.testing.expect(fitSplitRatio(too_narrow, .horizontal, 0.5, 6) == null);
+    const too_short = Rect{ .x = 0, .y = 0, .width = 800, .height = 140 };
+    try std.testing.expect(fitSplitRatio(too_short, .vertical, 0.5, 6) == null);
+}
+
+test "unzoomedLeafBounds returns real bounds while zoomed" {
+    const gpa = std.testing.allocator;
+    var tree = try PaneTree.initEditor(gpa, 1);
+    defer tree.deinit(gpa);
+
+    const term = try tree.splitPane(gpa, 1, .vertical, 0.74, .terminal, null, 1);
+    const area = Rect{ .x = 240, .y = 48, .width = 1000, .height = 700 };
+    tree.layout(area, 6);
+    const real_term_bounds = tree.findLeaf(term).?.bounds;
+
+    tree.zoomed_pane_id = 1;
+    tree.layout(area, 6);
+
+    const computed = tree.unzoomedLeafBounds(area, 6, term).?;
+    try std.testing.expectEqual(real_term_bounds, computed);
+}
+
+test "dragDivider uses branch bounds and enforces child minimum extents" {
+    const gpa = std.testing.allocator;
+    var tree = try PaneTree.initEditor(gpa, 1);
+    defer tree.deinit(gpa);
+
+    // Editor on top (74%), two side-by-side terminals on bottom (50% / 50%).
+    const t1 = try tree.splitPane(gpa, 1, .vertical, 0.74, .terminal, null, 1);
+    const t2 = try tree.splitPane(gpa, t1, .horizontal, 0.5, .terminal, null, 2);
+
+    const area = Rect{ .x = 200, .y = 50, .width = 800, .height = 600 };
+    tree.layout(area, 6);
+
+    // Find the nested horizontal branch (t1 | t2) and drag its divider to x = 400
+    // (25% into the 800px wide branch starting at x=200).
+    const root_branch = &tree.root.?.kind.branch;
+    const nested_branch_id = root_branch.second.id;
+    const axis = tree.dragDivider(nested_branch_id, 400, 500, 6).?;
+    try std.testing.expectEqual(SplitAxis.horizontal, axis);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), tree.findBranch(nested_branch_id).?.kind.branch.ratio, 0.01);
+
+    // Dragging the top/bottom divider far down should clamp so t1 and t2 keep >= min_pane_height.
+    _ = tree.dragDivider(tree.root.?.id, 500, 645, 6);
+    tree.layout(area, 6);
+    try std.testing.expect(tree.findLeaf(t1).?.bounds.height >= min_pane_height);
+    try std.testing.expect(tree.findLeaf(t2).?.bounds.height >= min_pane_height);
 }

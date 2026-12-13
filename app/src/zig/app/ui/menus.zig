@@ -244,9 +244,7 @@ pub fn executeContextMenuAction(app: *App, action: context_menu_mod.Action) void
             if (tab_doc) |id| {
                 if (!lifecycle_startup.ensureDocLoaded(app, app.findDoc(id) orelse return)) return;
                 const axis: pane_tree.SplitAxis = if (action == .tab_split_right) .horizontal else .vertical;
-                _ = app.panes.splitPane(app.gpa, app.panes.focused_pane_id, axis, 0.5, .editor, id, null) catch {};
-                lifecycle_startup.scheduleSession(app);
-                ui_layout.layoutWorkspace(app);
+                ui_commands.splitEditorPane(app, axis, id);
             }
         },
         .term_copy => _ = lifecycle_terminal.copyFocusedTerminalSelection(app),

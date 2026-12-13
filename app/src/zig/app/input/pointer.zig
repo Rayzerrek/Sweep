@@ -873,16 +873,11 @@ fn handleActiveDrag(app: *App, x: f32, y: f32, mods: u32) ?u32 {
         return platform.c.SWEEP_CURSOR_SIZE_WE;
     }
     if (app.dragging_divider_id) |bid| {
-        if (app.panes.findBranch(bid)) |branch| {
-            const wr = ui_layout.workspaceRect(app);
-            switch (branch.kind.branch.axis) {
-                .horizontal => branch.kind.branch.ratio = std.math.clamp((x - wr.x) / @max(wr.width, 1.0), 0.15, 0.85),
-                .vertical => branch.kind.branch.ratio = std.math.clamp((y - wr.y) / @max(wr.height, 1.0), 0.15, 0.85),
-            }
+        if (app.panes.dragDivider(bid, x, y, app.settings.metrics().pane_gap)) |axis| {
             lifecycle_startup.scheduleSession(app);
             ui_layout.layoutWorkspaceImpl(app, false);
             platform.c.sweep_window_invalidate();
-            return if (branch.kind.branch.axis == .horizontal) platform.c.SWEEP_CURSOR_SIZE_WE else platform.c.SWEEP_CURSOR_SIZE_NS;
+            return if (axis == .horizontal) platform.c.SWEEP_CURSOR_SIZE_WE else platform.c.SWEEP_CURSOR_SIZE_NS;
         }
     }
     if (app.terminal_mouse_captured_pane) |pid| {

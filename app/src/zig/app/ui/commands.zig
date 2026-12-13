@@ -2,6 +2,7 @@ const std = @import("std");
 const platform = @import("../../windows/platform.zig");
 const doc_mod = @import("../../editor/document.zig");
 const commands = @import("../../workspace/commands.zig");
+const pane_tree = @import("../../workspace/pane_tree.zig");
 const lsp_mod = @import("../lsp.zig");
 const workspace_trust = @import("../workspace_trust.zig");
 const app_mod = @import("../state.zig");
@@ -65,15 +66,11 @@ pub fn executeCommand(app: *App, cmd: CommandId) void {
         .select_default_terminal_profile => ui_menus.openShellMenu(app, true),
         .split_editor_right => {
             const did = if (doc_opt) |d| d.id else null;
-            _ = app.panes.splitPane(app.gpa, app.panes.focused_pane_id, .horizontal, 0.5, .editor, did, null) catch {};
-            lifecycle_startup.scheduleSession(app);
-            ui_layout.layoutWorkspace(app);
+            splitEditorPane(app, .horizontal, did);
         },
         .split_editor_down => {
             const did = if (doc_opt) |d| d.id else null;
-            _ = app.panes.splitPane(app.gpa, app.panes.focused_pane_id, .vertical, 0.5, .editor, did, null) catch {};
-            lifecycle_startup.scheduleSession(app);
-            ui_layout.layoutWorkspace(app);
+            splitEditorPane(app, .vertical, did);
         },
         .toggle_zoom_pane => {
             if (app.panes.zoomed_pane_id != null) {
@@ -262,6 +259,19 @@ pub fn executeCommand(app: *App, cmd: CommandId) void {
         },
     }
     platform.c.sweep_window_invalidate();
+}
+
+pub fn splitEditorPane(app: *App, axis: pane_tree.SplitAxis, doc_id: ?u32) void {
+    const wr = ui_layout.workspaceRect(app);
+    const gap = app.settings.metrics().pane_gap;
+    const bounds = app.panes.unzoomedLeafBounds(wr, gap, app.panes.focused_pane_id) orelse return;
+    const ratio = pane_tree.fitSplitRatio(bounds, axis, 0.5, gap) orelse {
+        ui_layout.showToast(app, platform.c.SWEEP_NOTICE_INFO, "Not enough space", "Resize the window or close a pane before splitting.");
+        return;
+    };
+    _ = app.panes.splitPane(app.gpa, app.panes.focused_pane_id, axis, ratio, .editor, doc_id, null) catch return;
+    lifecycle_startup.scheduleSession(app);
+    ui_layout.layoutWorkspace(app);
 }
 
 pub fn queueWorkspaceTrustPrompt(app: *App) void {
