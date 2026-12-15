@@ -575,6 +575,18 @@ bool createDialogControls() {
 
         // Creation order is tab order, so build editor-page rows top to bottom.
         for (int row = 0; row <= settingsEditorLastRow; ++row) {
+            if (row == settingsWordWrapRow) {
+                HWND wrapCb = makeCombo(idSetWordWrap);
+                complete = complete && wrapCb;
+                if (wrapCb) {
+                    const wchar_t* modes[] = { L"Off", L"Viewport", L"Print Width", L"Bounded" };
+                    for (const wchar_t* mode : modes) {
+                        if (SendMessageW(wrapCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(mode)) < 0) complete = false;
+                    }
+                    const uint32_t mode = state.settings.word_wrap;
+                    SendMessageW(wrapCb, CB_SETCURSEL, mode < ARRAYSIZE(modes) ? mode : 1, 0);
+                }
+            }
             for (const auto& setting : numericSettings) {
                 if (setting.page == 0 && setting.row == row) complete = complete && makeNumericSetting(setting);
             }
@@ -645,7 +657,7 @@ void refreshDialogControlMetrics() {
         if (id == idList) {
             clampListScroll(ctrl);
             InvalidateRect(ctrl, nullptr, FALSE);
-        } else if (id == idSetTheme || id == idSetFontFamily || id == idShellDefault) {
+        } else if (id == idSetTheme || id == idSetFontFamily || id == idSetWordWrap || id == idShellDefault) {
             SendMessageW(ctrl, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), px(24));
             SendMessageW(ctrl, CB_SETITEMHEIGHT, 0, px(28));
         }
@@ -654,8 +666,7 @@ void refreshDialogControlMetrics() {
 
 void refreshDialogThemes() {
     if (!state.window) return;
-    const int ids[] = { idSetTheme, idSetFontFamily, idShellDefault };
-    for (const int id : ids) {
+    for (const int id : settingsComboIds) {
         if (HWND ctrl = GetDlgItem(state.window, id)) setDarkScrollTheme(ctrl);
     }
 }
@@ -668,6 +679,7 @@ void refreshSettingsVisibility() {
     };
     show(idSetTheme, p == 0);
     show(idSetFontFamily, p == 0);
+    show(idSetWordWrap, p == 0);
     for (const auto& setting : numericSettings) {
         show(setting.edit, p == setting.page);
         show(setting.up, p == setting.page);
@@ -742,6 +754,7 @@ void layoutDialogControls() {
         const int comboW = px(176);
         place(idSetTheme, right - comboW, settingsRowTop(0) + px(6), comboW, px(120));
         place(idSetFontFamily, right - comboW, settingsRowTop(1) + px(6), comboW, px(172));
+        place(idSetWordWrap, right - comboW, settingsRowTop(settingsWordWrapRow) + px(6), comboW, px(148));
         for (const auto& setting : numericSettings) {
             const RECT frame = numericFrame(setting, w);
             place(setting.edit, frame.right - px(65), frame.top + px(6), px(36), px(20));

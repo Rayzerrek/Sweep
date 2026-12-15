@@ -35,6 +35,7 @@ pub fn makeUserSettingsStruct(app: *const App) platform.UserSettings {
     us.insert_spaces = app.settings.insert_spaces;
     us.print_width = app.settings.print_width;
     us.show_print_width_guide = app.settings.show_print_width_guide;
+    us.word_wrap = @backingInt(app.settings.word_wrap);
     us.show_line_numbers = app.settings.show_line_numbers;
     us.highlight_active_line = app.settings.highlight_active_line;
     us.cursor_blink = app.settings.cursor_blink;
@@ -342,6 +343,12 @@ pub fn onDialogEvent(
             app.settings.insert_spaces = us.insert_spaces;
             app.settings.print_width = @intCast(std.math.clamp(us.print_width, settings_mod.min_print_width, settings_mod.max_print_width));
             app.settings.show_print_width_guide = us.show_print_width_guide;
+            const new_wrap = std.enums.fromInt(settings_mod.WordWrap, us.word_wrap) orelse app.settings.word_wrap;
+            if (new_wrap != app.settings.word_wrap) {
+                app.settings.word_wrap = new_wrap;
+                if (new_wrap != .off) app.word_wrap_on_mode = new_wrap;
+                ui_layout.forgetPreferredColumns(app);
+            }
             app.settings.show_line_numbers = us.show_line_numbers;
             app.settings.highlight_active_line = us.highlight_active_line;
             app.settings.cursor_blink = us.cursor_blink;

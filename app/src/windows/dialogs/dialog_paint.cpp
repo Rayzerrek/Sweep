@@ -222,6 +222,7 @@ void paintDialogBackground(HDC dc, RECT client) {
             { L"Insert Spaces", L"Insert spaces when pressing Tab" },
             { L"Print Width", L"Preferred maximum line length in columns (40 - 240)" },
             { L"Print Width Guide", L"Show a vertical guide at the print width column" },
+            { L"Word Wrap", L"Wrap at the window, the print width, or whichever is narrower" },
             { L"Line Numbers", L"Show line numbers beside the code" },
             { L"Active Line Highlight", L"Highlight the line that contains the cursor" },
             { L"Cursor Blink", L"Blink the cursor in the active pane" },

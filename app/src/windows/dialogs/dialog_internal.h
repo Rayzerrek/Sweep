@@ -37,6 +37,8 @@ constexpr int idSetCursorBlink = 146;
 constexpr int idSetTransparentBg = 147;
 constexpr int idSetPrintWidth = 148;
 constexpr int idSetPrintGuide = 149;
+constexpr int idSetWordWrap = 150;
+constexpr int settingsWordWrapRow = 7;
 
 struct SettingsCheckBox {
     int id;
@@ -48,10 +50,10 @@ struct SettingsCheckBox {
 constexpr SettingsCheckBox settingsCheckBoxes[] = {
     { idSetInsertSpaces, 4, L"Insert Spaces", &SweepUserSettings::insert_spaces },
     { idSetPrintGuide, 6, L"Print Width Guide", &SweepUserSettings::show_print_width_guide },
-    { idSetLineNumbers, 7, L"Line Numbers", &SweepUserSettings::show_line_numbers },
-    { idSetActiveLine, 8, L"Active Line Highlight", &SweepUserSettings::highlight_active_line },
-    { idSetCursorBlink, 9, L"Cursor Blink", &SweepUserSettings::cursor_blink },
-    { idSetTransparentBg, 10, L"Mica Backdrop", &SweepUserSettings::transparent_background },
+    { idSetLineNumbers, 8, L"Line Numbers", &SweepUserSettings::show_line_numbers },
+    { idSetActiveLine, 9, L"Active Line Highlight", &SweepUserSettings::highlight_active_line },
+    { idSetCursorBlink, 10, L"Cursor Blink", &SweepUserSettings::cursor_blink },
+    { idSetTransparentBg, 11, L"Mica Backdrop", &SweepUserSettings::transparent_background },
 };
 
 constexpr int idSetTermFontSize = 151;
@@ -70,6 +72,9 @@ constexpr int idShellDefault = 169;
 constexpr int idShellForm = 170;
 constexpr int idShellEmpty = 171;
 constexpr int idShellOptionFirst = 172;
+
+// Every owner-drawn combo box in the Settings dialog.
+constexpr int settingsComboIds[] = { idSetTheme, idSetFontFamily, idSetWordWrap, idShellDefault };
 
 struct ShellOption {
     wchar_t label[256] = {};
@@ -176,6 +181,7 @@ struct DialogState {
     int settingsPage = 0; // 0=Editor, 1=Terminal
     int themeSelectionOnOpen = -1;
     int fontSelectionOnOpen = -1;
+    int wordWrapSelectionOnOpen = -1;
     int shellSelectionOnOpen = -1;
     ShellOption shells[SWEEP_SETTINGS_SHELL_COUNT] = {};
     size_t shellCount = 0;

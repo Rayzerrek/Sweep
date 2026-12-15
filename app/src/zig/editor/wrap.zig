@@ -37,6 +37,12 @@ pub const View = struct {
         return self.table.lineCount() + if (self.cache) |cache| cache.breaks.items.len else @as(usize, 0);
     }
 
+    /// Column limit every wrapped row fits within, continuation indent included; null when unwrapped.
+    pub fn wrapColumns(self: View) ?usize {
+        const cache = self.cache orelse return null;
+        return cache.key.?.cols;
+    }
+
     pub fn rowAt(self: View, index_in: usize) Row {
         const index = @min(index_in, self.count() - 1);
         if (self.cache) |cache| {

@@ -105,6 +105,7 @@ pub fn run(app: *App, smoke_test: bool) !i32 {
         break :blk config_mod.Config{};
     };
     app.settings = cfg.editor;
+    if (app.settings.word_wrap != .off) app.word_wrap_on_mode = app.settings.word_wrap;
     // The last choice made in the app overrides the Lua startup default.
     if (!smoke_test) {
         switch (platform.c.sweep_theme_preference()) {

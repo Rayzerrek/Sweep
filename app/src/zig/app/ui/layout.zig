@@ -190,12 +190,34 @@ pub fn editorViewportRect(app: *const App, pane: *const PaneSlot) Rect {
     };
 }
 
+/// Wrap changes move row boundaries, so columns remembered for Up/Down no longer apply.
+pub fn forgetPreferredColumns(app: *App) void {
+    for (app.docs.items) |d| {
+        for (d.cursors.items.items) |*sel| sel.preferred_col = null;
+    }
+}
+
 fn wrapColumns(app: *const App, doc: *const Document, viewport_w: f32) ?u16 {
-    if (!app.settings.word_wrap or !wrap.supports(&doc.table)) return null;
+    if (app.settings.word_wrap == .off or !wrap.supports(&doc.table)) return null;
     const available = viewport_w - gutterWidth(app, doc) - app.settings.metrics().code_padding_left - 16;
-    const cols: u16 = @intFromFloat(std.math.clamp(@floor(available / app.ed_cell_w), 3, 4096));
+    const fit: u16 = @intFromFloat(std.math.clamp(@floor(available / app.ed_cell_w), 3, 4096));
     // Fit within the moving pane without spending a cold reflow on every frame.
-    return if (app.sidebar_anim_active and cols > 8) cols - cols % 8 else cols;
+    const viewport_cols = if (app.sidebar_anim_active and fit > 8) fit - fit % 8 else fit;
+    return std.math.clamp(app.settings.word_wrap.column(doc.print_width, viewport_cols) orelse return null, 3, 4096);
+}
+
+/// Horizontal content extent. Wrapped rows can still overflow the pane when
+/// `wordWrapColumn` wraps at a print width wider than the viewport.
+fn editorHContentLen(app: *const App, doc: *const Document, rows: wrap.View, viewport_w: f32) f32 {
+    const m = app.settings.metrics();
+    // Same right margin wrapColumns reserves, so viewport-width wrapping never overflows.
+    if (rows.wrapColumns()) |cols| return gutterWidth(app, doc) + m.code_padding_left + @as(f32, @floatFromInt(cols)) * app.ed_cell_w + 16.0;
+    if (doc.max_line_w <= 0.0) return viewport_w;
+    return gutterWidth(app, doc) + m.code_padding_left + doc.max_line_w + 24.0;
+}
+
+fn maxScrollX(app: *const App, doc: *const Document, rows: wrap.View, viewport_w: f32) f32 {
+    return @max(editorHContentLen(app, doc, rows, viewport_w) - viewport_w, 0.0);
 }
 
 const ScrollAnchor = struct {
@@ -228,7 +250,7 @@ pub fn editorView(app: *const App, doc: *Document, viewport: Rect) editor_view.E
         .code_x = viewport.x + gutterWidth(app, doc) + app.settings.metrics().code_padding_left,
         .cell_w = app.ed_cell_w,
         .cell_h = app.ed_cell_h,
-        .scroll_x = if (rows.cache != null) 0 else doc.scroll_x,
+        .scroll_x = if (rows.cache != null) std.math.clamp(doc.scroll_x, 0.0, maxScrollX(app, doc, rows, viewport.width)) else doc.scroll_x,
         .scroll_y = std.math.clamp(y, 0.0, maxScrollY(app, rows.count(), viewport.height)),
         .tab_size = doc.tab_size,
     };
@@ -247,6 +269,12 @@ pub fn syncEditorScroll(app: *const App, doc: *Document, viewport: Rect) void {
     doc.scroll_y = @min(current.resolve(rows, app.ed_cell_h), max_y);
     doc.target_scroll_y = @min(target.resolve(rows, app.ed_cell_h), max_y);
     doc.wrap_scroll_columns = cols;
+    if (rows.cache != null) {
+        // A narrower wrap column can leave a stale sideways offset from unwrapped mode.
+        const max_x = maxScrollX(app, doc, rows, viewport.width);
+        doc.scroll_x = @min(doc.scroll_x, max_x);
+        doc.target_scroll_x = @min(doc.target_scroll_x, max_x);
+    }
 }
 
 pub fn maxScrollY(app: *const App, row_count: usize, viewport_h: f32) f32 {
@@ -255,14 +283,8 @@ pub fn maxScrollY(app: *const App, row_count: usize, viewport_h: f32) f32 {
     return @max(content - app.ed_cell_h * 2.0, content - @max(0, viewport_h - 8), 0.0);
 }
 
-fn editorHContentLen(app: *const App, doc: *const Document, viewport_w: f32) f32 {
-    if (doc.max_line_w <= 0.0) return viewport_w;
-    const m = app.settings.metrics();
-    return gutterWidth(app, doc) + m.code_padding_left + doc.max_line_w + 24.0;
-}
-
 pub fn editorVMetricsForView(app: *const App, doc: *const Document, view: editor_view.EditorView, hover_t: f32) scrollbar_mod.Metrics {
-    const has_h = view.rows.cache == null and editorHContentLen(app, doc, view.viewport.width) > view.viewport.width + 1.0;
+    const has_h = editorHContentLen(app, doc, view.rows, view.viewport.width) > view.viewport.width + 1.0;
     return scrollbar_mod.computeVertical(view.viewport, maxScrollY(app, view.rows.count(), view.viewport.height) + view.viewport.height, view.scroll_y, hover_t, has_h);
 }
 
@@ -273,7 +295,7 @@ pub fn editorVMetrics(app: *const App, leaf: *const PaneSlot, doc: *Document, ho
 
 pub fn editorHMetricsForView(app: *const App, doc: *const Document, view: editor_view.EditorView, hover_t: f32) scrollbar_mod.Metrics {
     const has_v = maxScrollY(app, view.rows.count(), view.viewport.height) > 1.0;
-    const content = if (view.rows.cache != null) view.viewport.width else editorHContentLen(app, doc, view.viewport.width);
+    const content = editorHContentLen(app, doc, view.rows, view.viewport.width);
     return scrollbar_mod.computeHorizontal(view.viewport, content, view.scroll_x, hover_t, has_v);
 }
 
@@ -515,16 +537,21 @@ pub fn ensureCaretVisible(app: *App, doc: *Document, pane: *const PaneSlot) void
         doc.scroll_y = doc.target_scroll_y;
     }
 
-    if (view.rows.cache != null) return;
     const view_w = @max(vp.width - gutterWidth(app, doc) - m.code_padding_left - 16.0, app.ed_cell_w * 4.0);
-    const vis_col = view.columnAt(row, head, app.gpa, &app.line_buf);
+    const vis_col = row.indent() + view.columnAt(row, head, app.gpa, &app.line_buf);
     const caret_x = @as(f32, @floatFromInt(vis_col)) * app.ed_cell_w;
+    // Wrapped rows only scroll sideways when the wrap column is wider than the pane.
+    const max_x = if (view.rows.cache != null) maxScrollX(app, doc, view.rows, vp.width) else std.math.inf(f32);
     if (caret_x < doc.scroll_x) {
         doc.scroll_x = caret_x;
         doc.target_scroll_x = caret_x;
     } else if (caret_x + app.ed_cell_w * 2.0 > doc.scroll_x + view_w) {
-        doc.scroll_x = caret_x + app.ed_cell_w * 2.0 - view_w;
+        doc.scroll_x = @min(caret_x + app.ed_cell_w * 2.0 - view_w, max_x);
         doc.target_scroll_x = doc.scroll_x;
+    }
+    if (doc.target_scroll_x > max_x) {
+        doc.scroll_x = max_x;
+        doc.target_scroll_x = max_x;
     }
 }
 

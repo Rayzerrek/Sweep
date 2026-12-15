@@ -282,6 +282,8 @@ pub const App = struct {
     completion_opened_ms: f64 = 0,
     completion_was_open: bool = false,
     tab_size_overridden: bool = false,
+    /// Mode Alt+Z restores after turning wrapping off, like VS Code's toggle.
+    word_wrap_on_mode: settings_mod.WordWrap = .on,
 
     // Scratch buffers reused across frames (zero per-frame heap churn for normal lines).
     line_buf: std.ArrayList(u8) = .empty,

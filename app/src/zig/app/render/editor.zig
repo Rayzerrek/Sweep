@@ -175,10 +175,9 @@ pub fn render(
     const h_hover = app.scrollbars.hoverFor(h_t);
     const vm = ui_layout.editorVMetricsForView(app, doc, view, v_hover);
     scrollbar_mod.render(vm, .vertical, cp, v_hover, app.scrollbars.isDragging(v_t), app.scrollbars.activity_t);
-    if (view.rows.cache == null) {
-        const hm = ui_layout.editorHMetricsForView(app, doc, view, h_hover);
-        scrollbar_mod.render(hm, .horizontal, cp, h_hover, app.scrollbars.isDragging(h_t), app.scrollbars.activity_t);
-    }
+    // Wrapped text can still be wider than the pane when wrapping at the print width.
+    const hm = ui_layout.editorHMetricsForView(app, doc, view, h_hover);
+    scrollbar_mod.render(hm, .horizontal, cp, h_hover, app.scrollbars.isDragging(h_t), app.scrollbars.activity_t);
 }
 
 const TokenSpan = struct { start: usize, end: usize, bytes: []const u8 };

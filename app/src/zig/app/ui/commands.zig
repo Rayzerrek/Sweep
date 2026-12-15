@@ -91,10 +91,13 @@ pub fn executeCommand(app: *App, cmd: CommandId) void {
         .focus_next_region => cycleRegionFocus(app, false),
         .toggle_line_numbers => app.settings.show_line_numbers = !app.settings.show_line_numbers,
         .toggle_word_wrap => {
-            app.settings.word_wrap = !app.settings.word_wrap;
-            for (app.docs.items) |d| {
-                for (d.cursors.items.items) |*sel| sel.preferred_col = null;
+            if (app.settings.word_wrap == .off) {
+                app.settings.word_wrap = app.word_wrap_on_mode;
+            } else {
+                app.word_wrap_on_mode = app.settings.word_wrap;
+                app.settings.word_wrap = .off;
             }
+            ui_layout.forgetPreferredColumns(app);
             if (doc_opt) |d| {
                 if (app.panes.focusedLeaf()) |leaf| ui_layout.ensureCaretVisible(app, d, leaf);
             }
