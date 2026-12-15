@@ -183,7 +183,7 @@ fn hitSidebarAction(app: *const App, x: f32, y: f32) ?SidebarActionHit {
     const allow_row_actions = (app.hovered_sidebar_row == vis_i) or
         (if (app.pressed_sidebar_btn) |p| p.node_idx == node_idx else false);
     if (!allow_row_actions) return null;
-    const full_w = @max(m.sidebar_width, 140.0);
+    const full_w = @max(app.settings.sidebar_width, 140.0);
     const kind = rowActionAt(x, sb_w, full_w, node.is_dir) orelse return null;
     return .{ .kind = kind, .node_idx = node_idx };
 }
@@ -953,7 +953,7 @@ fn updateChromeHover(app: *App, x: f32, y: f32, sb_w: f32) scrollbar_mod.Target 
             if (vis_i < app.tree.visible_indices.items.len) {
                 new_sb_row = vis_i;
                 const node = app.tree.nodes.items[app.tree.visible_indices.items[vis_i]];
-                new_sb_action = rowActionAt(x, sb_w, @max(m.sidebar_width, 140.0), node.is_dir);
+                new_sb_action = rowActionAt(x, sb_w, @max(app.settings.sidebar_width, 140.0), node.is_dir);
             }
         }
     }

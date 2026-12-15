@@ -36,7 +36,7 @@ pub fn render(app: *App) void {
     renderTitlebar(app, cp, m);
 
     if (ui_layout.effectiveSidebarWidth(app) > 0.5) {
-        render_sidebar.render(app, cp, sp, m);
+        render_sidebar.render(app, cp, sp);
     }
 
     app.render_leaves.clearRetainingCapacity();

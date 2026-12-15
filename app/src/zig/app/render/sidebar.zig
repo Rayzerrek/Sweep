@@ -1,7 +1,6 @@
 const std = @import("std");
 const platform = @import("../../windows/platform.zig");
 const theme = @import("../../workspace/theme.zig");
-const settings_mod = @import("../../workspace/settings.zig");
 const motion = @import("../motion.zig");
 const scrollbar_mod = @import("../scrollbar.zig");
 const app_mod = @import("../state.zig");
@@ -59,10 +58,17 @@ pub fn rowActionX(slide_x: f32, full_w: f32, kind: app_mod.SidebarActionKind) f3
     };
 }
 
-pub fn render(app: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette, m: settings_mod.UiMetrics) void {
+/// Content fades out before the panel finishes closing and fades in once there is room
+/// to read it, so the clipped edge never shows half-cut labels at full strength.
+pub fn contentOpacity(open_t: f32) f32 {
+    return motion.easeOut((std.math.clamp(open_t, 0.0, 1.0) - 0.12) / 0.88);
+}
+
+pub fn render(app: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette) void {
     const sr = ui_layout.sidebarRect(app);
     if (sr.width <= 0.5) return;
-    const full_w = @max(m.sidebar_width, 140.0);
+    // The configured width, not metrics(): metrics() is already 0 while the close animation runs.
+    const full_w = @max(app.settings.sidebar_width, 140.0);
     const slide_x = sr.width - full_w;
 
     const has_backdrop = platform.c.sweep_window_has_backdrop();
@@ -77,6 +83,8 @@ pub fn render(app: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette, m: se
 
     platform.pushClip(sr.x, sr.y, sr.width - 1, sr.height);
     defer platform.popClip();
+    platform.c.sweep_set_draw_opacity(contentOpacity(sr.width / full_w));
+    defer platform.c.sweep_set_draw_opacity(1.0);
 
     if (app.tree.root_path == null) {
         const btn_x = slide_x + 14.0;

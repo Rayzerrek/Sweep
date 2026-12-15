@@ -35,19 +35,23 @@ constexpr int idSetLineNumbers = 144;
 constexpr int idSetActiveLine = 145;
 constexpr int idSetCursorBlink = 146;
 constexpr int idSetTransparentBg = 147;
+constexpr int idSetPrintWidth = 148;
+constexpr int idSetPrintGuide = 149;
 
 struct SettingsCheckBox {
     int id;
+    int row;
     const wchar_t* label;
     bool SweepUserSettings::* value;
 };
 
 constexpr SettingsCheckBox settingsCheckBoxes[] = {
-    { idSetInsertSpaces, L"Insert Spaces", &SweepUserSettings::insert_spaces },
-    { idSetLineNumbers, L"Line Numbers", &SweepUserSettings::show_line_numbers },
-    { idSetActiveLine, L"Active Line Highlight", &SweepUserSettings::highlight_active_line },
-    { idSetCursorBlink, L"Cursor Blink", &SweepUserSettings::cursor_blink },
-    { idSetTransparentBg, L"Mica Backdrop", &SweepUserSettings::transparent_background },
+    { idSetInsertSpaces, 4, L"Insert Spaces", &SweepUserSettings::insert_spaces },
+    { idSetPrintGuide, 6, L"Print Width Guide", &SweepUserSettings::show_print_width_guide },
+    { idSetLineNumbers, 7, L"Line Numbers", &SweepUserSettings::show_line_numbers },
+    { idSetActiveLine, 8, L"Active Line Highlight", &SweepUserSettings::highlight_active_line },
+    { idSetCursorBlink, 9, L"Cursor Blink", &SweepUserSettings::cursor_blink },
+    { idSetTransparentBg, 10, L"Mica Backdrop", &SweepUserSettings::transparent_background },
 };
 
 constexpr int idSetTermFontSize = 151;
@@ -83,8 +87,29 @@ struct NumericSetting {
 constexpr NumericSetting numericSettings[] = {
     { idSetEdFontSize, 163, 164, 0, 2, &SweepUserSettings::editor_font_size, 9, 32, L"editor font size", L"Aa" },
     { idSetTabSize, 165, 166, 0, 3, &SweepUserSettings::tab_size, 2, 8, L"tab size", L"\x2192" },
+    { idSetPrintWidth, 190, 191, 0, 5, &SweepUserSettings::print_width, 40, 240, L"print width", L"\x2502" },
     { idSetTermFontSize, 167, 168, 1, 0, &SweepUserSettings::terminal_font_size, 9, 32, L"terminal font size", L"Aa" },
 };
+
+inline int numericDigits(const NumericSetting& setting) {
+    return setting.maximum >= 100 ? 3 : 2;
+}
+
+constexpr int settingsEditorLastRow = [] {
+    int last = 0;
+    for (const auto& check : settingsCheckBoxes) last = check.row > last ? check.row : last;
+    for (const auto& setting : numericSettings) {
+        if (setting.page == 0) last = setting.row > last ? setting.row : last;
+    }
+    return last;
+}();
+
+inline bool isSettingsCheckBox(int id) {
+    for (const auto& check : settingsCheckBoxes) {
+        if (id == check.id) return true;
+    }
+    return false;
+}
 
 inline const NumericSetting* numericSetting(int id) {
     for (const auto& setting : numericSettings) {

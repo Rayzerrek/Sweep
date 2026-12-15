@@ -372,7 +372,9 @@ fn onTick(ctx: ?*anyopaque) callconv(.c) void {
             app.sidebar_anim_active = false;
             ui_layout.layoutWorkspaceImpl(app, true);
         } else {
-            const moving = app.sidebar_spring.step(target, 0.16, dt_s, 0.35);
+            // Closing is quicker than opening: the user is dismissing it, not waiting to read it.
+            const response: f32 = if (app.settings.show_sidebar) 0.2 else 0.15;
+            const moving = app.sidebar_spring.step(target, response, dt_s, 0.35);
             app.sidebar_anim_width = @max(app.sidebar_spring.pos, 0.0);
             if (!moving) {
                 app.sidebar_anim_width = target;

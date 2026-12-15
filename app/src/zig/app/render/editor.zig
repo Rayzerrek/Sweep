@@ -60,6 +60,9 @@ pub fn render(
     const tracks_state = highlight and doc.language.tracksLineState();
     if (tracks_state) doc.ensureSyntaxStateBefore(app.gpa, view.rows.rowAt(first_row).line) catch {};
 
+    const guide = printGuide(app, doc, view, vp);
+    if (guide) |g| drawPrintGuide(g, vp.y, vp.height, sp);
+
     var num_buf: [16]u8 = undefined;
     var max_vis_cols: usize = 0;
     var diags = app.lsp.diagnosticsFor(doc);
@@ -84,6 +87,8 @@ pub fn render(
         const gutter_color = if (active) sp.gutter_active_fg else sp.gutter_fg;
         if (app.settings.highlight_active_line and active) {
             platform.drawRect(b.x, ly, b.width, view.cell_h, sp.active_line_bg, 255);
+            // The opaque active-line fill hides the guide drawn under the whole viewport.
+            if (guide) |g| drawPrintGuide(g, ly, view.cell_h, sp);
         }
         if (row.continuation) {
             // Deliberately leave the line-number column empty on continuation rows.
@@ -177,6 +182,23 @@ pub fn render(
 }
 
 const TokenSpan = struct { start: usize, end: usize, bytes: []const u8 };
+
+const PrintGuide = struct { x: f32, right: f32 };
+
+fn printGuide(app: *const App, doc: *const Document, view: editor_view.EditorView, vp: pane_tree.Rect) ?PrintGuide {
+    if (!app.settings.show_print_width_guide) return null;
+    const width = doc.print_width orelse return null;
+    const x = @round(view.code_x + @as(f32, @floatFromInt(width)) * view.cell_w - view.scroll_x);
+    const right = vp.x + vp.width;
+    if (x < view.code_x or x >= right) return null;
+    return .{ .x = x, .right = right };
+}
+
+// Alpha blending keeps the guide readable over both the pane and active-line fills.
+fn drawPrintGuide(g: PrintGuide, y: f32, h: f32, sp: theme.SyntaxPalette) void {
+    platform.drawRect(g.x, y, g.right - g.x, h, sp.plain, 6);
+    platform.drawRect(g.x, y, 1, h, sp.gutter_fg, 110);
+}
 
 fn tokenize(app: *App, doc: *Document, line: usize, tracks_state: bool, wrapped: bool) ?TokenSpan {
     if (tracks_state and doc.syntax_cache.dirty_from < line) return null;

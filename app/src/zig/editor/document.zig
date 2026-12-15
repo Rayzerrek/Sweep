@@ -75,6 +75,34 @@ test "EditorConfig LF Enter preserves a bare CR through save normalization" {
     }
 }
 
+test "EditorConfig trims trailing whitespace on save and keeps bare CR bytes literal" {
+    const gpa = std.testing.allocator;
+    const source = "a  \r\nb\t\nc\r \n  \nlast  ";
+    var doc = try Document.initFromFileBytes(gpa, 1, "text.txt", source);
+    defer doc.deinit(gpa);
+    doc.editorconfig = editorconfig_mod.forFile("[*]\ntrim_trailing_whitespace = true\n", "text.txt");
+    const trimmed = (try doc.normalizedSaveBytes(gpa, source)).?;
+    defer gpa.free(trimmed);
+    try std.testing.expectEqualStrings("a\r\nb\nc\r \n\nlast", trimmed);
+    try std.testing.expectEqual(null, try doc.normalizedSaveBytes(gpa, trimmed));
+
+    doc.editorconfig = editorconfig_mod.forFile("[*]\ntrim_trailing_whitespace = true\nend_of_line = lf\ninsert_final_newline = true\n", "text.txt");
+    const normalized = (try doc.normalizedSaveBytes(gpa, source)).?;
+    defer gpa.free(normalized);
+    try std.testing.expectEqualStrings("a\nb\nc\r \n\nlast\n", normalized);
+    try std.testing.expectEqual(null, try doc.normalizedSaveBytes(gpa, normalized));
+
+    doc.editorconfig = editorconfig_mod.forFile("[*]\ntrim_trailing_whitespace = true\n", "text.txt");
+    const eof_only = (try doc.normalizedSaveBytes(gpa, "a\nb  ")).?;
+    defer gpa.free(eof_only);
+    try std.testing.expectEqualStrings("a\nb", eof_only);
+
+    doc.editorconfig = editorconfig_mod.forFile("[*]\nend_of_line = crlf\n", "text.txt");
+    const crlf = (try doc.normalizedSaveBytes(gpa, "a\r\nb\nc\n")).?;
+    defer gpa.free(crlf);
+    try std.testing.expectEqualStrings("a\r\nb\r\nc\r\n", crlf);
+}
+
 pub const PieceTable = pt.PieceTable;
 pub const LineEnding = pt.LineEnding;
 pub const Selection = cursor.Selection;
@@ -118,6 +146,8 @@ pub const Document = struct {
     max_line_w: f32,
     tab_size: u8,
     insert_spaces: bool,
+    /// Column of the print-width guide; null when `.editorconfig` sets `max_line_length = off`.
+    print_width: ?u16 = 80,
     editorconfig: editorconfig_mod.Options = .{},
     auto_closing_brackets: bool,
     auto_indent: bool,
@@ -269,40 +299,78 @@ pub const Document = struct {
     pub fn normalizedSaveBytes(self: *const Document, gpa: std.mem.Allocator, bytes: []const u8) !?[]u8 {
         if (self.usesLargeFileMode() or bytes.len == 0 or std.mem.eql(u8, bytes, "\xef\xbb\xbf")) return null;
         const target = self.editorconfig.lineEnding();
+        const trim = self.editorconfig.trimTrailingWhitespace();
+        const add_final = self.editorconfig.addFinalNewline();
+        if (target == null and !trim and !add_final) return null;
         const eol = self.lineEnding().bytes();
-        // Don't turn a trailing bare CR into a CRLF that a later save would remove.
-        const last = bytes[bytes.len - 1];
-        const append_eol = self.editorconfig.addFinalNewline() and last != '\n' and !(last == '\r' and eol.len == 1);
-        var changed = append_eol;
-        var out_len = bytes.len + if (append_eol) eol.len else 0;
-        if (target != null) {
-            var start: usize = 0;
-            while (std.mem.findScalarPos(u8, bytes, start, '\n')) |end| : (start = end + 1) {
-                const old_len: usize = if (end > 0 and bytes[end - 1] == '\r') 2 else 1;
-                const new_len = saveEnding(bytes, end, eol).len;
-                if (old_len != new_len) changed = true;
-                out_len = out_len - old_len + new_len;
-            }
-        }
-        if (!changed) return null;
-        const out = try gpa.alloc(u8, out_len);
-        var writer: std.Io.Writer = .fixed(out);
+        var out: LazyCopy = .{ .src = bytes, .eol = eol };
+        errdefer out.deinit(gpa);
         var start: usize = 0;
-        if (target != null) {
-            while (std.mem.findScalarPos(u8, bytes, start, '\n')) |end| : (start = end + 1) {
-                const content_end = if (end > start and bytes[end - 1] == '\r') end - 1 else end;
-                writer.writeAll(bytes[start..content_end]) catch unreachable;
-                writer.writeAll(saveEnding(bytes, end, eol)) catch unreachable;
-            }
+        while (std.mem.findScalarPos(u8, bytes, start, '\n')) |end| : (start = end + 1) {
+            const content_end = if (end > start and bytes[end - 1] == '\r') end - 1 else end;
+            const content = trimLine(bytes[start..content_end], trim);
+            try out.append(gpa, content);
+            try out.append(gpa, if (target == null) bytes[content_end .. end + 1] else saveEnding(content, eol));
         }
-        writer.writeAll(bytes[start..]) catch unreachable;
-        if (append_eol) writer.writeAll(eol) catch unreachable;
-        return out;
+        try out.append(gpa, trimLine(bytes[start..], trim));
+        // Don't turn a trailing bare CR into a CRLF that a later save would remove.
+        if (add_final) if (out.last()) |last| {
+            if (last != '\n' and !(last == '\r' and eol.len == 1)) try out.append(gpa, eol);
+        };
+        return out.finish(gpa);
     }
 
-    fn saveEnding(bytes: []const u8, end: usize, eol: []const u8) []const u8 {
+    /// Mirrors `src` without allocating until the output first diverges, so
+    /// saving an already-normalized file costs one scan and no copy.
+    const LazyCopy = struct {
+        src: []const u8,
+        eol: []const u8,
+        /// While `out` is null, the output equals `src[0..cursor]`.
+        cursor: usize = 0,
+        out: ?std.ArrayList(u8) = null,
+
+        fn append(self: *LazyCopy, gpa: std.mem.Allocator, piece: []const u8) !void {
+            if (self.out == null) {
+                const rest = self.src[self.cursor..];
+                if (piece.len <= rest.len and (piece.ptr == rest.ptr or std.mem.eql(u8, piece, rest[0..piece.len]))) {
+                    self.cursor += piece.len;
+                    return;
+                }
+                // Reserve CRLF growth up front so LF -> CRLF conversion doesn't reallocate per doubling.
+                const growth = if (self.eol.len == 2) std.mem.count(u8, rest, "\n") else 0;
+                var list = try std.ArrayList(u8).initCapacity(gpa, self.src.len + growth + self.eol.len);
+                list.appendSliceAssumeCapacity(self.src[0..self.cursor]);
+                self.out = list;
+            }
+            try self.out.?.appendSlice(gpa, piece);
+        }
+
+        fn last(self: *const LazyCopy) ?u8 {
+            if (self.out) |list| return if (list.items.len != 0) list.items[list.items.len - 1] else null;
+            return if (self.cursor != 0) self.src[self.cursor - 1] else null;
+        }
+
+        fn finish(self: *LazyCopy, gpa: std.mem.Allocator) !?[]u8 {
+            if (self.out) |*list| return try list.toOwnedSlice(gpa);
+            // Only trailing whitespace at EOF was dropped.
+            return if (self.cursor == self.src.len) null else try gpa.dupe(u8, self.src[0..self.cursor]);
+        }
+
+        fn deinit(self: *LazyCopy, gpa: std.mem.Allocator) void {
+            if (self.out) |*list| list.deinit(gpa);
+        }
+    };
+
+    fn trimLine(content: []const u8, trim: bool) []const u8 {
+        if (!trim) return content;
+        const trimmed = std.mem.trimEnd(u8, content, " \t");
+        // Exposing a bare CR before the newline would make it part of the line ending.
+        return if (trimmed.len != content.len and trimmed.len != 0 and trimmed[trimmed.len - 1] == '\r') content else trimmed;
+    }
+
+    fn saveEnding(content: []const u8, eol: []const u8) []const u8 {
         // Stripping this CR would turn the preceding literal CR into an EOL.
-        if (eol.len == 1 and end >= 2 and std.mem.eql(u8, bytes[end - 2 .. end], "\r\r")) return "\r\n";
+        if (eol.len == 1 and content.len != 0 and content[content.len - 1] == '\r') return "\r\n";
         return eol;
     }
 

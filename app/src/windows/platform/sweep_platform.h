@@ -51,6 +51,8 @@ typedef struct {
     uint32_t terminal_font_size;
     uint32_t tab_size;
     bool insert_spaces;
+    uint32_t print_width;
+    bool show_print_width_guide;
     bool show_line_numbers;
     bool highlight_active_line;
     bool cursor_blink;
@@ -231,6 +233,7 @@ float sweep_measure_text_ui(const uint8_t* utf8, size_t len, uint32_t style_flag
 void sweep_draw_text_code(float x, float y, float max_w, float h, const uint8_t* utf8, size_t len, uint32_t style_flags, uint32_t rgb, uint8_t alpha, bool use_terminal_font);
 void sweep_push_clip(float x, float y, float w, float h);
 void sweep_pop_clip(void);
+void sweep_set_draw_opacity(float opacity);
 
 // Native Win32 modals & COM file pickers
 int sweep_dialog_open(SweepDialogRequest request);

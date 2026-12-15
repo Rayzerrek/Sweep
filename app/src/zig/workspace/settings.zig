@@ -23,6 +23,9 @@ pub const UiMetrics = struct {
     }
 };
 
+pub const min_print_width = 40;
+pub const max_print_width = 240;
+
 pub const Settings = struct {
     theme: theme.Choice = .auto,
     transparent_background: bool = true,
@@ -34,6 +37,8 @@ pub const Settings = struct {
     terminal_font_size: u8 = 13,
     tab_size: u8 = 2,
     insert_spaces: bool = true,
+    print_width: u16 = 80,
+    show_print_width_guide: bool = true,
     format_on_save: bool = true,
     show_line_numbers: bool = true,
     word_wrap: bool = true,
@@ -71,6 +76,8 @@ test "settings defaults and metrics" {
     try std.testing.expectEqualStrings("Cascadia Code", s.fontFamilySlice());
     try std.testing.expectEqual(@as(u8, 14), s.editor_font_size);
     try std.testing.expectEqual(@as(u8, 2), s.tab_size);
+    try std.testing.expectEqual(@as(u16, 80), s.print_width);
+    try std.testing.expect(s.show_print_width_guide);
     try std.testing.expectEqual(@as(f32, 232), s.metrics().sidebar_width);
     s.show_sidebar = false;
     try std.testing.expectEqual(@as(f32, 0), s.metrics().sidebar_width);

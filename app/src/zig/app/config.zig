@@ -1,6 +1,7 @@
 const std = @import("std");
 const lua = @import("lua");
-const Settings = @import("../workspace/settings.zig").Settings;
+const settings_mod = @import("../workspace/settings.zig");
+const Settings = settings_mod.Settings;
 const custom_shell = @import("../terminal/custom_shell.zig");
 
 pub const lsp_search_paths_capacity = 4096;
@@ -198,10 +199,11 @@ fn readEditor(state: *State, editor: *Settings, tab_size_set: *bool) !void {
                 }
                 editor.setFontFamily(font);
             },
-            .editor_font_size => editor.editor_font_size = try readInteger(state, 9, 32),
-            .terminal_font_size => editor.terminal_font_size = try readInteger(state, 9, 32),
+            .editor_font_size => editor.editor_font_size = try readInteger(u8, state, 9, 32),
+            .terminal_font_size => editor.terminal_font_size = try readInteger(u8, state, 9, 32),
+            .print_width => editor.print_width = try readInteger(u16, state, settings_mod.min_print_width, settings_mod.max_print_width),
             .tab_size => {
-                editor.tab_size = try readInteger(state, 2, 8);
+                editor.tab_size = try readInteger(u8, state, 2, 8);
                 tab_size_set.* = true;
             },
             .sidebar_width => {
@@ -226,7 +228,7 @@ fn readBool(state: *State) !bool {
     return lua.lua_toboolean(state, -1) != 0;
 }
 
-fn readInteger(state: *State, min: u8, max: u8) !u8 {
+fn readInteger(comptime T: type, state: *State, min: T, max: T) !T {
     if (lua.lua_type(state, -1) != lua.LUA_TNUMBER) return error.InvalidConfigValue;
     var is_integer: c_int = undefined;
     const value = lua.lua_tointegerx(state, -1, &is_integer);
@@ -244,7 +246,7 @@ test "Lua overrides application settings and preserves omitted defaults" {
         \\    font_family = 'JetBrains Mono', editor_font_size = base_size + 1,
         \\    terminal_font_size = 12, tab_size = 4, sidebar_width = 240.5,
         \\    show_line_numbers = false, cursor_blink = false, word_wrap = false,
-        \\    format_on_save = false,
+        \\    format_on_save = false, print_width = 120, show_print_width_guide = false,
         \\  },
         \\  ignored = true, [1] = false,
         \\}
@@ -260,6 +262,8 @@ test "Lua overrides application settings and preserves omitted defaults" {
     try std.testing.expectEqual(@as(f32, 240.5), config.editor.sidebar_width);
     try std.testing.expect(!config.editor.show_line_numbers and !config.editor.cursor_blink and !config.editor.word_wrap);
     try std.testing.expect(!config.editor.format_on_save);
+    try std.testing.expectEqual(@as(u16, 120), config.editor.print_width);
+    try std.testing.expect(!config.editor.show_print_width_guide);
     try std.testing.expect(config.editor.insert_spaces and config.editor.highlight_active_line and config.editor.show_sidebar);
 }
 
@@ -299,6 +303,8 @@ test "Lua rejects malformed configuration and cannot access standard libraries" 
     try std.testing.expectError(error.InvalidConfigValue, evaluate("return { lsp = false }"));
     try std.testing.expectError(error.InvalidConfigValue, evaluate("return { editor = { tab_size = '2' } }"));
     try std.testing.expectError(error.InvalidConfigValue, evaluate("return { editor = { tab_size = 0 } }"));
+    try std.testing.expectError(error.InvalidConfigValue, evaluate("return { editor = { print_width = 39 } }"));
+    try std.testing.expectError(error.InvalidConfigValue, evaluate("return { editor = { print_width = 241 } }"));
     try std.testing.expectError(error.ConfigRuntimeError, evaluate("return io.open('other.lua')"));
     try std.testing.expectError(error.ConfigSyntaxError, evaluate("\x1bLua"));
 }

@@ -1413,27 +1413,45 @@ extern "C" void sweep_window_paste_clipboard(void) {
     }
 }
 
+// Multiplies every immediate draw so a whole region can fade without threading alpha through each call.
+static float gDrawOpacity = 1.0f;
+
+static uint8_t drawAlpha(uint8_t alpha) {
+    if (gDrawOpacity >= 1.0f) return alpha;
+    return static_cast<uint8_t>(static_cast<float>(alpha) * gDrawOpacity + 0.5f);
+}
+
+extern "C" void sweep_set_draw_opacity(float opacity) {
+    // Written so NaN maps to 0 instead of reaching the float-to-uint8 cast.
+    gDrawOpacity = opacity > 0.0f ? (opacity < 1.0f ? opacity : 1.0f) : 0.0f;
+}
+
 extern "C" void sweep_draw_rect(float x, float y, float w, float h, uint32_t rgb, uint8_t alpha) {
+    alpha = drawAlpha(alpha);
     if (auto* canvas = gRenderer.canvas()) return canvas->solid(x, y, x + w, y + h, rgb, alpha);
     gRenderer.ui.drawSolid(x, y, x + w, y + h, rgb, alpha);
 }
 
 extern "C" void sweep_draw_rounded_rect(float x, float y, float w, float h, float radius, float stroke, uint32_t rgb, uint8_t alpha) {
+    alpha = drawAlpha(alpha);
     if (auto* canvas = gRenderer.canvas()) return canvas->rounded(x, y, x + w, y + h, radius, stroke, rgb, alpha);
     gRenderer.ui.drawRounded(x, y, x + w, y + h, radius, stroke, rgb, alpha);
 }
 
 extern "C" void sweep_draw_rounded_gradient(float x, float y, float w, float h, float radius, uint32_t top_rgb, uint32_t bot_rgb, uint8_t alpha) {
+    alpha = drawAlpha(alpha);
     if (auto* canvas = gRenderer.canvas()) return canvas->gradient(x, y, x + w, y + h, radius, top_rgb, bot_rgb, alpha);
     gRenderer.ui.drawRoundedGradient(x, y, x + w, y + h, radius, top_rgb, bot_rgb, alpha);
 }
 
 extern "C" void sweep_draw_line(float x1, float y1, float x2, float y2, float stroke, bool round_caps, uint32_t rgb, uint8_t alpha) {
+    alpha = drawAlpha(alpha);
     if (auto* canvas = gRenderer.canvas()) return canvas->line(x1, y1, x2, y2, stroke, round_caps, rgb, alpha);
     gRenderer.ui.drawLine(x1, y1, x2, y2, stroke, round_caps, rgb, alpha);
 }
 
 extern "C" void sweep_draw_ellipse(float cx, float cy, float rx, float ry, float stroke, uint32_t rgb, uint8_t alpha) {
+    alpha = drawAlpha(alpha);
     if (auto* canvas = gRenderer.canvas()) return canvas->ellipse(cx, cy, rx, ry, stroke, rgb, alpha);
     gRenderer.ui.drawEllipse(cx, cy, rx, ry, stroke, rgb, alpha);
 }
@@ -1441,15 +1459,17 @@ extern "C" void sweep_draw_ellipse(float cx, float cy, float rx, float ry, float
 extern "C" bool sweep_draw_file_icon(float x, float y, const uint8_t* utf8, size_t len, uint32_t rgb) {
     IDWriteTextFormat* fmt = gRenderer.fonts.fileIconFont();
     if (!fmt) return false;
+    const uint8_t alpha = drawAlpha(195);
     if (auto* canvas = gRenderer.canvas()) {
-        canvas->text(gRenderer.fonts, fmt, x, y, 18, 20, utf8, len, true, false, rgb, 195);
+        canvas->text(gRenderer.fonts, fmt, x, y, 18, 20, utf8, len, true, false, rgb, alpha);
         return true;
     }
-    return SUCCEEDED(gRenderer.ui.drawText(gRenderer.fonts, fmt, x, y, 18, 20, utf8, len, 0x111u, false, rgb, 195));
+    return SUCCEEDED(gRenderer.ui.drawText(gRenderer.fonts, fmt, x, y, 18, 20, utf8, len, 0x111u, false, rgb, alpha));
 }
 
 extern "C" void sweep_draw_text_ui(float x, float y, float max_w, float h, const uint8_t* utf8, size_t len, uint32_t style_flags, uint32_t rgb, uint8_t alpha) {
     IDWriteTextFormat* fmt = gRenderer.fonts.uiFont(style_flags);
+    alpha = drawAlpha(alpha);
     if (auto* canvas = gRenderer.canvas()) return canvas->text(gRenderer.fonts, fmt, x, y, max_w, h, utf8, len, true, false, rgb, alpha);
     gRenderer.ui.drawText(gRenderer.fonts, fmt, x, y, max_w, h, utf8, len, 0x100u | (style_flags & 15u), false, rgb, alpha);
 }
@@ -1460,6 +1480,7 @@ extern "C" float sweep_measure_text_ui(const uint8_t* utf8, size_t len, uint32_t
 
 extern "C" void sweep_draw_text_code(float x, float y, float max_w, float h, const uint8_t* utf8, size_t len, uint32_t style_flags, uint32_t rgb, uint8_t alpha, bool use_terminal_font) {
     IDWriteTextFormat* fmt = use_terminal_font ? gRenderer.fonts.terminalFont(style_flags) : gRenderer.fonts.editorFont(style_flags);
+    alpha = drawAlpha(alpha);
     if (auto* canvas = gRenderer.canvas()) return canvas->text(gRenderer.fonts, fmt, x, y, max_w, h, utf8, len, false, !use_terminal_font, rgb, alpha);
     const uint32_t tag = (use_terminal_font ? 0x200u : 0x300u) | (style_flags & 3u);
     gRenderer.ui.drawText(gRenderer.fonts, fmt, x, y, max_w, h, utf8, len, tag, !use_terminal_font, rgb, alpha);

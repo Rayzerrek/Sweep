@@ -358,7 +358,7 @@ static void computeDialogBounds(RECT& outRect) {
         break;
     case SWEEP_DIALOG_SETTINGS:
         state.width = 620.0f;
-        state.height = 564.0f;
+        state.height = 652.0f;
         break;
     case SWEEP_DIALOG_CONFIRM_CLOSE:
     case SWEEP_DIALOG_CONFIRM_DELETE:
@@ -451,7 +451,7 @@ static void applyWindowDecor(HWND hwnd) {
 static bool readNumericSetting(const NumericSetting& setting, uint32_t& value) {
     wchar_t buf[16] = {};
     const int length = GetDlgItemTextW(state.window, setting.edit, buf, ARRAYSIZE(buf));
-    if (length < 1 || length > 2) return false;
+    if (length < 1 || length > numericDigits(setting)) return false;
     value = 0;
     for (int i = 0; i < length; ++i) {
         if (buf[i] < L'0' || buf[i] > L'9') return false;
@@ -528,8 +528,7 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetBkColor(hdc, fieldBg());
             return reinterpret_cast<LRESULT>(state.fieldBrush);
         }
-        const bool primary = id == idTitle || id == idShellHeading ||
-            (id >= idSetInsertSpaces && id <= idSetTransparentBg);
+        const bool primary = id == idTitle || id == idShellHeading || isSettingsCheckBox(id);
         SetTextColor(hdc, toColorRef(primary ? state.palette.text_primary : state.palette.text_muted));
         SetBkColor(hdc, surfaceBg());
         return reinterpret_cast<LRESULT>(state.bgBrush);

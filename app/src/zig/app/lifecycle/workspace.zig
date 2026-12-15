@@ -31,6 +31,7 @@ pub fn effectiveTabSize(app: *const App, lang: syntax.Language) u8 {
 
 pub fn applyDocSettings(app: *const App, doc: *Document) void {
     doc.applyIndentSettings(effectiveTabSize(app, doc.language), app.settings.insert_spaces);
+    doc.print_width = doc.editorconfig.printWidth(app.settings.print_width);
     doc.auto_closing_brackets = app.settings.auto_closing_brackets;
     doc.auto_indent = app.settings.auto_indent;
 }

@@ -3,6 +3,8 @@ const std = @import("std");
 pub const Ending = enum { lf, crlf };
 const Style = enum { space, tab };
 const Size = union(enum) { tab, columns: u8 };
+const LineLength = union(enum) { off, columns: u16 };
+pub const max_line_length_limit = 4096;
 
 // Keep `unset` distinct from a missing property while merging ancestors.
 fn Property(comptime T: type) type {
@@ -15,6 +17,8 @@ pub const Options = struct {
     tab_width: Property(u8) = .missing,
     eol: Property(Ending) = .missing,
     final_newline: Property(bool) = .missing,
+    trim_trailing: Property(bool) = .missing,
+    max_line: Property(LineLength) = .missing,
 
     pub fn insertSpaces(self: Options, fallback: bool) bool {
         return if (self.style == .value) self.style.value == .space else fallback;
@@ -35,8 +39,21 @@ pub const Options = struct {
         return self.final_newline == .value and self.final_newline.value;
     }
 
+    pub fn trimTrailingWhitespace(self: Options) bool {
+        return self.trim_trailing == .value and self.trim_trailing.value;
+    }
+
+    /// Returns null when the file opts out of a line length with `off`.
+    pub fn printWidth(self: Options, fallback: u16) ?u16 {
+        if (self.max_line != .value) return fallback;
+        return switch (self.max_line.value) {
+            .off => null,
+            .columns => |n| n,
+        };
+    }
+
     fn overlay(self: *Options, higher: Options) void {
-        inline for (.{ "style", "size", "tab_width", "eol", "final_newline" }) |name| {
+        inline for (.{ "style", "size", "tab_width", "eol", "final_newline", "trim_trailing", "max_line" }) |name| {
             if (@field(higher, name) != .missing) @field(self, name) = @field(higher, name);
         }
     }
@@ -121,6 +138,11 @@ fn parse(input: []const u8, relative_path: []const u8) Parsed {
             assign(Ending, &result.options.eol, value, if (eq(value, "lf")) .lf else if (eq(value, "crlf")) .crlf else null);
         } else if (eq(key, "insert_final_newline")) {
             assign(bool, &result.options.final_newline, value, boolean(value));
+        } else if (eq(key, "trim_trailing_whitespace")) {
+            assign(bool, &result.options.trim_trailing, value, boolean(value));
+        } else if (eq(key, "max_line_length")) {
+            const length: ?LineLength = if (eq(value, "off")) .off else if (lineLength(value)) |n| .{ .columns = n } else null;
+            assign(LineLength, &result.options.max_line, value, length);
         }
     }
     return result;
@@ -140,6 +162,12 @@ fn columns(value: []const u8) ?u8 {
     for (value) |c| if (!std.ascii.isDigit(c)) return null;
     const n = std.fmt.parseInt(u8, value, 10) catch return null;
     return if (n >= 1 and n <= 16) n else null;
+}
+
+fn lineLength(value: []const u8) ?u16 {
+    for (value) |c| if (!std.ascii.isDigit(c)) return null;
+    const n = std.fmt.parseInt(u16, value, 10) catch return null;
+    return if (n >= 1 and n <= max_line_length_limit) n else null;
 }
 
 fn assign(comptime T: type, dest: *Property(T), raw: []const u8, value: ?T) void {
@@ -278,4 +306,22 @@ test "EditorConfig matches brace alternation patterns" {
     const src_c = forFile(cfg, "src/c/mod.h");
     try std.testing.expect(src_c.insertSpaces(true));
     try std.testing.expectEqual(@as(u8, 4), src_c.width(4, true));
+}
+
+test "EditorConfig reads max_line_length and trim_trailing_whitespace" {
+    const cfg =
+        "[*]\nmax_line_length = 100\ntrim_trailing_whitespace = true\n" ++
+        "[*.md]\nmax_line_length = off\ntrim_trailing_whitespace = false\n" ++
+        "[*.txt]\nmax_line_length = unset\n" ++
+        "[*.c]\nmax_line_length = 0\n";
+    const zig = forFile(cfg, "main.zig");
+    try std.testing.expectEqual(@as(?u16, 100), zig.printWidth(80));
+    try std.testing.expect(zig.trimTrailingWhitespace());
+    const md = forFile(cfg, "README.md");
+    try std.testing.expectEqual(@as(?u16, null), md.printWidth(80));
+    try std.testing.expect(!md.trimTrailingWhitespace());
+    try std.testing.expectEqual(@as(?u16, 80), forFile(cfg, "a.txt").printWidth(80));
+    // Invalid values are ignored, so the earlier section still applies.
+    try std.testing.expectEqual(@as(?u16, 100), forFile(cfg, "a.c").printWidth(80));
+    try std.testing.expectEqual(@as(?u16, 80), forFile("", "a.c").printWidth(80));
 }

@@ -485,7 +485,7 @@ static bool makeNumericSetting(const NumericSetting& setting) {
     swprintf(down, ARRAYSIZE(down), L"Decrease %ls", setting.name);
     HWND edit = makeEdit(setting.edit, value, nullptr, true);
     if (!edit) return false;
-    SendMessageW(edit, EM_SETLIMITTEXT, 2, 0);
+    SendMessageW(edit, EM_SETLIMITTEXT, numericDigits(setting), 0);
     return makeButton(setting.up, up) && makeButton(setting.down, down);
 }
 
@@ -573,8 +573,18 @@ bool createDialogControls() {
             SendMessageW(fontCb, CB_SETCURSEL, fontSel >= 0 ? fontSel : 0, 0);
         }
 
-        for (const auto& setting : numericSettings) complete = complete && makeNumericSetting(setting);
-        for (const auto& check : settingsCheckBoxes) complete = complete && makeButton(check.id, check.label);
+        // Creation order is tab order, so build editor-page rows top to bottom.
+        for (int row = 0; row <= settingsEditorLastRow; ++row) {
+            for (const auto& setting : numericSettings) {
+                if (setting.page == 0 && setting.row == row) complete = complete && makeNumericSetting(setting);
+            }
+            for (const auto& check : settingsCheckBoxes) {
+                if (check.row == row) complete = complete && makeButton(check.id, check.label);
+            }
+        }
+        for (const auto& setting : numericSettings) {
+            if (setting.page != 0) complete = complete && makeNumericSetting(setting);
+        }
 
         complete = complete && makeCombo(idShellDefault) &&
             makeLabel(idShellHeading, L"Shell Profiles") &&
@@ -739,8 +749,8 @@ void layoutDialogControls() {
             place(setting.up, frame.right - px(25), frame.top + px(2), px(23), split - frame.top - px(2));
             place(setting.down, frame.right - px(25), split, px(23), frame.bottom - px(2) - split);
         }
-        for (int i = 0; i < static_cast<int>(ARRAYSIZE(settingsCheckBoxes)); ++i) {
-            place(settingsCheckBoxes[i].id, right - px(46), settingsRowTop(4 + i) + px(9), px(46), px(26));
+        for (const auto& check : settingsCheckBoxes) {
+            place(check.id, right - px(46), settingsRowTop(check.row) + px(9), px(46), px(26));
         }
 
         const int shellComboW = px(220);

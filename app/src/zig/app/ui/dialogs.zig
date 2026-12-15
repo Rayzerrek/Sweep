@@ -6,6 +6,7 @@ const theme = @import("../../workspace/theme.zig");
 const commands = @import("../../workspace/commands.zig");
 const file_tree = @import("../../workspace/file_tree.zig");
 const format_save = @import("../format_save.zig");
+const settings_mod = @import("../../workspace/settings.zig");
 const app_mod = @import("../state.zig");
 const lifecycle_save = @import("../lifecycle/save.zig");
 const lifecycle_terminal = @import("../lifecycle/terminal.zig");
@@ -32,6 +33,8 @@ pub fn makeUserSettingsStruct(app: *const App) platform.UserSettings {
     us.terminal_font_size = app.settings.terminal_font_size;
     us.tab_size = if (app.activeEditorDoc()) |d| lifecycle_workspace.effectiveTabSize(app, d.language) else app.settings.tab_size;
     us.insert_spaces = app.settings.insert_spaces;
+    us.print_width = app.settings.print_width;
+    us.show_print_width_guide = app.settings.show_print_width_guide;
     us.show_line_numbers = app.settings.show_line_numbers;
     us.highlight_active_line = app.settings.highlight_active_line;
     us.cursor_blink = app.settings.cursor_blink;
@@ -337,6 +340,8 @@ pub fn onDialogEvent(
                 app.settings.tab_size = new_tab_size;
             }
             app.settings.insert_spaces = us.insert_spaces;
+            app.settings.print_width = @intCast(std.math.clamp(us.print_width, settings_mod.min_print_width, settings_mod.max_print_width));
+            app.settings.show_print_width_guide = us.show_print_width_guide;
             app.settings.show_line_numbers = us.show_line_numbers;
             app.settings.highlight_active_line = us.highlight_active_line;
             app.settings.cursor_blink = us.cursor_blink;

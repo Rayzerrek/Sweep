@@ -220,6 +220,8 @@ void paintDialogBackground(HDC dc, RECT client) {
             { L"Editor Font Size", L"Code font size in DIP (9 - 32)" },
             { L"Tab Size", L"Spaces per indentation level (2 - 8)" },
             { L"Insert Spaces", L"Insert spaces when pressing Tab" },
+            { L"Print Width", L"Preferred maximum line length in columns (40 - 240)" },
+            { L"Print Width Guide", L"Show a vertical guide at the print width column" },
             { L"Line Numbers", L"Show line numbers beside the code" },
             { L"Active Line Highlight", L"Highlight the line that contains the cursor" },
             { L"Cursor Blink", L"Blink the cursor in the active pane" },
