@@ -334,6 +334,7 @@ fn handleGlobalShortcut(app: *App, vk: u32, ctrl: bool, shift: bool, alt: bool) 
             'W' => .close_pane,
             'Q' => .kill_terminal,
             'E' => .toggle_zoom_pane,
+            'B' => .toggle_sidebar,
             0x20 => .trigger_parameter_hints,
             0xC0 => .split_terminal, // Ctrl+Shift+`
             0x09 => .prev_tab, // Ctrl+Shift+Tab
