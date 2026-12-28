@@ -182,36 +182,70 @@ pub fn commitTextEdits(
     timestamp_ms: i64,
 ) !void {
     if (edits.len == 0) return;
+    if (doc.table.add.items.len + inserted_bytes > std.math.maxInt(u32)) return error.FileTooLarge;
+    var added_breaks: usize = 0;
+    var deleted_bytes: usize = 0;
+    for (edits) |edit| {
+        deleted_bytes += edit.end - edit.start;
+        if (edit.text.len > 0) added_breaks += std.mem.countScalar(u8, edit.text, '\n');
+    }
     // Reserve before recording; the edit phase cannot allocate or partially apply.
     // syntax_cache.invalidateFrom only shrinks, so do not preallocate states for the whole file.
     try doc.table.add.ensureUnusedCapacity(gpa, inserted_bytes);
+    try doc.table.add_newlines.ensureUnusedCapacity(gpa, added_breaks);
     try doc.table.pieces.ensureUnusedCapacity(gpa, 3 * edits.len);
     try doc.cursors.items.ensureTotalCapacity(gpa, @max(after.len, 1));
     const line_hint = doc.table.offsetToLineCol(edits[0].start).line;
 
+    var batch_scratch: std.ArrayList(pt.Piece) = .empty;
+    defer batch_scratch.deinit(gpa);
+    var batch_edits: ?[]pt.PieceTable.BatchEdit = null;
+    defer if (batch_edits) |be| gpa.free(be);
+    if (edits.len > 1) {
+        try batch_scratch.ensureTotalCapacity(gpa, doc.table.pieces.items.len + 2 * edits.len);
+        const be = try gpa.alloc(pt.PieceTable.BatchEdit, edits.len);
+        for (edits, be) |e, *dst| dst.* = .{ .start = e.start, .end = e.end, .text = e.text };
+        batch_edits = be;
+    }
+
+    const total_payload = deleted_bytes + inserted_bytes;
+    const payload: []u8 = if (total_payload > 0) try gpa.alloc(u8, total_payload) else &.{};
+    var payload_transferred = false;
+    errdefer if (!payload_transferred and payload.len > 0) gpa.free(payload);
+
     const ops = try gpa.alloc(EditOp, edits.len);
-    var prepared: usize = 0;
     var ops_transferred = false;
-    errdefer if (!ops_transferred) {
-        for (ops[0..prepared]) |op| op.deinit(gpa);
-        gpa.free(ops);
-    };
-    while (prepared < edits.len) : (prepared += 1) {
+    errdefer if (!ops_transferred) gpa.free(ops);
+
+    var cursor_pos: usize = 0;
+    for (0..edits.len) |prepared| {
         const edit = edits[edits.len - 1 - prepared];
-        const deleted = try doc.table.copyRangeAlloc(gpa, edit.start, edit.end);
-        errdefer if (deleted.len != 0) gpa.free(deleted);
+        const del_len = edit.end - edit.start;
+        const del_slice: []u8 = if (del_len > 0) blk: {
+            const s = payload[cursor_pos .. cursor_pos + del_len];
+            _ = doc.table.copyRange(edit.start, edit.end, s);
+            cursor_pos += del_len;
+            break :blk s;
+        } else &.{};
+        const ins_slice: []u8 = if (edit.text.len > 0) blk: {
+            const s = payload[cursor_pos .. cursor_pos + edit.text.len];
+            @memcpy(s, edit.text);
+            cursor_pos += edit.text.len;
+            break :blk s;
+        } else &.{};
         ops[prepared] = .{
             .offset = edit.start,
-            .deleted = deleted,
-            .inserted = if (edit.text.len != 0) try gpa.dupe(u8, edit.text) else &.{},
+            .deleted = del_slice,
+            .inserted = ins_slice,
         };
     }
-    try doc.history.record(gpa, .fromOwnedSlice(ops), doc.cursors.items.items, doc.cursors.primary, after, after_primary, kind, timestamp_ms, line_hint);
+    try doc.history.recordWithPayload(gpa, .fromOwnedSlice(ops), payload, doc.cursors.items.items, doc.cursors.primary, after, after_primary, kind, timestamp_ms, line_hint);
     ops_transferred = true;
-    var index = edits.len;
-    while (index != 0) {
-        index -= 1;
-        const edit = edits[index];
+    payload_transferred = true;
+    if (batch_edits) |be| {
+        doc.table.applyBatchEditsWithScratch(be, &batch_scratch);
+    } else {
+        const edit = edits[0];
         if (edit.end > edit.start) doc.table.delete(gpa, edit.start, edit.end - edit.start) catch unreachable;
         if (edit.text.len > 0) doc.table.insert(gpa, edit.start, edit.text) catch unreachable;
     }

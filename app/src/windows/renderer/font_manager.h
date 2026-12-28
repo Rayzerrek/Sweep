@@ -21,19 +21,25 @@ public:
     IDWriteTextFormat* fileIconFont();
     IDWriteTextFormat* captionIconFont() const { return uiCaptionIcon.Get(); }
     IDWriteTypography* codeTypography() const { return typography.Get(); }
+    float codeCellWidth(uint32_t keyTag) const {
+        const uint32_t band = keyTag & 0xF00u;
+        if (band == 0x200u) return codeTermW;
+        if (band == 0x300u) return codeEdW;
+        return 0.0f;
+    }
 
     HRESULT measureText(IDWriteTextFormat* fmt, const uint8_t* utf8, size_t len, bool ligatures,
                         float maxW, float maxH, D2D1_RECT_F& outInk, SweepComPtr<IDWriteTextLayout>& outLayout) const;
     float measureUiWidth(uint32_t styleFlags, const uint8_t* utf8, size_t len);
 
 private:
-    static constexpr size_t widthCacheSlots = 256;
+    static constexpr size_t widthCacheSlots = 2048;
     struct WidthCacheEntry {
         uint64_t hash = 0;
         size_t len = 0;
         uint32_t styleFlags = 0;
         float width = 0.0f;
-        uint8_t inlineKey[48] = {};
+        uint8_t inlineKey[160] = {};
         bool occupied = false;
     };
 
@@ -58,6 +64,8 @@ private:
     wchar_t codeFamily[128] = {};
     float codeEdSize = 0.0f;
     float codeTermSize = 0.0f;
+    float codeEdW = 0.0f;
+    float codeTermW = 0.0f;
 
     HRESULT buildMonoSet(const wchar_t* family, float size, SweepComPtr<IDWriteTextFormat> (&out)[4], float& cellW, float& cellH);
     HRESULT buildUiFonts();

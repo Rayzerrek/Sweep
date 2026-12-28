@@ -181,6 +181,8 @@ pub fn scanRustRawString(
         i += open_len;
     }
     var lit_start = i;
+    var last_close_brace: ?usize = null;
+    var checked_close_brace = false;
     while (i < line.len) {
         if (line[i] == '"') {
             var k: usize = 0;
@@ -197,10 +199,16 @@ pub fn scanRustRawString(
                 continue;
             }
             if (line[i] == '{') {
-                if (try format_spec.checkAndEmitBracePlaceholder(gpa, .rust, line, i, lit_start, base_offset, out_tokens)) |next_i| {
-                    i = next_i;
-                    lit_start = i;
-                    continue;
+                if (!checked_close_brace) {
+                    checked_close_brace = true;
+                    last_close_brace = std.mem.lastIndexOfScalar(u8, line, '}');
+                }
+                if (last_close_brace != null and last_close_brace.? > i) {
+                    if (try format_spec.checkAndEmitBracePlaceholder(gpa, .rust, line, i, lit_start, base_offset, out_tokens)) |next_i| {
+                        i = next_i;
+                        lit_start = i;
+                        continue;
+                    }
                 }
             }
         }
@@ -273,6 +281,8 @@ pub fn scanStringContent(
 ) error{OutOfMemory}!StringScanResult {
     var i = start_pos;
     var lit_start = i;
+    var last_close_brace: ?usize = null;
+    var checked_close_brace = false;
 
     while (i < line.len) {
         const c = line[i];
@@ -298,18 +308,24 @@ pub fn scanStringContent(
         // Backslash escapes (unless raw string)
         if (!cfg.raw and c == '\\') {
             if (lang == .java and i + 1 < line.len and line[i + 1] == '{') {
-                const scan = format_spec.findBalancedBraceExpr(line, i + 2, .java);
-                if (scan.closed) {
-                    try emitToken(gpa, out_tokens, base_offset + lit_start, i - lit_start, .string);
-                    try emitToken(gpa, out_tokens, base_offset + i, 2, .operator);
-                    const expr_slice = line[i + 2 .. scan.expr_end];
-                    if (expr_slice.len > 0 and depth < 4) {
-                        _ = try tokenizeInternal(gpa, .java, expr_slice, .normal, base_offset + i + 2, out_tokens, depth + 1);
+                if (!checked_close_brace) {
+                    checked_close_brace = true;
+                    last_close_brace = std.mem.lastIndexOfScalar(u8, line, '}');
+                }
+                if (last_close_brace != null and last_close_brace.? > i + 1) {
+                    const scan = format_spec.findBalancedBraceExpr(line, i + 2, .java);
+                    if (scan.closed) {
+                        try emitToken(gpa, out_tokens, base_offset + lit_start, i - lit_start, .string);
+                        try emitToken(gpa, out_tokens, base_offset + i, 2, .operator);
+                        const expr_slice = line[i + 2 .. scan.expr_end];
+                        if (expr_slice.len > 0 and depth < 4) {
+                            _ = try tokenizeInternal(gpa, .java, expr_slice, .normal, base_offset + i + 2, out_tokens, depth + 1);
+                        }
+                        try emitToken(gpa, out_tokens, base_offset + scan.expr_end, 1, .operator);
+                        i = scan.expr_end + 1;
+                        lit_start = i;
+                        continue;
                     }
-                    try emitToken(gpa, out_tokens, base_offset + scan.expr_end, 1, .operator);
-                    i = scan.expr_end + 1;
-                    lit_start = i;
-                    continue;
                 }
             }
             try emitLitAndSpan(gpa, out_tokens, base_offset, &lit_start, &i, escapeSeqLen(line, i, lang), .constant);
@@ -334,12 +350,18 @@ pub fn scanStringContent(
                 continue;
             }
             if (c == '{') {
-                if (format_spec.findInterpolatedCloseBrace(lang, line, i + 1, cfg.quote, cfg.triple)) |close_idx| {
-                    try emitToken(gpa, out_tokens, base_offset + lit_start, i - lit_start, .string);
-                    try format_spec.emitInterpolatedBraceField(gpa, lang, line, i, close_idx, base_offset, out_tokens, depth);
-                    i = close_idx + 1;
-                    lit_start = i;
-                    continue;
+                if (!checked_close_brace) {
+                    checked_close_brace = true;
+                    last_close_brace = std.mem.lastIndexOfScalar(u8, line, '}');
+                }
+                if (last_close_brace != null and last_close_brace.? > i) {
+                    if (format_spec.findInterpolatedCloseBrace(lang, line, i + 1, cfg.quote, cfg.triple)) |close_idx| {
+                        try emitToken(gpa, out_tokens, base_offset + lit_start, i - lit_start, .string);
+                        try format_spec.emitInterpolatedBraceField(gpa, lang, line, i, close_idx, base_offset, out_tokens, depth);
+                        i = close_idx + 1;
+                        lit_start = i;
+                        continue;
+                    }
                 }
             }
         }
@@ -353,10 +375,16 @@ pub fn scanStringContent(
                     continue;
                 }
                 if (c == '{') {
-                    if (try format_spec.checkAndEmitBracePlaceholder(gpa, lang, line, i, lit_start, base_offset, out_tokens)) |next_i| {
-                        i = next_i;
-                        lit_start = i;
-                        continue;
+                    if (!checked_close_brace) {
+                        checked_close_brace = true;
+                        last_close_brace = std.mem.lastIndexOfScalar(u8, line, '}');
+                    }
+                    if (last_close_brace != null and last_close_brace.? > i) {
+                        if (try format_spec.checkAndEmitBracePlaceholder(gpa, lang, line, i, lit_start, base_offset, out_tokens)) |next_i| {
+                            i = next_i;
+                            lit_start = i;
+                            continue;
+                        }
                     }
                 }
             }

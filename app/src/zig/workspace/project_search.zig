@@ -14,32 +14,63 @@ const max_results = 200;
 pub fn scan(arena: Allocator, io: std.Io, root: std.Io.Dir, query: []const u8, cancelled: *const Cancelled) !Results {
     if (cancelled.load(.acquire)) return error.Cancelled;
     if (query.len == 0 or std.mem.indexOfAny(u8, query, "\r\n") != null) return .{};
-    const buffer = try std.heap.page_allocator.alloc(u8, max_file_bytes + 1);
-    defer std.heap.page_allocator.free(buffer);
-    var scanner = Scanner{ .arena = arena, .io = io, .query = query, .cancelled = cancelled, .buffer = buffer };
-    try scanner.walk(root, 0, 0);
-    return scanner.results;
+
+    var path_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer path_arena.deinit();
+    var files: std.ArrayList([]const u8) = .empty;
+    var collector = Collector{ .arena = path_arena.allocator(), .io = io, .cancelled = cancelled, .files = &files };
+    try collector.walk(root, 0, 0);
+
+    var state = ParallelState{
+        .io = io,
+        .root = root,
+        .query = query,
+        .cancelled = cancelled,
+        .files = files.items,
+        .result_arena = arena,
+        .limited = collector.limited,
+    };
+
+    const worker_count: usize = if (files.items.len < 8)
+        1
+    else
+        @min(@max(std.Thread.getCpuCount() catch 4, 2), @min(@as(usize, 8), files.items.len / 4));
+
+    if (worker_count <= 1) {
+        state.worker();
+    } else {
+        var threads: [8]std.Thread = undefined;
+        var spawned: usize = 0;
+        for (0..worker_count - 1) |_| {
+            threads[spawned] = std.Thread.spawn(.{}, ParallelState.worker, .{&state}) catch break;
+            spawned += 1;
+        }
+        state.worker();
+        for (threads[0..spawned]) |t| t.join();
+    }
+
+    if (state.err) |e| return e;
+    if (cancelled.load(.acquire)) return error.Cancelled;
+    return .{ .matches = state.matches, .limited = state.limited };
 }
 
-const Scanner = struct {
+const Collector = struct {
     arena: Allocator,
     io: std.Io,
-    query: []const u8,
     cancelled: *const Cancelled,
-    buffer: []u8,
+    files: *std.ArrayList([]const u8),
     path: [4096]u8 = undefined,
     entries: usize = 0,
-    read_budget: usize = max_total_bytes,
-    results: Results = .{},
+    limited: bool = false,
 
-    fn walk(self: *Scanner, dir: std.Io.Dir, prefix: usize, depth: usize) anyerror!void {
+    fn walk(self: *Collector, dir: std.Io.Dir, prefix: usize, depth: usize) anyerror!void {
         var iter = dir.iterate();
         while (true) {
             if (self.cancelled.load(.acquire)) return error.Cancelled;
-            if (self.results.limited) return;
+            if (self.limited) return;
             const entry = (try iter.next(self.io)) orelse return;
             if (self.entries == max_entries) {
-                self.results.limited = true;
+                self.limited = true;
                 return;
             }
             self.entries += 1;
@@ -59,56 +90,163 @@ const Scanner = struct {
                 },
                 .file => {
                     if (std.ascii.eqlIgnoreCase(entry.name, ".git")) continue;
-                    try self.scanFile(dir, entry.name, self.path[0..end]);
+                    const rel = try self.arena.dupe(u8, self.path[0..end]);
+                    try self.files.append(self.arena, rel);
                 },
                 else => {},
             }
         }
     }
+};
 
-    fn scanFile(self: *Scanner, dir: std.Io.Dir, name: []const u8, path: []const u8) !void {
-        const file = dir.openFile(self.io, name, .{ .follow_symlinks = false }) catch return;
+const ParallelState = struct {
+    io: std.Io,
+    root: std.Io.Dir,
+    query: []const u8,
+    cancelled: *const Cancelled,
+    files: []const []const u8,
+    result_arena: Allocator,
+    next_index: std.atomic.Value(usize) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+    read_budget: std.atomic.Value(usize) = .init(max_total_bytes),
+    mutex: std.Io.Mutex = .init,
+    matches: std.ArrayList(Match) = .empty,
+    limited: bool = false,
+    err: ?anyerror = null,
+
+    fn worker(self: *ParallelState) void {
+        const buffer = std.heap.page_allocator.alloc(u8, max_file_bytes + 1) catch |e| {
+            self.recordError(e);
+            return;
+        };
+        defer std.heap.page_allocator.free(buffer);
+
+        var local_matches: std.ArrayList(Match) = .empty;
+        defer local_matches.deinit(std.heap.page_allocator);
+
+        while (true) {
+            if (self.cancelled.load(.acquire) or self.stop.load(.acquire)) return;
+            const idx = self.next_index.fetchAdd(1, .monotonic);
+            if (idx >= self.files.len) return;
+            self.scanFile(self.files[idx], buffer, &local_matches);
+            if (local_matches.items.len > 0) {
+                self.flushMatches(local_matches.items);
+                local_matches.clearRetainingCapacity();
+            }
+        }
+    }
+
+    fn recordError(self: *ParallelState, e: anyerror) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.err == null) self.err = e;
+        self.stop.store(true, .release);
+    }
+
+    fn flushMatches(self: *ParallelState, batch: []const Match) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.matches.items.len >= max_results) {
+            self.limited = true;
+            self.stop.store(true, .release);
+            return;
+        }
+        var cached_path: ?[]const u8 = null;
+        var cached_src: []const u8 = "";
+        for (batch) |m| {
+            if (self.matches.items.len >= max_results) {
+                self.limited = true;
+                self.stop.store(true, .release);
+                return;
+            }
+            const path_owned = if (cached_path != null and cached_src.ptr == m.path.ptr and cached_src.len == m.path.len)
+                cached_path.?
+            else blk: {
+                const dup = self.result_arena.dupe(u8, m.path) catch |e| {
+                    if (self.err == null) self.err = e;
+                    self.stop.store(true, .release);
+                    return;
+                };
+                cached_path = dup;
+                cached_src = m.path;
+                break :blk dup;
+            };
+            const preview_owned = self.result_arena.dupe(u8, m.preview) catch |e| {
+                if (self.err == null) self.err = e;
+                self.stop.store(true, .release);
+                return;
+            };
+            self.matches.append(self.result_arena, .{
+                .path = path_owned,
+                .line = m.line,
+                .column = m.column,
+                .preview = preview_owned,
+            }) catch |e| {
+                if (self.err == null) self.err = e;
+                self.stop.store(true, .release);
+                return;
+            };
+            if (self.matches.items.len == max_results) {
+                self.limited = true;
+                self.stop.store(true, .release);
+                return;
+            }
+        }
+    }
+
+    fn scanFile(self: *ParallelState, rel_path: []const u8, buffer: []u8, out: *std.ArrayList(Match)) void {
+        const file = self.root.openFile(self.io, rel_path, .{ .follow_symlinks = false }) catch return;
         defer file.close(self.io);
         const info = file.stat(self.io) catch return;
         if (info.kind != .file or info.size > max_file_bytes) return;
         const size: usize = @intCast(info.size);
         if (size == 0) return;
-        if (size + 1 > self.read_budget) {
-            self.results.limited = true;
-            return;
+
+        // Reserve read budget atomically.
+        const need = size + 1;
+        var cur = self.read_budget.load(.monotonic);
+        while (true) {
+            if (need > cur) {
+                self.mutex.lockUncancelable(self.io);
+                self.limited = true;
+                self.mutex.unlock(self.io);
+                self.stop.store(true, .release);
+                return;
+            }
+            if (self.read_budget.cmpxchgWeak(cur, cur - need, .monotonic, .monotonic)) |prev| {
+                cur = prev;
+            } else break;
         }
-        self.read_budget -= size + 1;
-        const n = file.readPositionalAll(self.io, self.buffer[0 .. size + 1], 0) catch return;
+
+        const n = file.readPositionalAll(self.io, buffer[0 .. size + 1], 0) catch return;
         if (n != size) return;
-        const bytes = self.buffer[0..n];
+        const bytes = buffer[0..n];
         const first_hit = std.mem.find(u8, bytes, self.query) orelse return;
         if (std.mem.findScalar(u8, bytes, 0) != null or !std.unicode.utf8ValidateSlice(bytes)) return;
         var hit = first_hit;
         var line_no = std.mem.countScalar(u8, bytes[0..hit], '\n');
         var line_start: usize = if (std.mem.findScalarLast(u8, bytes[0..hit], '\n')) |nl| nl + 1 else 0;
-        var saved_path: ?[]const u8 = null;
         while (true) {
-            if (self.cancelled.load(.acquire)) return error.Cancelled;
+            if (self.cancelled.load(.acquire) or self.stop.load(.acquire)) return;
             const line_end = std.mem.findScalarPos(u8, bytes, hit, '\n') orelse bytes.len;
             const raw = bytes[line_start..line_end];
             const line = if (std.mem.endsWith(u8, raw, "\r")) raw[0 .. raw.len - 1] else raw;
             const column = hit - line_start;
             if (column + self.query.len <= line.len) {
-                if (saved_path == null) saved_path = try self.arena.dupe(u8, path);
                 var start = column -| 32;
                 while (start < column and (line[start] & 0xc0) == 0x80) start += 1;
                 var end = @min(start + 180, line.len);
                 while (end < line.len and (line[end] & 0xc0) == 0x80) end -= 1;
-                try self.results.matches.append(self.arena, .{
-                    .path = saved_path.?,
+                out.append(std.heap.page_allocator, .{
+                    .path = rel_path,
                     .line = line_no,
                     .column = column,
-                    .preview = try self.arena.dupe(u8, line[start..end]),
-                });
-                if (self.results.matches.items.len == max_results) {
-                    self.results.limited = true;
+                    .preview = line[start..end],
+                }) catch |e| {
+                    self.recordError(e);
                     return;
-                }
+                };
+                if (out.items.len == max_results) return;
             }
             if (line_end == bytes.len) break;
             const next_start = line_end + 1;

@@ -265,6 +265,7 @@ pub fn collect(token: []const u8, collector: anytype) void {
         if (token.len > 0 and !std.ascii.startsWithIgnoreCase(sp.prefix, token) and !std.ascii.startsWithIgnoreCase(token, sp.prefix)) continue;
         for (bs_spacing_steps) |step| {
             const lbl = std.fmt.bufPrint(&label_buf, "{s}{s}", .{ sp.prefix, step.key }) catch continue;
+            if (!matchesSubseqCI(token, lbl)) continue;
             const css = std.fmt.bufPrint(&css_buf, "{s}: {s} !important;", .{ sp.prop, step.val }) catch continue;
             collector.offer("Bootstrap", lbl, css, 12);
         }
@@ -276,9 +277,23 @@ pub fn collect(token: []const u8, collector: anytype) void {
             var n: usize = 1;
             while (n <= 12) : (n += 1) {
                 const lbl = std.fmt.bufPrint(&label_buf, "col-{s}{d}", .{ bp, n }) catch continue;
+                if (!matchesSubseqCI(token, lbl)) continue;
                 const css = std.fmt.bufPrint(&css_buf, "Grid {d}/12 columns", .{n}) catch continue;
                 collector.offer("Bootstrap", lbl, css, 12);
             }
         }
     }
+}
+
+fn matchesSubseqCI(query: []const u8, candidate: []const u8) bool {
+    if (query.len == 0) return true;
+    if (query.len > candidate.len) return false;
+    var qi: usize = 0;
+    for (candidate) |c| {
+        if (std.ascii.toLower(c) == std.ascii.toLower(query[qi])) {
+            qi += 1;
+            if (qi == query.len) return true;
+        }
+    }
+    return false;
 }

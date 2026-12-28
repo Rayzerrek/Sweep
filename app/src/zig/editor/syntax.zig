@@ -539,3 +539,66 @@ test "Svelte ignores closing script/style tags inside embedded strings and comme
     try std.testing.expectEqual(@as(?TokenKind, .keyword), findTokenForSubstring(s1, tokens.items, "p"));
     try std.testing.expectEqual(LexState.normal, state);
 }
+
+test "advanceLineState matches tokenizeLine across languages and multiline constructs" {
+    const gpa = std.testing.allocator;
+    var tokens: std.ArrayList(Token) = .empty;
+    defer tokens.deinit(gpa);
+
+    const Case = struct { lang: Language, lines: []const []const u8 };
+    const cases = [_]Case{
+        .{ .lang = .ts_js, .lines = &.{
+            "const a = 1; // /* not block",
+            "/* block start",
+            "still block */ const t = `hello ${foo({",
+            "  x: \"}\" + 1",
+            "})} done`;",
+            "const s = \"escaped \\\" quote\"; /* open",
+            "closed */",
+        } },
+        .{ .lang = .python, .lines = &.{
+            "x = fr\"\"\"hello {name}",
+            "world {age:02d}\"\"\" # comment \"\"\"",
+            "y = \"\"\"unclosed",
+            "\"\"\" + 'ok'",
+            "z = bar\"not_raw\\\"\"",
+        } },
+        .{ .lang = .rust, .lines = &.{
+            "let s = r#\"hello \"world\"",
+            "still raw\"#; /* block",
+            "end */ let b = r\"plain raw\";",
+            "let c = \"escaped \\\" quote\";",
+        } },
+        .{ .lang = .go, .lines = &.{
+            "s := `raw line 1",
+            "raw line 2` + \"str\" /* open",
+            "close */ // end",
+        } },
+        .{ .lang = .java, .lines = &.{
+            "String s = \"\"\"line 1",
+            "line 2\"\"\"; /* block",
+            "end */",
+        } },
+        .{ .lang = .c_cpp, .lines = &.{
+            "const char* s = \"hi \\\" // /*\";",
+            "/* start",
+            "end */ auto t = $\"val={x}\";",
+        } },
+        .{ .lang = .jsonc, .lines = &.{
+            "{ /* doc",
+            "continued */ \"key\": \"/* not comment */\" }",
+        } },
+    };
+
+    for (cases) |case| {
+        var tok_state: LexState = .normal;
+        var fast_state: LexState = .normal;
+        for (case.lines) |line| {
+            const expected = try tokenizeLine(gpa, case.lang, line, tok_state, &tokens);
+            const got = advanceLineState(case.lang, line, fast_state);
+            try std.testing.expectEqual(expected, got);
+            tok_state = expected;
+            fast_state = got;
+        }
+    }
+}

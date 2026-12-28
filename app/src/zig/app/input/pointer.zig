@@ -246,11 +246,11 @@ fn finishMiddleTabClick(app: *App, x: f32, y: f32) void {
 }
 
 pub fn clearPointerPress(app: *App) void {
-    if (app.dragging_divider_id != null) {
+    if (app.dragging_divider_id != null or app.dragging_sidebar_edge) {
         app.dragging_divider_id = null;
+        app.dragging_sidebar_edge = false;
         ui_layout.resizeTerminalPanes(app);
     }
-    app.dragging_sidebar_edge = false;
     app.selecting_editor = false;
     app.selecting_terminal_pane = null;
     app.terminal_mouse_captured_pane = null;
@@ -893,8 +893,7 @@ fn handleActiveDrag(app: *App, x: f32, y: f32, mods: u32) ?u32 {
         app.settings.sidebar_width = std.math.clamp(x, 140.0, 480.0);
         app.sidebar_anim_width = app.settings.sidebar_width;
         app.sidebar_anim_active = false;
-        ui_layout.syncPlatformThemeAndMetrics(app);
-        ui_layout.layoutWorkspace(app);
+        ui_layout.layoutWorkspaceImpl(app, false);
         platform.c.sweep_window_invalidate();
         return platform.c.SWEEP_CURSOR_SIZE_WE;
     }

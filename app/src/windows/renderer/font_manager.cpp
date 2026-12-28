@@ -47,6 +47,8 @@ void FontManager::shutdown() {
     codeFamily[0] = 0;
     codeEdSize = 0.0f;
     codeTermSize = 0.0f;
+    codeEdW = 0.0f;
+    codeTermW = 0.0f;
 }
 
 HRESULT FontManager::buildUiFonts() {
@@ -229,6 +231,8 @@ HRESULT FontManager::setCodeFonts(const wchar_t* family, float editorSize, float
     codeFamily[ARRAYSIZE(codeFamily) - 1] = 0;
     codeEdSize = editorSize;
     codeTermSize = terminalSize;
+    codeEdW = outEdW;
+    codeTermW = outTermW;
     return S_OK;
 }
 
@@ -271,12 +275,25 @@ float FontManager::measureUiWidth(uint32_t styleFlags, const uint8_t* utf8, size
     const uint32_t styleKey = styleFlags & 15u;
     uint64_t hash = 14695981039346656037ULL ^ styleKey;
     for (size_t i = 0; i < len; ++i) hash = (hash ^ utf8[i]) * 1099511628211ULL;
-    const size_t slot = static_cast<size_t>(hash % widthCacheSlots);
-    WidthCacheEntry& cached = widthCache[slot];
-    if (len <= sizeof(cached.inlineKey) && cached.occupied &&
-        cached.hash == hash && cached.len == len && cached.styleFlags == styleKey &&
-        memcmp(cached.inlineKey, utf8, len) == 0) {
-        return cached.width;
+    const size_t baseSlot = static_cast<size_t>(hash & (widthCacheSlots - 1));
+    size_t insertSlot = baseSlot;
+    bool foundEmpty = false;
+    if (len <= sizeof(WidthCacheEntry::inlineKey)) {
+        for (size_t probe = 0; probe < 8; ++probe) {
+            const size_t slot = (baseSlot + probe) & (widthCacheSlots - 1);
+            const WidthCacheEntry& cached = widthCache[slot];
+            if (!cached.occupied) {
+                if (!foundEmpty) {
+                    insertSlot = slot;
+                    foundEmpty = true;
+                }
+                break;
+            }
+            if (cached.hash == hash && cached.len == len && cached.styleFlags == styleKey &&
+                memcmp(cached.inlineKey, utf8, len) == 0) {
+                return cached.width;
+            }
+        }
     }
 
     wchar_t stack[2048];
@@ -296,13 +313,14 @@ float FontManager::measureUiWidth(uint32_t styleFlags, const uint8_t* utf8, size
 
     DWRITE_TEXT_METRICS tm = {};
     if (FAILED(layout->GetMetrics(&tm))) return 0.0f;
-    if (len <= sizeof(cached.inlineKey)) {
-        cached.occupied = true;
-        cached.hash = hash;
-        cached.len = len;
-        cached.styleFlags = styleKey;
-        cached.width = tm.widthIncludingTrailingWhitespace;
-        memcpy(cached.inlineKey, utf8, len);
+    if (len <= sizeof(WidthCacheEntry::inlineKey)) {
+        WidthCacheEntry& dst = widthCache[insertSlot];
+        dst.occupied = true;
+        dst.hash = hash;
+        dst.len = len;
+        dst.styleFlags = styleKey;
+        dst.width = tm.widthIncludingTrailingWhitespace;
+        memcpy(dst.inlineKey, utf8, len);
     }
     return tm.widthIncludingTrailingWhitespace;
 }

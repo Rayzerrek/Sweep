@@ -266,5 +266,38 @@ pub fn build(b: *std.Build) void {
         const run_windows_tests = b.addRunArtifact(windows_tests);
         b.step("test-windows", "Run Windows system integration tests").dependOn(&run_windows_tests.step);
         test_step.dependOn(&run_windows_tests.step);
+
+        const bench_module = b.createModule(.{
+            .root_source_file = b.path("src/zig/perf_bench.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseFast,
+        });
+        const bench_exe = b.addExecutable(.{
+            .name = "sweep-perf-bench",
+            .root_module = bench_module,
+        });
+        const run_bench = b.addRunArtifact(bench_exe);
+        b.step("bench", "Run Zig core performance benchmarks").dependOn(&run_bench.step);
+
+        const rbench_module = b.createModule(.{
+            .target = b.resolveTargetQuery(.{ .abi = .gnu }),
+            .optimize = .ReleaseFast,
+            .link_libc = true,
+        });
+        addWindowsIncludePaths(b, rbench_module);
+        rbench_module.addCSourceFiles(.{
+            .root = b.path("src/windows/renderer"),
+            .files = &.{ "font_manager.cpp", "glyph_renderer.cpp", "renderer_bench.cpp" },
+            .flags = cpp_flags,
+        });
+        for ([_][]const u8{ "user32", "kernel32", "gdi32", "d2d1", "dwrite", "ole32", "windowscodecs", "uuid" }) |lib| {
+            rbench_module.linkSystemLibrary(lib, .{ .use_pkg_config = .no });
+        }
+        const rbench_exe = b.addExecutable(.{
+            .name = "sweep-renderer-bench",
+            .root_module = rbench_module,
+        });
+        const run_rbench = b.addRunArtifact(rbench_exe);
+        b.step("bench-renderer", "Run Windows renderer performance benchmarks").dependOn(&run_rbench.step);
     }
 }

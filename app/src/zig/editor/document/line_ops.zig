@@ -331,22 +331,47 @@ pub fn convertLineEndings(doc: *Document, gpa: std.mem.Allocator, target: LineEn
     try out.ensureTotalCapacity(gpa, if (target == .crlf) raw.len + raw.len / 16 else raw.len);
     const orig_head = doc.cursors.primarySelection().head;
     var new_head: usize = 0;
+    var head_set = false;
     var i: usize = 0;
+    const eol = target.bytes();
     while (i < raw.len) {
-        if (i == orig_head) new_head = out.items.len;
-        if (raw[i] == '\r' and i + 1 < raw.len and raw[i + 1] == '\n') {
-            if (i + 1 == orig_head) new_head = out.items.len;
-            try out.appendSlice(gpa, target.bytes());
-            i += 2;
-        } else if (raw[i] == '\n') {
-            try out.appendSlice(gpa, target.bytes());
-            i += 1;
+        const hit = std.mem.indexOfAnyPos(u8, raw, i, "\r\n") orelse {
+            if (!head_set and orig_head >= i and orig_head < raw.len) {
+                new_head = out.items.len + (orig_head - i);
+                head_set = true;
+            }
+            try out.appendSlice(gpa, raw[i..]);
+            break;
+        };
+        if (!head_set and orig_head >= i and orig_head < hit) {
+            new_head = out.items.len + (orig_head - i);
+            head_set = true;
+        }
+        if (hit > i) try out.appendSlice(gpa, raw[i..hit]);
+        if (raw[hit] == '\r' and hit + 1 < raw.len and raw[hit + 1] == '\n') {
+            if (!head_set and (orig_head == hit or orig_head == hit + 1)) {
+                new_head = out.items.len;
+                head_set = true;
+            }
+            try out.appendSlice(gpa, eol);
+            i = hit + 2;
+        } else if (raw[hit] == '\n') {
+            if (!head_set and orig_head == hit) {
+                new_head = out.items.len;
+                head_set = true;
+            }
+            try out.appendSlice(gpa, eol);
+            i = hit + 1;
         } else {
-            try out.append(gpa, raw[i]);
-            i += 1;
+            if (!head_set and orig_head == hit) {
+                new_head = out.items.len;
+                head_set = true;
+            }
+            try out.append(gpa, raw[hit]);
+            i = hit + 1;
         }
     }
-    if (orig_head >= raw.len) new_head = out.items.len;
+    if (!head_set or orig_head >= raw.len) new_head = out.items.len;
 
     const edits = [_]TextEdit{.{ .start = 0, .end = raw.len, .text = out.items }};
     try text_edit.applyTextEditsWithSelection(doc, gpa, &edits, 0, .{ .anchor = new_head, .head = new_head }, timestamp_ms);

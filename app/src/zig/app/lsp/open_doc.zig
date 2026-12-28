@@ -242,6 +242,17 @@ pub const OpenDoc = struct {
 
     pub fn beforeChange(context: *anyopaque, table: *const PieceTable, start: usize, end: usize, text: []const u8) void {
         const self: *OpenDoc = @ptrCast(@alignCast(context));
+        var has_work = self.diagnostics.items.len != 0;
+        if (!has_work) {
+            for (self.sliceConst()) |att| {
+                if (att.diagnostics.items.len != 0 or (att.opened and att.incremental and !att.collapsed)) {
+                    has_work = true;
+                    break;
+                }
+            }
+        }
+        if (!has_work) return;
+
         const delta: isize = @as(isize, @intCast(text.len)) - @as(isize, @intCast(end - start));
         const delta_lines: isize = @as(isize, @intCast(std.mem.count(u8, text, "\n"))) -
             @as(isize, @intCast(uri_mod.countNewlinesInRange(table, start, end)));

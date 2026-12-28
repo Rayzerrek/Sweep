@@ -76,6 +76,18 @@ pub fn render(
     var max_vis_cols: usize = 0;
     var diags = app.lsp.diagnosticsFor(doc);
     const search_matches = doc.search.matches.items;
+    const all_sels = doc.cursors.items.items;
+    // Binary-search once to the first cursor/selection that can touch `first_row`.
+    const first_row_start = view.rows.rowAt(first_row).start;
+    var sel_cursor: usize = blk: {
+        var lo: usize = 0;
+        var hi = all_sels.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (all_sels[mid].end() < first_row_start) lo = mid + 1 else hi = mid;
+        }
+        break :blk lo;
+    };
     var token_line: ?usize = null;
     var line_tokens: ?TokenSpan = null;
 
@@ -115,12 +127,23 @@ pub fn render(
 
         // Seek per visible row so one heavily matched logical line cannot stall paint.
         const first_match = doc.search.firstMatchEndingAfter(row.start);
+        var m_byte: usize = 0;
+        var m_col: usize = 0;
         for (search_matches[first_match..], first_match..) |match, i| {
             if (match.start >= draw_end) break;
             const from = @max(match.start, row.start) - row.start;
             const to = @min(match.end, draw_end) - row.start;
-            const from_col = visual_col.visualColAtByte(bytes, from, doc.tab_size);
-            const to_col = visual_col.visualColAtByte(bytes, to, doc.tab_size);
+            if (from >= m_byte) {
+                m_col += visual_col.visualSpanWidth(bytes[m_byte..from], m_col, doc.tab_size);
+                m_byte = from;
+            } else {
+                m_col = visual_col.visualColAtByte(bytes, from, doc.tab_size);
+                m_byte = from;
+            }
+            const from_col = m_col;
+            const to_col = m_col + visual_col.visualSpanWidth(bytes[from..to], m_col, doc.tab_size);
+            m_byte = to;
+            m_col = to_col;
             if (to_col <= from_col) continue;
             const x = code_x + @as(f32, @floatFromInt(from_col)) * view.cell_w - view.scroll_x;
             const w = @as(f32, @floatFromInt(to_col - from_col)) * view.cell_w;
@@ -128,12 +151,24 @@ pub fn render(
             platform.drawRoundedRect(x, ly, w, view.cell_h, 3, 0, color, 230);
         }
 
-        for (doc.cursors.items.items) |sel| {
-            if (sel.isEmpty() or sel.end() <= row.start or sel.start() > row.end) continue;
+        while (sel_cursor < all_sels.len and all_sels[sel_cursor].end() < row.start) sel_cursor += 1;
+        const row_sel_start = sel_cursor;
+        var s_byte: usize = 0;
+        var s_col: usize = 0;
+        for (all_sels[row_sel_start..]) |sel| {
+            if (sel.start() > row.end) break;
+            if (sel.isEmpty() or sel.end() <= row.start) continue;
             const from = @min(@max(sel.start(), row.start), draw_end) - row.start;
             const to = @min(sel.end(), draw_end) - row.start;
-            const from_col = visual_col.visualColAtByte(bytes, from, doc.tab_size);
-            const to_col = visual_col.visualColAtByte(bytes, to, doc.tab_size) + @intFromBool(row.last and sel.end() > row.end);
+            if (from >= s_byte) {
+                s_col += visual_col.visualSpanWidth(bytes[s_byte..from], s_col, doc.tab_size);
+            } else {
+                s_col = visual_col.visualColAtByte(bytes, from, doc.tab_size);
+            }
+            const from_col = s_col;
+            const to_col = s_col + visual_col.visualSpanWidth(bytes[from..to], s_col, doc.tab_size) + @intFromBool(row.last and sel.end() > row.end);
+            s_byte = to;
+            s_col = to_col - @intFromBool(row.last and sel.end() > row.end);
             if (to_col <= from_col) continue;
             const x = code_x + @as(f32, @floatFromInt(from_col)) * view.cell_w - view.scroll_x;
             const w = @as(f32, @floatFromInt(to_col - from_col)) * view.cell_w;
@@ -167,10 +202,19 @@ pub fn render(
         }
 
         if (focused and app.cursor_visible) {
-            for (doc.cursors.items.items) |sel| {
+            var c_byte: usize = 0;
+            var c_col: usize = 0;
+            for (all_sels[row_sel_start..]) |sel| {
+                if (sel.start() > row.end_with_eol) break;
                 if (!row.containsCaret(sel.head)) continue;
-                const col = visual_col.visualColAtByte(bytes, sel.head - row.start, doc.tab_size);
-                const x = code_x + @as(f32, @floatFromInt(col)) * view.cell_w - view.scroll_x;
+                const off = sel.head - row.start;
+                if (off >= c_byte) {
+                    c_col += visual_col.visualSpanWidth(bytes[c_byte..off], c_col, doc.tab_size);
+                } else {
+                    c_col = visual_col.visualColAtByte(bytes, off, doc.tab_size);
+                }
+                c_byte = off;
+                const x = code_x + @as(f32, @floatFromInt(c_col)) * view.cell_w - view.scroll_x;
                 platform.drawRoundedRect(x, ly + 1, 2, view.cell_h - 2, 1, 0, sp.cursor, 255);
             }
         }
