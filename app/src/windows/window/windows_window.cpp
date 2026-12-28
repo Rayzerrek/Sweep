@@ -356,6 +356,18 @@ void showWindowSystemMenu(HWND hwnd, int x, int y) {
     if (cmd) SendMessageW(hwnd, WM_SYSCOMMAND, static_cast<WPARAM>(cmd), 0);
 }
 
+void clearWindowRedirectionBitmap(HWND hwnd) {
+    if (!IsWindow(hwnd)) return;
+    HDC hdc = GetDC(hwnd);
+    if (!hdc) return;
+    RECT rc = {};
+    if (GetClientRect(hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+        // Zeroing the GDI redirection surface clears stale StartupCanvas pixels so they do not bleed through Mica.
+        PatBlt(hdc, 0, 0, rc.right, rc.bottom, BLACKNESS);
+    }
+    ReleaseDC(hwnd, hdc);
+}
+
 void applyDwmWindowFrame(HWND hwnd) {
     if (!IsWindow(hwnd)) return;
     suppressNativeNonClientCaption(hwnd);
@@ -380,6 +392,7 @@ void applyDwmWindowFrame(HWND hwnd) {
     const bool prevBackdrop = gBackdropActive;
     gBackdropActive = backdropOk && gRenderer.compositionVisible();
     if (gBackdropActive) {
+        clearWindowRedirectionBitmap(hwnd);
         COLORREF none = DWMWA_COLOR_NONE;
         DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &none, sizeof(none));
         MARGINS m = { 0, 0, 0, 0x7fff };
@@ -641,6 +654,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const float scale = gDpi / 96.0f;
             gClientW = static_cast<float>(pw) / scale;
             gClientH = static_cast<float>(ph) / scale;
+            if (gBackdropActive && !gRenderer.usingSoftware()) {
+                clearWindowRedirectionBitmap(hwnd);
+            }
             if (gRenderer.ready()) {
                 gRenderer.resize(pw, ph, gDpi);
                 if (gStartupComplete && gCallbacks.resize) {
@@ -648,7 +664,12 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
             repositionDialogs();
-            InvalidateRect(hwnd, nullptr, FALSE);
+            if (gStartupComplete && !gInRenderFrame && gRenderer.ready()) {
+                renderCurrentFrame();
+                if (!gInvalidatePosted) ValidateRect(hwnd, nullptr);
+            } else {
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
         }
         return 0;
     }
@@ -681,6 +702,12 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_ERASEBKGND:
+        if (gBackdropActive && !gRenderer.usingSoftware()) {
+            RECT rc = {};
+            if (GetClientRect(hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+                PatBlt(reinterpret_cast<HDC>(wp), 0, 0, rc.right, rc.bottom, BLACKNESS);
+            }
+        }
         return 1;
     case WM_SETCURSOR:
         if (LOWORD(lp) == HTCLIENT) {

@@ -196,6 +196,20 @@ void drawText(IDWriteTextFormat* fmt, const wchar_t* text, D2D1_RECT_F rc, uint3
     g.rt->DrawTextW(text, static_cast<UINT32>(wcslen(text)), fmt, rc, g.solid, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
+float measureTextWidth(IDWriteTextFormat* fmt, const wchar_t* text) {
+    if (!fmt || !text || !text[0] || !g.dwrite) return 0.0f;
+    SweepComPtr<IDWriteTextLayout> layout;
+    const HRESULT hr = g.dwrite->CreateTextLayout(
+        text, static_cast<UINT32>(wcslen(text)), fmt,
+        kWindowDipW, 100.0f, &layout
+    );
+    if (FAILED(hr) || !layout) return 0.0f;
+    layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    DWRITE_TEXT_METRICS metrics = {};
+    if (FAILED(layout->GetMetrics(&metrics))) return 0.0f;
+    return metrics.widthIncludingTrailingWhitespace;
+}
+
 void applyWindowDwm(HWND hwnd) {
     BOOL dark = TRUE;
     DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
@@ -599,12 +613,15 @@ void paintWelcomePage() {
     // Version pill
     wchar_t verPill[64] = {};
     _snwprintf(verPill, ARRAYSIZE(verPill), L"v%s", g.setup.current_version);
-    const D2D1_ROUNDED_RECT pillRc = D2D1::RoundedRect(D2D1::RectF(cx - 32.0f, 178.0f, cx + 32.0f, 198.0f), 10.0f, 10.0f);
+    const float pillTextW = measureTextWidth(g.fmtSmallCenter.Get(), verPill);
+    const float pillHalfW = fminf(fmaxf(32.0f, ceilf(pillTextW * 0.5f) + 12.0f), kWindowDipW * 0.4f);
+    const D2D1_RECT_F pillBox = D2D1::RectF(cx - pillHalfW, 178.0f, cx + pillHalfW, 198.0f);
+    const D2D1_ROUNDED_RECT pillRc = D2D1::RoundedRect(pillBox, 10.0f, 10.0f);
     setSolid(0x181B23);
     g.rt->FillRoundedRectangle(pillRc, g.solid);
     setSolid(0x2B2F3B);
     g.rt->DrawRoundedRectangle(pillRc, g.solid, 1.0f);
-    drawText(g.fmtSmallCenter.Get(), verPill, D2D1::RectF(cx - 32.0f, 178.0f, cx + 32.0f, 198.0f), 0xB8BECB);
+    drawText(g.fmtSmallCenter.Get(), verPill, pillBox, 0xB8BECB);
 
     drawDivider(226.0f, 440.0f);
 

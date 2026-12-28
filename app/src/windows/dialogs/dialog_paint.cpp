@@ -175,9 +175,6 @@ void paintDialogBackground(HDC dc, RECT client) {
             SelectObject(dc, old);
         }
 
-        const int footerTop = client.bottom - px(36);
-        fillSolid(dc, { px(14), footerTop, client.right - px(14), footerTop + 1 }, border);
-
         RECT footRc = { px(18), client.bottom - px(34), client.right - px(18), client.bottom - px(6) };
         HGDIOBJ old = SelectObject(dc, state.smallFont);
         SetTextColor(dc, muted);
@@ -238,9 +235,6 @@ void paintDialogBackground(HDC dc, RECT client) {
 
         for (int i = 0; i < rowCount; ++i) {
             const int ry = settingsRowTop(i);
-            if (i > 0) {
-                fillSolid(dc, { rowLeft, ry, rowRight, ry + 1 }, border);
-            }
             const RECT labels = { rowLeft, ry + px(4), rowLeft + px(340), ry + px(40) };
             if (!RectVisible(dc, &labels)) continue;
             RECT tRc = { rowLeft, ry + px(4), rowLeft + px(340), ry + px(22) };

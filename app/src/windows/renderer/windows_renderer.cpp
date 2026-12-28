@@ -227,7 +227,6 @@ HRESULT WindowsRenderer::resize(UINT width, UINT height, float dpi) {
     if (width != pixelWidth || height != pixelHeight) {
         hr = swapChain->ResizeBuffers(bufferCount, width, height, DXGI_FORMAT_UNKNOWN, 0);
         if (FAILED(hr)) return hr;
-        if (dcompDevice) dcompDevice->Commit();
     }
     pixelWidth = width;
     pixelHeight = height;
