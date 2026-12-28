@@ -1,17 +1,17 @@
-# Sweep App (`app/`)
+# Sweep app
 
-Native Windows x64 application package for Sweep (Zig 0.17.1 + C++23 / Win32 / D3D12 / ConPTY / `libghostty-vt`).
+This directory contains the native Windows x64 application package for Sweep. It uses Zig 0.17.1, C++23, Win32, Direct3D 12, ConPTY, and `libghostty-vt`.
 
 ## Structure
 
-- `build.zig` — Zig build configuration (`sweep.exe`, unit tests, C/C++ platform modules, and runtime DLL installation)
-- `src/zig/` — Core editor, workspace, terminal FFI, and application state
-- `src/windows/` — Win32 borderless frame, D3D12 + DirectWrite renderer, ConPTY backend, system helpers, and native modals
-- `vendor/` — Lua 5.4.8 source, `ghostty-vt.dll` + headers, and Windows `conpty.dll` + `OpenConsole.exe`
+- `build.zig` configures the Zig build for `sweep.exe`, unit tests, C and C++ platform modules, and runtime DLL installation.
+- `src/zig/` contains the core editor, workspace logic, terminal FFI, and application state.
+- `src/windows/` contains the Win32 borderless frame, the Direct3D 12 and DirectWrite renderer, the ConPTY backend, system helpers, and native modals.
+- `vendor/` holds the Lua 5.4.8 source, `ghostty-vt.dll` with its headers, and Windows `conpty.dll` with `OpenConsole.exe`.
 
 ## Commands
 
-With Zig 0.17.1 on your `PATH`, run these from `app/`:
+With Zig 0.17.1 on your `PATH`, run these commands from `app/`:
 
 ```powershell
 zig fmt --check build.zig build.zig.zon src tools
@@ -24,24 +24,24 @@ zig build run
 
 ## Terminal profiles
 
-In **Settings → Terminal**, choose the default shell for new terminals and which profiles appear in the terminal menu. **Auto** picks the first enabled profile. Use **Add Profile…** to register a local `.exe` with optional startup arguments. Hiding a profile does not remove it or affect running terminals.
+In Settings, open Terminal to choose the default shell for new terminals and select which profiles appear in the terminal menu. "Auto" picks the first enabled profile. Use "Add Profile..." to register a local `.exe` with optional startup arguments. Hiding a profile does not remove it or affect running terminals.
 
 ## Window backdrop
 
-In **Settings → Window Backdrop**, choose between **Off**, **Mica**, **Mica Alt** (default), and **Acrylic** on Windows 11. Windows 10 and unsupported configurations fall back cleanly to an opaque chrome. In `config.lua`, set `backdrop` to `"off"`, `"mica"`, `"mica_alt"`, or `"acrylic"`; legacy `transparent_background = true/false` still works.
+In Settings, open Window Backdrop to choose Off, Mica, Mica Alt as the default, or Acrylic on Windows 11. Windows 10 and unsupported configurations fall back to an opaque window frame. In `config.lua`, set `backdrop` to `"off"`, `"mica"`, `"mica_alt"`, or `"acrylic"`. The legacy `transparent_background` boolean still works.
 
 ## Word wrap
 
-**Settings → Word Wrap** automatically wraps long lines at word, code, and path boundaries with hanging continuation indentation. Wrapping only changes how lines are displayed; the file is not modified.
+In Settings, Word Wrap wraps long lines at word, code, and path boundaries with hanging continuation indentation. Wrapping changes only how lines appear on screen. Sweep does not modify the file.
 
-`Alt+Z` toggles automatic word wrap on and off. In `config.lua`, set `word_wrap` to `true` or `false`; legacy strings (`"off"`, `"on"`, `"wordWrapColumn"`, `"bounded"`) still work.
+Press `Alt+Z` to toggle word wrap. In `config.lua`, set `word_wrap` to `true` or `false`. Legacy string values `"off"`, `"on"`, `"wordWrapColumn"`, and `"bounded"` still work.
 
 ## EditorConfig
 
-Sweep reads `.editorconfig` when a document is opened or gets a new path (including Save As). Reopen a file to pick up configuration changes. Sweep looks from the file's directory up to `root = true` or the filesystem root. Closer files and later matching sections take precedence; `unset` falls back to Sweep's normal settings.
+Sweep reads `.editorconfig` when you open a document or give it a new path, including with Save As. Reopen a file to pick up configuration changes. Sweep searches from the file's directory up to `root = true` or the filesystem root. Closer files and later matching sections take precedence, and `unset` falls back to Sweep's normal settings.
 
-- Supports `indent_style` (`space` or `tab`), `indent_size` (1–16 or `tab`), and `tab_width` (1–16). Sweep uses one width: `indent_size` takes precedence for spaces, `tab_width` for tabs. Existing indentation is not rewritten.
-- Supports `end_of_line = lf` or `crlf` for new lines and normalizes existing line endings on save, after any formatter runs. `insert_final_newline = true` adds a missing newline; `false` leaves existing newlines alone. Save normalization skips files in large-file mode, leaves empty files empty, and preserves bare CR bytes.
-- Supports `trim_trailing_whitespace = true`, which removes trailing spaces and tabs from every line on save.
-- Supports `max_line_length` (1–4096 or `off`). Parsed from `.editorconfig` and preserved in document options.
-- Section patterns are case-sensitive and support literal names, `*`, `**`, and byte-wise `?`. Patterns without `/` match the basename at any depth; patterns with `/` match paths relative to the config directory. Character classes, escapes, CR-only line endings, and `charset` are not supported. Config files are UTF-8 (optional BOM) and limited to 64 KiB; patterns are limited to 256 bytes. EditorConfig never launches tools or changes a file's encoding.
+- `indent_style` accepts `space` or `tab`, `indent_size` accepts 1 to 16 or `tab`, and `tab_width` accepts 1 to 16. Sweep uses one width, so `indent_size` takes precedence for spaces and `tab_width` takes precedence for tabs. Sweep does not rewrite existing indentation.
+- `end_of_line` accepts `lf` or `crlf` for new lines and normalizes existing line endings on save after any formatter runs. Setting `insert_final_newline = true` adds a missing trailing newline, and `false` leaves existing newlines unchanged. Save normalization skips files in large-file mode, leaves empty files empty, and preserves bare CR bytes.
+- Setting `trim_trailing_whitespace = true` removes trailing spaces and tabs from every line on save.
+- `max_line_length` accepts 1 to 4096 or `off`. Sweep parses this value from `.editorconfig` and stores it in the document options.
+- Section patterns are case-sensitive and support literal names, `*`, `**`, and byte-wise `?`. Patterns without `/` match the basename at any depth, and patterns with `/` match paths relative to the config directory. Sweep does not support character classes, escapes, CR-only line endings, or `charset`. Config files must use UTF-8 with an optional BOM and stay within 64 KiB, and patterns stay within 256 bytes. EditorConfig never launches tools or changes a file's encoding.
