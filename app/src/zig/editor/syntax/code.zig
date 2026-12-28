@@ -38,6 +38,12 @@ pub fn tokenize(
         return tokenizeMarkdown(gpa, line, start_state, base_offset, out_tokens);
     }
 
+    if (out_tokens == null and stop == null and depth == 0) {
+        if (lang == .ts_js or lang == .c_cpp or lang == .hlsl or lang == .jsonc or lang == .go or lang == .java or lang == .rust or lang == .python) {
+            return advanceStateFast(lang, line, start_state);
+        }
+    }
+
     var state = start_state;
     var i: usize = 0;
     var ts_expr_depth: u8 = switch (start_state) {
@@ -432,4 +438,213 @@ fn findBlockCommentEnd(lang: Language, line: []const u8, from: usize) ?usize {
     }
     if (std.mem.indexOfPos(u8, line, from, "*/")) |pos| return pos + 2;
     return null;
+}
+
+/// Fast state-only scanner for off-screen lines. Skips straight across identifiers,
+/// whitespace, numbers, and operators to comment/string delimiters.
+fn advanceStateFast(lang: Language, line: []const u8, start_state: LexState) LexState {
+    // State-only scanning never allocates; use an empty fixed buffer to enforce that invariant.
+    var no_alloc = std.heap.FixedBufferAllocator.init(&.{});
+    const gpa = no_alloc.allocator();
+    var state = start_state;
+    var i: usize = 0;
+    var ts_expr_depth: u8 = switch (start_state) {
+        .ts_template_expr_1 => 1,
+        .ts_template_expr_2 => 2,
+        else => 0,
+    };
+
+    if (state == .block_comment) {
+        i = findBlockCommentEnd(lang, line, 0) orelse return .block_comment;
+        state = .normal;
+    } else if (state == .multiline_string) {
+        if (lang == .java) {
+            const res = strings.scanStringContent(gpa, .java, line, 0, .{ .quote = '"', .triple = true }, 0, null, 0) catch unreachable;
+            if (!res.closed) return .multiline_string;
+            i = res.next_i;
+            state = .normal;
+        } else {
+            return .multiline_string;
+        }
+    } else if (state == .ts_template) {
+        const res = strings.scanTsTemplate(gpa, line, 0, 0, null, 0, false) catch unreachable;
+        if (res.end_state != .normal) return res.end_state;
+        i = res.next_i;
+        state = .normal;
+    } else if (state == .go_raw_string) {
+        const close = std.mem.indexOfScalar(u8, line, '`') orelse return .go_raw_string;
+        i = close + 1;
+        state = .normal;
+    } else if (strings.isPyTripleState(state)) {
+        const cfg = strings.pyStateConfig(state);
+        const res = strings.scanStringContent(gpa, .python, line, 0, cfg, 0, null, 0) catch unreachable;
+        if (!res.closed) return state;
+        i = res.next_i;
+        state = .normal;
+    } else if (state == .rust_raw_0 or state == .rust_raw_1) {
+        const hashes: usize = if (state == .rust_raw_1) 1 else 0;
+        const res = strings.scanRustRawString(gpa, line, 0, hashes, 0, null, 0, false) catch unreachable;
+        if (!res.closed) return state;
+        i = res.next_i;
+        state = .normal;
+    }
+
+    const specials: []const u8 = switch (lang) {
+        .ts_js, .go => "/\"'`",
+        .python => "#\"'",
+        .c_cpp, .hlsl, .jsonc, .java, .rust => "/\"'",
+        else => unreachable,
+    };
+
+    while (i < line.len) {
+        const hit = if (ts_expr_depth > 0)
+            std.mem.indexOfAnyPos(u8, line, i, "/\"'`{}")
+        else
+            std.mem.indexOfAnyPos(u8, line, i, specials);
+        const pos = hit orelse break;
+        const ch = line[pos];
+
+        if (ts_expr_depth > 0 and (ch == '{' or ch == '}')) {
+            if (ch == '{') {
+                if (ts_expr_depth < 255) ts_expr_depth += 1;
+                i = pos + 1;
+                continue;
+            }
+            ts_expr_depth -= 1;
+            if (ts_expr_depth == 0) {
+                const res = strings.scanTsTemplate(gpa, line, pos + 1, 0, null, 0, false) catch unreachable;
+                if (res.end_state != .normal) return res.end_state;
+                i = res.next_i;
+                continue;
+            }
+            i = pos + 1;
+            continue;
+        }
+
+        if (ch == '#' and lang == .python) break;
+
+        if (ch == '/') {
+            if (pos + 1 < line.len) {
+                const next = line[pos + 1];
+                if (next == '/' and lang.hasSlashLineComment()) break;
+                if (next == '*' and lang.hasSlashBlockComment()) {
+                    i = findBlockCommentEnd(lang, line, pos + 2) orelse return .block_comment;
+                    continue;
+                }
+            }
+            i = pos + 1;
+            continue;
+        }
+
+        if (ch == '`') {
+            if (lang == .ts_js) {
+                const res = strings.scanTsTemplate(gpa, line, pos, 0, null, 0, true) catch unreachable;
+                if (res.end_state != .normal) return res.end_state;
+                i = res.next_i;
+                continue;
+            }
+            // Go raw string.
+            const close = std.mem.indexOfScalarPos(u8, line, pos + 1, '`') orelse return .go_raw_string;
+            i = close + 1;
+            continue;
+        }
+
+        // Single or double quote.
+        if (lang == .python) {
+            // Check optional string prefix immediately preceding the quote (`f`, `r`, `fr`, `rf`, `br`, `rb`, `b`, `u`).
+            var is_f = false;
+            var is_raw = false;
+            if (pos > 0) {
+                const p1 = std.ascii.toLower(line[pos - 1]);
+                if (pos >= 2) {
+                    const p2 = std.ascii.toLower(line[pos - 2]);
+                    const valid2 = (p2 == 'f' and p1 == 'r') or (p2 == 'r' and p1 == 'f') or (p2 == 'b' and p1 == 'r') or (p2 == 'r' and p1 == 'b');
+                    if (valid2 and (pos == 2 or !keywords.isIdentChar(line[pos - 3]))) {
+                        is_f = (p2 == 'f' or p1 == 'f');
+                        is_raw = (p2 == 'r' or p1 == 'r');
+                    } else if ((p1 == 'f' or p1 == 'r' or p1 == 'b' or p1 == 'u') and !keywords.isIdentChar(line[pos - 2])) {
+                        is_f = (p1 == 'f');
+                        is_raw = (p1 == 'r');
+                    }
+                } else if (p1 == 'f' or p1 == 'r' or p1 == 'b' or p1 == 'u') {
+                    is_f = (p1 == 'f');
+                    is_raw = (p1 == 'r');
+                }
+            }
+            const is_triple = pos + 2 < line.len and line[pos + 1] == ch and line[pos + 2] == ch;
+            const cfg = strings.StringCfg{
+                .quote = ch,
+                .triple = is_triple,
+                .raw = is_raw,
+                .interpolated = is_f,
+                .multiline = is_triple,
+            };
+            const open_len: usize = if (is_triple) 3 else 1;
+            const res = strings.scanStringContent(gpa, .python, line, pos + open_len, cfg, 0, null, 0) catch unreachable;
+            if (!res.closed and is_triple) return strings.pyTripleStateFor(ch, is_f, is_raw);
+            i = res.next_i;
+            continue;
+        }
+
+        if (lang == .rust and ch == '"') {
+            var hashes: usize = 0;
+            var p = pos;
+            while (p > 0 and line[p - 1] == '#') : (p -= 1) hashes += 1;
+            if (p > 0 and line[p - 1] == 'r') {
+                const start_ok = p == 1 or !keywords.isIdentChar(line[p - 2]) or (p >= 2 and (line[p - 2] == 'b' or line[p - 2] == 'c') and (p == 2 or !keywords.isIdentChar(line[p - 3])));
+                if (start_ok) {
+                    const res = strings.scanRustRawString(gpa, line, p, hashes, 0, null, 0, true) catch unreachable;
+                    if (!res.closed) return if (hashes == 1) .rust_raw_1 else .rust_raw_0;
+                    i = res.next_i;
+                    continue;
+                }
+            }
+        }
+
+        if (lang == .java and ch == '"' and pos + 2 < line.len and line[pos + 1] == '"' and line[pos + 2] == '"') {
+            const res = strings.scanStringContent(gpa, .java, line, pos + 3, .{ .quote = '"', .triple = true, .multiline = true }, 0, null, 0) catch unreachable;
+            if (!res.closed) return .multiline_string;
+            i = res.next_i;
+            continue;
+        }
+
+        if ((lang == .c_cpp or lang == .hlsl) and ch == '"') {
+            var is_raw = false;
+            var is_interp = false;
+            if (pos > 0) {
+                const p1 = line[pos - 1];
+                if (pos >= 2 and ((line[pos - 2] == '$' and p1 == '@') or (line[pos - 2] == '@' and p1 == '$'))) {
+                    is_raw = true;
+                    is_interp = true;
+                } else if (p1 == '@' or (p1 == 'R' and (pos == 1 or !keywords.isIdentChar(line[pos - 2])))) {
+                    is_raw = true;
+                } else if (p1 == '$') {
+                    is_interp = true;
+                }
+            }
+            const res = strings.scanStringContent(gpa, lang, line, pos + 1, .{ .quote = '"', .raw = is_raw, .interpolated = is_interp }, 0, null, 0) catch unreachable;
+            i = res.next_i;
+            continue;
+        }
+
+        // Standard single-line string/char literal with backslash escapes.
+        var j = pos + 1;
+        while (j < line.len) {
+            const s = line[j];
+            if (s == '\\') {
+                j += if (j + 1 < line.len) 2 else 1;
+                continue;
+            }
+            if (s == ch) {
+                j += 1;
+                break;
+            }
+            j += 1;
+        }
+        i = j;
+    }
+
+    if (ts_expr_depth == 1) return .ts_template_expr_1;
+    if (ts_expr_depth >= 2) return .ts_template_expr_2;
+    return .normal;
 }

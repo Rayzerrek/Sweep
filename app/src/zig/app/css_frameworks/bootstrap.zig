@@ -261,10 +261,12 @@ pub fn collect(token: []const u8, collector: anytype) void {
     var label_buf: [64]u8 = undefined;
     var css_buf: [96]u8 = undefined;
 
+    const matchesSubseqCI = @TypeOf(collector.*).matchesSubseqCI;
     for (bs_spacing_prefixes) |sp| {
         if (token.len > 0 and !std.ascii.startsWithIgnoreCase(sp.prefix, token) and !std.ascii.startsWithIgnoreCase(token, sp.prefix)) continue;
         for (bs_spacing_steps) |step| {
             const lbl = std.fmt.bufPrint(&label_buf, "{s}{s}", .{ sp.prefix, step.key }) catch continue;
+            if (!matchesSubseqCI(token, lbl)) continue;
             const css = std.fmt.bufPrint(&css_buf, "{s}: {s} !important;", .{ sp.prop, step.val }) catch continue;
             collector.offer("Bootstrap", lbl, css, 12);
         }
@@ -276,6 +278,7 @@ pub fn collect(token: []const u8, collector: anytype) void {
             var n: usize = 1;
             while (n <= 12) : (n += 1) {
                 const lbl = std.fmt.bufPrint(&label_buf, "col-{s}{d}", .{ bp, n }) catch continue;
+                if (!matchesSubseqCI(token, lbl)) continue;
                 const css = std.fmt.bufPrint(&css_buf, "Grid {d}/12 columns", .{n}) catch continue;
                 collector.offer("Bootstrap", lbl, css, 12);
             }

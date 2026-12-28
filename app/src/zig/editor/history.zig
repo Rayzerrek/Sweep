@@ -24,6 +24,8 @@ pub const EditOp = struct {
 
 pub const UndoGroup = struct {
     ops: std.ArrayList(EditOp),
+    payload: []u8 = &.{},
+    typing_buf: std.ArrayList(u8) = .empty,
     before_cursors: []Selection,
     before_primary: usize,
     after_cursors: []Selection,
@@ -35,7 +37,13 @@ pub const UndoGroup = struct {
     after_seq: u64,
 
     pub fn deinit(self: *UndoGroup, gpa: std.mem.Allocator) void {
-        for (self.ops.items) |op| op.deinit(gpa);
+        if (self.payload.len > 0) {
+            gpa.free(self.payload);
+        } else if (self.typing_buf.capacity > 0) {
+            self.typing_buf.deinit(gpa);
+        } else {
+            for (self.ops.items) |op| op.deinit(gpa);
+        }
         self.ops.deinit(gpa);
         if (self.before_cursors.len > 0) gpa.free(self.before_cursors);
         if (self.after_cursors.len > 0) gpa.free(self.after_cursors);
@@ -93,6 +101,22 @@ pub const History = struct {
         timestamp_ms: i64,
         line_hint: usize,
     ) !void {
+        return self.recordWithPayload(gpa, ops, &.{}, before_cursors, before_primary, after_cursors, after_primary, kind, timestamp_ms, line_hint);
+    }
+
+    pub fn recordWithPayload(
+        self: *History,
+        gpa: std.mem.Allocator,
+        ops: std.ArrayList(EditOp),
+        payload: []u8,
+        before_cursors: []const Selection,
+        before_primary: usize,
+        after_cursors: []const Selection,
+        after_primary: usize,
+        kind: EditKind,
+        timestamp_ms: i64,
+        line_hint: usize,
+    ) !void {
         // Coalesce contiguous single-op typing within 500ms on the same line, never across a save point.
         if (kind == .typing and self.current_seq != self.saved_seq and ops.items.len == 1 and self.undo_stack.items.len > 0) {
             var last = &self.undo_stack.items[self.undo_stack.items.len - 1];
@@ -106,12 +130,26 @@ pub const History = struct {
                 {
                     const after = try gpa.dupe(Selection, after_cursors);
                     errdefer gpa.free(after);
-                    const combined = try gpa.alloc(u8, prev_op.inserted.len + new_op.inserted.len);
-                    @memcpy(combined[0..prev_op.inserted.len], prev_op.inserted);
-                    @memcpy(combined[prev_op.inserted.len..], new_op.inserted);
-                    gpa.free(prev_op.inserted);
-                    prev_op.inserted = combined;
-                    gpa.free(new_op.inserted);
+                    if (last.typing_buf.capacity == 0) {
+                        const old_len = prev_op.inserted.len;
+                        try last.typing_buf.ensureTotalCapacity(gpa, @max(64, old_len + new_op.inserted.len));
+                        last.typing_buf.appendSliceAssumeCapacity(prev_op.inserted);
+                        const old_inserted = prev_op.inserted;
+                        prev_op.inserted = last.typing_buf.items;
+                        if (last.payload.len > 0) {
+                            gpa.free(last.payload);
+                            last.payload = &.{};
+                        } else if (old_len > 0) {
+                            gpa.free(old_inserted);
+                        }
+                    }
+                    try last.typing_buf.appendSlice(gpa, new_op.inserted);
+                    prev_op.inserted = last.typing_buf.items;
+                    if (payload.len > 0) {
+                        gpa.free(payload);
+                    } else if (new_op.inserted.len > 0) {
+                        gpa.free(new_op.inserted);
+                    }
                     var mut_ops = ops;
                     mut_ops.deinit(gpa);
 
@@ -140,6 +178,7 @@ pub const History = struct {
 
         self.undo_stack.appendAssumeCapacity(.{
             .ops = ops,
+            .payload = payload,
             .before_cursors = bc,
             .before_primary = before_primary,
             .after_cursors = ac,
@@ -172,17 +211,35 @@ pub const History = struct {
         errdefer group.deinit(gpa);
 
         var earliest: usize = table.totalBytes();
-        // Apply inverse operations in reverse order.
-        var i = group.ops.items.len;
-        while (i > 0) {
-            i -= 1;
-            const op = group.ops.items[i];
-            earliest = @min(earliest, op.offset);
-            if (op.inserted.len > 0) {
-                try table.delete(gpa, op.offset, op.inserted.len);
+        const ops = group.ops.items;
+        if (ops.len > 1) {
+            const batch = try gpa.alloc(PieceTable.BatchEdit, ops.len);
+            defer gpa.free(batch);
+            var delta: isize = 0;
+            for (0..ops.len) |idx| {
+                const op = ops[ops.len - 1 - idx];
+                earliest = @min(earliest, op.offset);
+                const start: usize = @intCast(@as(isize, @intCast(op.offset)) + delta);
+                batch[idx] = .{
+                    .start = start,
+                    .end = start + op.inserted.len,
+                    .text = op.deleted,
+                };
+                delta += @as(isize, @intCast(op.inserted.len)) - @as(isize, @intCast(op.deleted.len));
             }
-            if (op.deleted.len > 0) {
-                try table.insert(gpa, op.offset, op.deleted);
+            try table.applyBatchEdits(gpa, batch);
+        } else {
+            var i = ops.len;
+            while (i > 0) {
+                i -= 1;
+                const op = ops[i];
+                earliest = @min(earliest, op.offset);
+                if (op.inserted.len > 0) {
+                    try table.delete(gpa, op.offset, op.inserted.len);
+                }
+                if (op.deleted.len > 0) {
+                    try table.insert(gpa, op.offset, op.deleted);
+                }
             }
         }
 
@@ -202,13 +259,30 @@ pub const History = struct {
         errdefer group.deinit(gpa);
 
         var earliest: usize = table.totalBytes();
-        for (group.ops.items) |op| {
-            earliest = @min(earliest, op.offset);
-            if (op.deleted.len > 0) {
-                try table.delete(gpa, op.offset, op.deleted.len);
+        const ops = group.ops.items;
+        if (ops.len > 1) {
+            const batch = try gpa.alloc(PieceTable.BatchEdit, ops.len);
+            defer gpa.free(batch);
+            // `ops` is in descending original order; reversing gives ascending current coordinates.
+            for (0..ops.len) |idx| {
+                const op = ops[ops.len - 1 - idx];
+                earliest = @min(earliest, op.offset);
+                batch[idx] = .{
+                    .start = op.offset,
+                    .end = op.offset + op.deleted.len,
+                    .text = op.inserted,
+                };
             }
-            if (op.inserted.len > 0) {
-                try table.insert(gpa, op.offset, op.inserted);
+            try table.applyBatchEdits(gpa, batch);
+        } else {
+            for (ops) |op| {
+                earliest = @min(earliest, op.offset);
+                if (op.deleted.len > 0) {
+                    try table.delete(gpa, op.offset, op.deleted.len);
+                }
+                if (op.inserted.len > 0) {
+                    try table.insert(gpa, op.offset, op.inserted);
+                }
             }
         }
 

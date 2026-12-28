@@ -19,12 +19,13 @@ pub fn render(
     focused: bool,
     cp: theme.ChromePalette,
     m: settings_mod.UiMetrics,
+    pane_alpha: u8,
 ) void {
     const tid = pane.terminal_id orelse return;
     const term = app.findTerminal(tid) orelse return;
     const b = pane.bounds;
     const pane_rad: f32 = if (m.pane_gap > 1) 6 else 0;
-    platform.drawRoundedRect(b.x, b.y, b.width, b.height, pane_rad, 0, cp.pane_bg, 255);
+    platform.drawRoundedRect(b.x, b.y, b.width, b.height, pane_rad, 0, cp.pane_bg, pane_alpha);
 
     platform.pushClip(b.x, b.y, b.width, b.height);
     defer platform.popClip();

@@ -205,10 +205,6 @@ void paintDialogBackground(HDC dc, RECT client) {
         SelectObject(dc, old);
 
         const int rowLeft = px(24);
-        const int rowRight = client.right - px(24);
-        fillSolid(dc, { rowLeft, px(96), rowRight, px(96) + 1 }, border);
-        const int footerTop = settingsFooterTop(client.bottom);
-        fillSolid(dc, { rowLeft, footerTop, rowRight, footerTop + 1 }, border);
 
         struct RowLabel { const wchar_t* title; const wchar_t* desc; };
         const RowLabel editorRows[] = {
@@ -217,13 +213,11 @@ void paintDialogBackground(HDC dc, RECT client) {
             { L"Editor Font Size", L"Code font size in DIP (9 - 32)" },
             { L"Tab Size", L"Spaces per indentation level (2 - 8)" },
             { L"Insert Spaces", L"Insert spaces when pressing Tab" },
-            { L"Print Width", L"Preferred maximum line length in columns (40 - 240)" },
-            { L"Print Width Guide", L"Show a vertical guide at the print width column" },
-            { L"Word Wrap", L"Wrap at the window, the print width, or whichever is narrower" },
+            { L"Word Wrap", L"Automatically wrap long lines at word and code boundaries" },
             { L"Line Numbers", L"Show line numbers beside the code" },
             { L"Active Line Highlight", L"Highlight the line that contains the cursor" },
             { L"Cursor Blink", L"Blink the cursor in the active pane" },
-            { L"Mica Backdrop", L"Translucent Mica Alt backdrop on Windows 11" },
+            { L"Window Backdrop", L"Windows 11 backdrop material (Acrylic, Mica, Mica Alt)" },
         };
         const RowLabel terminalRows[] = {
             { L"Terminal Font Size", L"Integrated ConPTY grid size in DIP (9 - 32)" },
@@ -253,7 +247,6 @@ void paintDialogBackground(HDC dc, RECT client) {
             if (state.settingsPage == setting.page) drawNumericSetting(dc, setting, client.right);
         }
         if (state.settingsPage == 1) {
-            fillSolid(dc, { rowLeft, px(194), rowRight, px(194) + 1 }, border);
             drawEditFrame(dc, idShellName);
             drawEditFrame(dc, idShellPath);
             drawEditFrame(dc, idShellArgs);

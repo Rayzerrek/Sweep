@@ -29,6 +29,7 @@ const TerminalLinkHit = app_mod.TerminalLinkHit;
 pub fn onScroll(ctx: ?*anyopaque, delta_y: i32, delta_x: i32, x: f32, y: f32, mods: u32) callconv(.c) void {
     const app: *App = @ptrCast(@alignCast(ctx.?));
     ui_layout.dismissTabPath(app);
+    ui_layout.dismissPointerTooltip(app);
     if (app.completion_popup) |popup| {
         if (delta_y != 0 and popup.bounds.contains(x, y)) {
             const steps: usize = @max(1, @abs(@divTrunc(delta_y, 120))) * 3;
@@ -47,7 +48,7 @@ pub fn onScroll(ctx: ?*anyopaque, delta_y: i32, delta_x: i32, x: f32, y: f32, mo
     const now = platform.tickMs();
     const notches = @as(f32, @floatFromInt(delta_y)) / 120.0;
 
-    if (y >= 0 and y < app.settings.metrics().titlebar_height) {
+    if (y >= 0 and y < app.settings.metrics().titlebar_height and x >= ui_layout.effectiveSidebarWidth(app)) {
         const step: isize = if (delta_y != 0)
             (if (delta_y < 0) @as(isize, 1) else -1)
         else if (delta_x != 0)
@@ -137,7 +138,7 @@ fn editorOffsetAt(app: *App, doc: *Document, pane: *const PaneSlot, px: f32, py:
 
 fn sidebarVisibleRowAt(app: *const App, y: f32) ?usize {
     const m = app.settings.metrics();
-    const rel_y = y - (m.titlebar_height + 34.0) + app.sidebar_scroll;
+    const rel_y = y - m.titlebar_height + app.sidebar_scroll;
     if (rel_y < 0) return null;
     const raw_row: usize = @intFromFloat(@floor(rel_y / 24.0));
     const inserting = (app.sidebar_inline_kind == .new_file or app.sidebar_inline_kind == .new_folder);
@@ -163,15 +164,19 @@ fn hitSidebarAction(app: *const App, x: f32, y: f32) ?SidebarActionHit {
     const sb_w = ui_layout.effectiveSidebarWidth(app);
     if (sb_w <= 10.0 or !ui_layout.sidebarRect(app).contains(x, y)) return null;
     if (app.tree.root_path == null) {
-        if (y >= m.titlebar_height + 16.0 and y <= m.titlebar_height + 44.0) {
+        const btn_y = (m.titlebar_height - 28.0) * 0.5;
+        const full_w = @max(app.settings.sidebar_width, 140.0);
+        const slide_x = sb_w - full_w;
+        if (y >= btn_y and y <= btn_y + 28.0 and x >= slide_x + 14.0 and x <= slide_x + full_w - 14.0) {
             return .{ .kind = .open_folder };
         }
         return null;
     }
-    if (y < m.titlebar_height + 32.0) {
-        if (y < m.titlebar_height + 6.0 or y >= m.titlebar_height + 26.0) return null;
+    if (y < m.titlebar_height) {
+        const act_y = (m.titlebar_height - 20.0) * 0.5;
+        if (y < act_y or y >= act_y + 20.0) return null;
         for (app_mod.sidebar_header_actions, 0..) |kind, i| {
-            const hx = render_sidebar.headerActionX(sb_w, @intCast(i));
+            const hx = ui_layout.sidebarHeaderActionX(sb_w, @intCast(i));
             if (x >= hx and x < hx + 20.0) return .{ .kind = kind };
         }
         return null;
@@ -232,19 +237,21 @@ fn finishMiddleTabClick(app: *App, x: f32, y: f32) void {
     ui_layout.updateTabLayout(app);
     switch (app.tab_bar.hitTest(x, y)) {
         .tab, .close => |idx| {
-            const id = app.docs.items[idx].id;
-            if (id == close_id) lifecycle_workspace.closeDocById(app, id, false) catch {};
+            if (idx < app.docs.items.len) {
+                const id = app.docs.items[idx].id;
+                if (id == close_id) lifecycle_workspace.closeDocById(app, id, false) catch {};
+            }
         },
         else => {},
     }
 }
 
 pub fn clearPointerPress(app: *App) void {
-    if (app.dragging_divider_id != null) {
+    if (app.dragging_divider_id != null or app.dragging_sidebar_edge) {
         app.dragging_divider_id = null;
+        app.dragging_sidebar_edge = false;
         ui_layout.resizeTerminalPanes(app);
     }
-    app.dragging_sidebar_edge = false;
     app.selecting_editor = false;
     app.selecting_terminal_pane = null;
     app.terminal_mouse_captured_pane = null;
@@ -277,13 +284,14 @@ pub fn onCancelInput(ctx: ?*anyopaque) callconv(.c) void {
     lifecycle_terminal.setTerminalPaneHover(app, null);
     lifecycle_terminal.clearTerminalLinkHover(app);
     ui_layout.dismissTabPath(app);
+    ui_layout.dismissPointerTooltip(app);
     if (app.tab_bar.setHover(.none)) platform.c.sweep_window_invalidate();
 }
 
 pub fn openFocusedContextMenu(app: *App) void {
     const m = app.settings.metrics();
     if (app.sidebar_focused and app.tree.root_path != null) {
-        const anchor = m.titlebar_height + 34;
+        const anchor = m.titlebar_height;
         if (app.sidebar_selection.primary) |idx| {
             if (idx < app.tree.nodes.items.len) {
                 const row = std.mem.indexOfScalar(usize, app.tree.visible_indices.items, idx);
@@ -321,26 +329,31 @@ fn finishTitlebarClick(app: *App, x: f32, y: f32) void {
     if (!std.meta.eql(over, pressed)) return;
     switch (over) {
         .close => |idx| {
-            const id = app.docs.items[idx].id;
-            if (close_id == id) lifecycle_workspace.closeDocById(app, id, false) catch {};
+            if (idx < app.docs.items.len) {
+                const id = app.docs.items[idx].id;
+                if (close_id == id) lifecycle_workspace.closeDocById(app, id, false) catch {};
+            }
         },
+        .new_tab => ui_commands.executeCommand(app, .new_file),
         else => {},
     }
 }
 
 fn openPointerContextMenu(app: *App, x: f32, y: f32) void {
     const m = app.settings.metrics();
-    if (y < m.titlebar_height) {
+    if (y < m.titlebar_height and x >= ui_layout.effectiveSidebarWidth(app)) {
         ui_sidebar.cancelSidebarInline(app);
         ui_layout.updateTabLayout(app);
         switch (app.tab_bar.hitTest(x, y)) {
-            .tab, .close => |idx| ui_menus.openTabContextMenu(app, x, y, app.docs.items[idx].id),
+            .tab, .close => |idx| {
+                if (idx < app.docs.items.len) ui_menus.openTabContextMenu(app, x, y, app.docs.items[idx].id);
+            },
             else => {},
         }
         return;
     }
     if (ui_layout.effectiveSidebarWidth(app) > 10 and ui_layout.sidebarRect(app).contains(x, y) and app.tree.root_path != null) {
-        const vis_row_opt = if (y >= m.titlebar_height + 34) sidebarVisibleRowAt(app, y) else null;
+        const vis_row_opt = if (y >= m.titlebar_height) sidebarVisibleRowAt(app, y) else null;
         ui_sidebar.cancelSidebarInline(app);
         if (vis_row_opt) |row| {
             if (row < app.tree.visible_indices.items.len) {
@@ -515,8 +528,8 @@ fn handleLeftRelease(app: *App, x: f32, y: f32, mods: u32) void {
 
 fn isInsideActiveSidebarInline(app: *const App, x: f32, y: f32) bool {
     const m = app.settings.metrics();
-    if (!ui_layout.sidebarRect(app).contains(x, y) or y < m.titlebar_height + 34.0) return false;
-    const rel_y = y - (m.titlebar_height + 34.0) + app.sidebar_scroll;
+    if (!ui_layout.sidebarRect(app).contains(x, y) or y < m.titlebar_height) return false;
+    const rel_y = y - m.titlebar_height + app.sidebar_scroll;
     if (rel_y < 0) return false;
     const vis_row: usize = @intFromFloat(@floor(rel_y / 24.0));
     if (app.sidebar_inline_kind == .rename) {
@@ -628,7 +641,10 @@ fn handleEditorMouseDown(app: *App, leaf: *const PaneSlot, clicks: u32, x: f32, 
 pub fn onMouseButton(ctx: ?*anyopaque, btn: u32, down: bool, clicks: u32, x: f32, y: f32, mods: u32) callconv(.c) void {
     const app: *App = @ptrCast(@alignCast(ctx.?));
     defer lifecycle_workspace.resumeWorkspaceIndex(app);
-    if (down) ui_layout.dismissTabPath(app);
+    if (down) {
+        ui_layout.dismissTabPath(app);
+        ui_layout.dismissPointerTooltip(app);
+    }
     if (btn == 0 and handleCompletionMouseButton(app, down, x, y)) return;
     if (down) {
         ui_lsp.dismissCompletion(app);
@@ -709,7 +725,9 @@ pub fn onMouseButton(ctx: ?*anyopaque, btn: u32, down: bool, clicks: u32, x: f32
             ui_sidebar.cancelSidebarInline(app);
             ui_layout.updateTabLayout(app);
             switch (app.tab_bar.hitTest(x, y)) {
-                .tab, .close => |idx| app.middle_pressed_tab_doc = app.docs.items[idx].id,
+                .tab, .close => |idx| {
+                    app.middle_pressed_tab_doc = if (idx < app.docs.items.len) app.docs.items[idx].id else null;
+                },
                 else => app.middle_pressed_tab_doc = null,
             }
             return;
@@ -745,23 +763,37 @@ pub fn onMouseButton(ctx: ?*anyopaque, btn: u32, down: bool, clicks: u32, x: f32
         const inserting = app.sidebar_inline_kind != .rename;
         ui_sidebar.cancelSidebarInline(app);
         // The inserted row changes hit-testing when it disappears.
-        if (inserting and y >= m.titlebar_height + 34.0 and ui_layout.sidebarRect(app).contains(x, y)) return;
+        if (inserting and y >= m.titlebar_height and ui_layout.sidebarRect(app).contains(x, y)) return;
     }
 
+    const sb_w = ui_layout.effectiveSidebarWidth(app);
+    const on_sidebar_edge = app.settings.show_sidebar and sb_w > 10.0 and @abs(x - sb_w) <= 4.0;
+    const in_sidebar = sb_w > 10.0 and ui_layout.sidebarRect(app).contains(x, y);
+
     // Titlebar hits
-    if (y < m.titlebar_height) {
+    if (y < m.titlebar_height and !on_sidebar_edge and !in_sidebar) {
         app.sidebar_focused = false;
         ui_layout.updateTabLayout(app);
         const hit = app.tab_bar.hitTest(x, y);
         switch (hit) {
             .tab => |idx| {
-                app.tab_bar.beginDrag(app.docs.items[idx].id, idx, x);
-                ui_layout.selectTab(app, idx);
+                if (idx < app.docs.items.len) {
+                    app.tab_bar.beginDrag(app.docs.items[idx].id, idx, x);
+                    ui_layout.selectTab(app, idx);
+                }
             },
             .close => |idx| {
-                app.tab_bar.pressed = hit;
-                app.tab_bar.pressed_doc = app.docs.items[idx].id;
-                _ = app.tab_bar.setHover(hit);
+                if (idx < app.docs.items.len) {
+                    app.tab_bar.pressed = hit;
+                    app.tab_bar.pressed_doc = app.docs.items[idx].id;
+                    _ = app.tab_bar.setHover(hit);
+                    platform.c.sweep_window_invalidate();
+                }
+            },
+            .new_tab => {
+                app.tab_bar.pressed = .new_tab;
+                app.tab_bar.pressed_doc = null;
+                _ = app.tab_bar.setHover(.new_tab);
                 platform.c.sweep_window_invalidate();
             },
             .none => {},
@@ -785,12 +817,11 @@ pub fn onMouseButton(ctx: ?*anyopaque, btn: u32, down: bool, clicks: u32, x: f32
     }
 
     // Sidebar edge drag & sidebar clicks
-    const sb_w = ui_layout.effectiveSidebarWidth(app);
-    if (app.settings.show_sidebar and sb_w > 10.0 and @abs(x - sb_w) <= 4.0) {
+    if (on_sidebar_edge) {
         app.dragging_sidebar_edge = true;
         return;
     }
-    if (sb_w > 10.0 and ui_layout.sidebarRect(app).contains(x, y)) {
+    if (in_sidebar) {
         handleSidebarMouseDown(app, clicks, x, y, mods);
         return;
     }
@@ -867,8 +898,7 @@ fn handleActiveDrag(app: *App, x: f32, y: f32, mods: u32) ?u32 {
         app.settings.sidebar_width = std.math.clamp(x, 140.0, 480.0);
         app.sidebar_anim_width = app.settings.sidebar_width;
         app.sidebar_anim_active = false;
-        ui_layout.syncPlatformThemeAndMetrics(app);
-        ui_layout.layoutWorkspace(app);
+        ui_layout.layoutWorkspaceImpl(app, false);
         platform.c.sweep_window_invalidate();
         return platform.c.SWEEP_CURSOR_SIZE_WE;
     }
@@ -943,11 +973,7 @@ fn updateChromeHover(app: *App, x: f32, y: f32, sb_w: f32) scrollbar_mod.Target 
     var new_sb_row: ?usize = null;
     var new_sb_action: ?SidebarActionKind = null;
     if (sb_w > 10.0 and ui_layout.sidebarRect(app).contains(x, y)) {
-        if (app.tree.root_path == null) {
-            if (y >= m.titlebar_height + 16.0 and y <= m.titlebar_height + 44.0) {
-                new_sb_action = .open_folder;
-            }
-        } else if (y < m.titlebar_height + 32.0) {
+        if (app.tree.root_path == null or y < m.titlebar_height) {
             if (hitSidebarAction(app, x, y)) |hit| new_sb_action = hit.kind;
         } else if (sidebarVisibleRowAt(app, y)) |vis_i| {
             if (vis_i < app.tree.visible_indices.items.len) {
@@ -1028,6 +1054,7 @@ pub fn onMouseMove(ctx: ?*anyopaque, x: f32, y: f32, mods: u32) callconv(.c) u32
         }
         if (popup.containsAny(x, y)) {
             lifecycle_terminal.clearTerminalLinkHover(app);
+            ui_layout.dismissPointerTooltip(app);
             return platform.c.SWEEP_CURSOR_ARROW;
         }
     }
@@ -1035,11 +1062,14 @@ pub fn onMouseMove(ctx: ?*anyopaque, x: f32, y: f32, mods: u32) callconv(.c) u32
         lifecycle_terminal.setTerminalHover(app, null);
         lifecycle_terminal.setTerminalPaneHover(app, null);
         lifecycle_terminal.clearTerminalLinkHover(app);
+        ui_layout.dismissPointerTooltip(app);
         return platform.c.SWEEP_CURSOR_ARROW;
     }
-    if (handleActiveDrag(app, x, y, mods)) |cursor| return cursor;
+    if (handleActiveDrag(app, x, y, mods)) |cursor| {
+        ui_layout.dismissPointerTooltip(app);
+        return cursor;
+    }
 
-    const m = app.settings.metrics();
     const sb_w = ui_layout.effectiveSidebarWidth(app);
     const sb_target = updateChromeHover(app, x, y, sb_w);
 
@@ -1049,11 +1079,12 @@ pub fn onMouseMove(ctx: ?*anyopaque, x: f32, y: f32, mods: u32) callconv(.c) u32
     const terminal_hit = if (pane) |leaf| lifecycle_terminal.terminalButtonAt(leaf, x, y) else null;
     lifecycle_terminal.setTerminalHover(app, terminal_hit);
     const over_link = lifecycle_terminal.updateTerminalLinkHover(app, if (!in_term_pill and app.terminal_press == null) pane else null, x, y);
+    ui_layout.syncPointerTooltip(app);
     if (in_term_pill or terminal_hit != null or app.terminal_press != null) return platform.c.SWEEP_CURSOR_ARROW;
 
     if (sb_target != .none) return platform.c.SWEEP_CURSOR_ARROW;
 
-    if (app.settings.show_sidebar and sb_w > 10.0 and @abs(x - sb_w) <= 4.0 and y >= m.titlebar_height) {
+    if (app.settings.show_sidebar and sb_w > 10.0 and @abs(x - sb_w) <= 4.0) {
         return platform.c.SWEEP_CURSOR_SIZE_WE;
     }
     if (app.panes.hitTestDivider(x, y, 4.0)) |bid| {

@@ -681,6 +681,7 @@ pub fn onKey(ctx: ?*anyopaque, vk: u32, _: u32, mods: u32, down: bool) callconv(
     if (!down) return false;
     defer lifecycle_workspace.resumeWorkspaceIndex(app);
     ui_layout.dismissTabPath(app);
+    ui_layout.dismissPointerTooltip(app);
 
     const ctrl = (mods & platform.c.SWEEP_MOD_CTRL) != 0;
     const shift = (mods & platform.c.SWEEP_MOD_SHIFT) != 0;

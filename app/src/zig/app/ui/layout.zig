@@ -7,10 +7,13 @@ const theme = @import("../../workspace/theme.zig");
 const pane_tree = @import("../../workspace/pane_tree.zig");
 const term_sess = @import("../../terminal/terminal_session.zig");
 const scrollbar_mod = @import("../scrollbar.zig");
+const tooltip_mod = @import("../tooltip.zig");
 const motion = @import("../motion.zig");
 const app_mod = @import("../state.zig");
 const lifecycle_startup = @import("../lifecycle/startup.zig");
 const lifecycle_workspace = @import("../lifecycle/workspace.zig");
+const ui_lsp = @import("lsp_bridge.zig");
+const render_sidebar = @import("../render/sidebar.zig");
 
 const App = app_mod.App;
 const Document = doc_mod.Document;
@@ -92,7 +95,9 @@ pub fn syncPlatformThemeAndMetrics(app: *const App) void {
     if (app.active_dialog != .none) {
         platform.c.sweep_dialog_set_palette(chrome);
     }
-    platform.c.sweep_window_set_caption_drag_region(180.0, 138.0, app.settings.metrics().titlebar_height);
+    const sb_w = effectiveSidebarWidth(app);
+    const drag_start = if (app.tab_bar.width > 0) app.tab_bar.captionStart() else sb_w + 180.0;
+    platform.c.sweep_window_set_caption_drag_region(sidebarCaptionDragEndX(app), drag_start, 138.0, app.settings.metrics().titlebar_height);
     for (app.terminals.items) |term| {
         term.applyTheme(t);
     }
@@ -153,19 +158,28 @@ pub fn workspaceRect(app: *const App) Rect {
     const m = app.settings.metrics();
     const sb_w = effectiveSidebarWidth(app);
     const x = sb_w + m.workspace_padding;
-    const y = m.titlebar_height + m.workspace_padding;
+    const y = m.titlebar_height;
     const w = @max(app.client_w - sb_w - m.workspace_padding * 2.0, 40.0);
-    const h = @max(app.client_h - m.titlebar_height - m.workspace_padding * 2.0, 40.0);
+    const h = @max(app.client_h - m.titlebar_height - m.workspace_padding, 40.0);
     return .{ .x = x, .y = y, .width = w, .height = h };
 }
 
+pub fn sidebarHeaderActionX(width: f32, action: u8) f32 {
+    return width - 96.0 + 22.0 * @as(f32, @floatFromInt(action));
+}
+
+pub fn sidebarCaptionDragEndX(app: *const App) f32 {
+    const sb_w = effectiveSidebarWidth(app);
+    if (sb_w <= 10.0 or app.tree.root_path == null) return 0.0;
+    return @max(0.0, sidebarHeaderActionX(sb_w, 0) - 4.0);
+}
+
 pub fn sidebarRect(app: *const App) Rect {
-    const m = app.settings.metrics();
     return .{
         .x = 0,
-        .y = m.titlebar_height,
+        .y = 0,
         .width = effectiveSidebarWidth(app),
-        .height = @max(app.client_h - m.titlebar_height, 0),
+        .height = @max(app.client_h, 0),
     };
 }
 
@@ -198,16 +212,14 @@ pub fn forgetPreferredColumns(app: *App) void {
 }
 
 fn wrapColumns(app: *const App, doc: *const Document, viewport_w: f32) ?u16 {
-    if (app.settings.word_wrap == .off or !wrap.supports(&doc.table)) return null;
+    if (!app.settings.word_wrap or app.ed_cell_w <= 0 or !wrap.supports(&doc.table)) return null;
     const available = viewport_w - gutterWidth(app, doc) - app.settings.metrics().code_padding_left - 16;
     const fit: u16 = @intFromFloat(std.math.clamp(@floor(available / app.ed_cell_w), 3, 4096));
     // Fit within the moving pane without spending a cold reflow on every frame.
-    const viewport_cols = if (app.sidebar_anim_active and fit > 8) fit - fit % 8 else fit;
-    return std.math.clamp(app.settings.word_wrap.column(doc.print_width, viewport_cols) orelse return null, 3, 4096);
+    return if (app.sidebar_anim_active and fit > 8) fit - fit % 8 else fit;
 }
 
-/// Horizontal content extent. Wrapped rows can still overflow the pane when
-/// `wordWrapColumn` wraps at a print width wider than the viewport.
+/// Horizontal content extent; wrapped rows fit within the viewport unless the pane is very narrow.
 fn editorHContentLen(app: *const App, doc: *const Document, rows: wrap.View, viewport_w: f32) f32 {
     const m = app.settings.metrics();
     // Same right margin wrapColumns reserves, so viewport-width wrapping never overflows.
@@ -306,9 +318,10 @@ pub fn editorHMetrics(app: *const App, leaf: *const PaneSlot, doc: *Document, ho
 
 pub fn sidebarScrollMetrics(app: *const App, hover_t: f32) scrollbar_mod.Metrics {
     const sr = sidebarRect(app);
+    const header_h = app.settings.metrics().titlebar_height;
     const extra: usize = if (app.sidebar_inline_kind == .new_file or app.sidebar_inline_kind == .new_folder) 1 else 0;
     const rows: f32 = @floatFromInt(app.tree.visible_indices.items.len + extra);
-    const vp = Rect{ .x = sr.x, .y = sr.y + 34.0, .width = @max(sr.width - 4.0, 0.0), .height = @max(sr.height - 34.0, 0.0) };
+    const vp = Rect{ .x = sr.x, .y = sr.y + header_h, .width = @max(sr.width - 4.0, 0.0), .height = @max(sr.height - header_h, 0.0) };
     return scrollbar_mod.computeVertical(vp, rows * 24.0 + 8.0, app.sidebar_scroll, hover_t, false);
 }
 
@@ -447,9 +460,11 @@ pub fn beginScrollbarInteraction(app: *App, sb: ScrollbarHit) void {
 }
 
 pub fn updateTabLayout(app: *App) void {
+    const m = app.settings.metrics();
     const pane = app.panes.focusedLeaf();
     const active_id = if (pane) |leaf| leaf.active_doc_id else null;
-    app.tab_bar.layout(app.docs.items, active_id, app.client_w, app.settings.metrics().titlebar_height, 138.0);
+    const left_x = effectiveSidebarWidth(app) + m.workspace_padding;
+    app.tab_bar.layout(app.docs.items, active_id, left_x, app.client_w, m.titlebar_height, 138.0);
 }
 
 pub fn selectTab(app: *App, idx: usize) void {
@@ -540,7 +555,7 @@ pub fn ensureCaretVisible(app: *App, doc: *Document, pane: *const PaneSlot) void
     const view_w = @max(vp.width - gutterWidth(app, doc) - m.code_padding_left - 16.0, app.ed_cell_w * 4.0);
     const vis_col = row.indent() + view.columnAt(row, head, app.gpa, &app.line_buf);
     const caret_x = @as(f32, @floatFromInt(vis_col)) * app.ed_cell_w;
-    // Wrapped rows only scroll sideways when the wrap column is wider than the pane.
+    // Wrapped rows only scroll sideways when the minimum wrap width exceeds the pane.
     const max_x = if (view.rows.cache != null) maxScrollX(app, doc, view.rows, vp.width) else std.math.inf(f32);
     if (caret_x < doc.scroll_x) {
         doc.scroll_x = caret_x;
@@ -572,6 +587,156 @@ pub fn editorHeaderHeight(app: *const App) f32 {
 
 pub fn dismissTabPath(app: *App) void {
     if (app.tab_bar.dismissPath()) platform.c.sweep_window_invalidate();
+}
+
+pub fn dismissPointerTooltip(app: *App) void {
+    if (app.tooltip.dismiss()) platform.c.sweep_window_invalidate();
+}
+
+fn resolvePointerTooltip(app: *App) ?tooltip_mod.Spec {
+    if (app.context_menu.is_open or app.active_dialog != .none or !platform.c.sweep_window_is_active()) return null;
+    const m = app.settings.metrics();
+
+    if (app.terminal_link_hover) |hit| {
+        const term = app.findTerminal(hit.terminal_id) orelse return null;
+        if (app.terminal_link_press != null or hit.viewport_revision != term.viewport_revision or term.snapshot_cols == 0) return null;
+        if (app.panes.zoomed_pane_id) |zoomed| {
+            if (zoomed != hit.pane_id) return null;
+        }
+        const pane = app.panes.findLeaf(hit.pane_id) orelse return null;
+        const col = hit.link.cells.start % term.snapshot_cols;
+        const row = hit.link.cells.start / term.snapshot_cols;
+        const uri = app.terminal_link_uri[0..hit.link.uri_len];
+        const key_hash = std.hash.Wyhash.hash(0, uri);
+        return .{
+            .key = (@as(u64, 1) << 40) | (key_hash & 0xFFFF_FFFF),
+            .anchor = .{
+                .x = pane.bounds.x + app_mod.terminal_pad_x + @as(f32, @floatFromInt(col)) * app.term_cell_w,
+                .y = pane.bounds.y + app_mod.terminal_pad_y + @as(f32, @floatFromInt(row)) * app.term_cell_h,
+                .width = app.term_cell_w,
+                .height = app.term_cell_h,
+            },
+            .label = uri,
+            .shortcut = "Click to open",
+            .dwell_ms = tooltip_mod.link_dwell_ms,
+            .prefer_above = true,
+        };
+    }
+
+    if (app.terminal_hover) |hit| {
+        if (app.terminal_press != null) return null;
+        const pane = app.panes.findLeaf(hit.pane_id) orelse return null;
+        if (pane.kind != .terminal) return null;
+        const btn = hit.button.bounds(pane.bounds) orelse return null;
+        const info = hit.button.tooltip();
+        return .{
+            .key = (@as(u64, 2) << 40) | (@as(u64, hit.pane_id) << 8) | @as(u64, @backingInt(hit.button)),
+            .anchor = btn,
+            .label = info.label,
+            .shortcut = info.shortcut,
+            .prefer_above = true,
+        };
+    }
+
+    if (app.hovered_sidebar_action) |kind| {
+        if (app.pressed_sidebar_btn != null) return null;
+        const sidebar = sidebarRect(app);
+        switch (kind) {
+            .header_new_file, .header_new_folder, .header_refresh, .header_close_folder => {
+                const label = switch (kind) {
+                    .header_new_file => "New File",
+                    .header_new_folder => "New Folder",
+                    .header_refresh => "Refresh File Tree",
+                    .header_close_folder => "Close Folder",
+                    else => unreachable,
+                };
+                const i = std.mem.indexOfScalar(app_mod.SidebarActionKind, &app_mod.sidebar_header_actions, kind) orelse return null;
+                const act_y = sidebar.y + (m.titlebar_height - 20.0) * 0.5;
+                return .{
+                    .key = (@as(u64, 3) << 40) | @as(u64, @backingInt(kind)),
+                    .anchor = .{ .x = sidebarHeaderActionX(sidebar.width, @intCast(i)), .y = act_y, .width = 20, .height = 20 },
+                    .label = label,
+                    .prefer_above = false,
+                };
+            },
+            .row_new_file, .row_rename, .row_delete => {
+                const vis_i = app.hovered_sidebar_row orelse return null;
+                const inserting = app.sidebar_inline_kind == .new_file or app.sidebar_inline_kind == .new_folder;
+                const shift_row: usize = if (inserting and vis_i >= app.sidebar_inline_insert_vis_idx) vis_i + 1 else vis_i;
+                const full_w = @max(app.settings.sidebar_width, 140.0);
+                const slide_x = sidebar.width - full_w;
+                const ry = sidebar.y + m.titlebar_height + @as(f32, @floatFromInt(shift_row)) * 24.0 - app.sidebar_scroll;
+                const label: []const u8 = switch (kind) {
+                    .row_new_file => "New File",
+                    .row_rename => "Rename",
+                    .row_delete => "Delete",
+                    else => unreachable,
+                };
+                const shortcut: []const u8 = switch (kind) {
+                    .row_rename => "F2",
+                    .row_delete => "Del",
+                    else => "",
+                };
+                return .{
+                    .key = (@as(u64, 4) << 40) | (@as(u64, vis_i) << 8) | @as(u64, @backingInt(kind)),
+                    .anchor = .{ .x = render_sidebar.rowActionX(slide_x, full_w, kind), .y = ry + 3.0, .width = 18, .height = 18 },
+                    .label = label,
+                    .shortcut = shortcut,
+                    .prefer_above = true,
+                };
+            },
+            else => {},
+        }
+    }
+
+    if (app.tab_bar.hovered == .new_tab and app.tab_bar.pressed == .none and app.tab_bar.drag_x == null) {
+        return .{
+            .key = @as(u64, 5) << 40,
+            .anchor = app.tab_bar.newTabRect(),
+            .label = "New Tab",
+            .shortcut = "Ctrl+N",
+            .prefer_above = false,
+        };
+    }
+
+    if (app.tab_bar.hovered == .close and app.tab_bar.pressed == .none and app.tab_bar.drag_x == null) {
+        const idx = app.tab_bar.hovered.close;
+        if (app.tab_bar.closeButtonRect(idx)) |rect| {
+            return .{
+                .key = (@as(u64, 6) << 40) | @as(u64, idx),
+                .anchor = rect,
+                .label = "Close Tab",
+                .shortcut = "Ctrl+W",
+                .prefer_above = false,
+            };
+        }
+    }
+
+    if (app.tab_bar.pathTooltip(app.docs.items)) |tip| {
+        const doc_id: u64 = if (app.tab_bar.path_visible) |pv| pv.doc_id else 0;
+        return .{
+            .key = (@as(u64, 7) << 40) | doc_id,
+            .anchor = .{ .x = tip.x, .y = 0, .width = app.tab_bar.width, .height = app.tab_bar.height },
+            .label = tip.path,
+            .width_limit = app.client_w,
+            .dwell_ms = 0,
+            .prefer_above = false,
+        };
+    }
+
+    return null;
+}
+
+pub fn syncPointerTooltip(app: *App) void {
+    const spec = resolvePointerTooltip(app);
+    const anim_on = platform.c.sweep_animations_enabled();
+    if (app.tooltip.setTarget(spec, platform.tickMs(), anim_on)) {
+        if (anim_on) platform.c.sweep_window_request_animation_frame();
+        platform.c.sweep_window_invalidate();
+    }
+    if (app.tooltip.nextWakeMs() != null) {
+        ui_lsp.rescheduleLspWake(app);
+    }
 }
 
 pub fn rememberCursor(app: *App, doc: *Document) void {

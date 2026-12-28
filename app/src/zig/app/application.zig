@@ -105,7 +105,6 @@ pub fn run(app: *App, smoke_test: bool) !i32 {
         break :blk config_mod.Config{};
     };
     app.settings = cfg.editor;
-    if (app.settings.word_wrap != .off) app.word_wrap_on_mode = app.settings.word_wrap;
     // The last choice made in the app overrides the Lua startup default.
     if (!smoke_test) {
         switch (platform.c.sweep_theme_preference()) {
@@ -172,7 +171,7 @@ pub fn run(app: *App, smoke_test: bool) !i32 {
         .smoke_test_file_changes = if (smoke_test) onSmokeTestFileChanges else null,
     };
 
-    platform.c.sweep_window_set_transparent_background(app.settings.transparent_background);
+    platform.c.sweep_window_set_backdrop_mode(@backingInt(app.settings.backdrop));
     platform.c.sweep_window_set_mouse_hide_while_typing(app.settings.mouse_hide_while_typing);
     ui_layout.syncPlatformThemeAndMetrics(app);
     ui_layout.applyFontSettings(app);
@@ -390,6 +389,7 @@ fn onTick(ctx: ?*anyopaque) callconv(.c) void {
 
     if (app.tab_bar.tick(dt_s, anim_on)) any_anim = true;
     if (app.tab_bar.tickPath(dt_ms, anim_on)) any_anim = true;
+    if (app.tooltip.tick(dt_ms, anim_on)) any_anim = true;
     if (app.scrollbars.tick(now)) any_anim = true;
     if (app.context_menu.isAnimating(now_ms, anim_on)) any_anim = true;
 

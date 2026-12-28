@@ -104,7 +104,6 @@ pub const ServerAttachment = struct {
             return;
         }
         if (self.changes.items.len >= types.max_changes) return error.ChangeTooLarge;
-        self.insertion_end = if (start == end) start + text.len else null;
         const first = cached_first.* orelse blk: {
             const pos = uri_mod.positionAt(table, start) orelse return error.InvalidPosition;
             cached_first.* = pos;
@@ -118,6 +117,7 @@ pub const ServerAttachment = struct {
         const offset = self.text.items.len;
         try self.text.appendSlice(gpa, text);
         try self.changes.append(gpa, .{ .range = .{ .start = first, .end = last }, .offset = offset, .len = text.len });
+        self.insertion_end = if (start == end) start + text.len else null;
     }
 };
 
@@ -242,16 +242,29 @@ pub const OpenDoc = struct {
 
     pub fn beforeChange(context: *anyopaque, table: *const PieceTable, start: usize, end: usize, text: []const u8) void {
         const self: *OpenDoc = @ptrCast(@alignCast(context));
-        const delta: isize = @as(isize, @intCast(text.len)) - @as(isize, @intCast(end - start));
-        const delta_lines: isize = @as(isize, @intCast(std.mem.count(u8, text, "\n"))) -
-            @as(isize, @intCast(uri_mod.countNewlinesInRange(table, start, end)));
-        const edit_line = table.offsetToLineCol(start).line;
+        var has_diags = self.diagnostics.items.len != 0;
+        var has_inc = false;
+        for (self.sliceConst()) |att| {
+            if (att.diagnostics.items.len != 0) has_diags = true;
+            if (att.opened and att.incremental and !att.collapsed) has_inc = true;
+            if (has_diags and has_inc) break;
+        }
+        if (!has_diags and !has_inc) return;
 
-        shiftDiagSlice(self.diagnostics.items, start, end, text.len, delta, delta_lines, edit_line);
+        if (has_diags) {
+            const delta: isize = @as(isize, @intCast(text.len)) - @as(isize, @intCast(end - start));
+            const delta_lines: isize = @as(isize, @intCast(std.mem.count(u8, text, "\n"))) -
+                @as(isize, @intCast(uri_mod.countNewlinesInRange(table, start, end)));
+            const edit_line = table.offsetToLineCol(start).line;
+            shiftDiagSlice(self.diagnostics.items, start, end, text.len, delta, delta_lines, edit_line);
+            for (self.slice()) |*att| {
+                shiftDiagSlice(att.diagnostics.items, start, end, text.len, delta, delta_lines, edit_line);
+            }
+        }
+        if (!has_inc) return;
         var cached_first: ?Position = null;
         var cached_last: ?Position = null;
         for (self.slice()) |*att| {
-            shiftDiagSlice(att.diagnostics.items, start, end, text.len, delta, delta_lines, edit_line);
             if (!att.opened or !att.incremental or att.collapsed) continue;
             att.queueChangeCached(self.gpa, table, start, end, text, &cached_first, &cached_last) catch {
                 // Keep incremental protocol semantics: replace the last transmitted range at flush.

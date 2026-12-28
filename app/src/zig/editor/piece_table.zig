@@ -54,6 +54,7 @@ pub const PieceTable = struct {
     original_newlines_are_blocks: bool = false,
     original_max_line_bytes: usize = 0,
     add: std.ArrayList(u8),
+    add_newlines: std.ArrayList(u32) = .empty,
     pieces: std.ArrayList(Piece),
     total_bytes: usize,
     total_line_breaks: usize,
@@ -170,6 +171,7 @@ pub const PieceTable = struct {
         gpa.free(self.original);
         gpa.free(self.original_newlines);
         self.add.deinit(gpa);
+        self.add_newlines.deinit(gpa);
         self.pieces.deinit(gpa);
         self.wrap_cache.deinit(gpa);
         self.* = undefined;
@@ -242,9 +244,184 @@ pub const PieceTable = struct {
                 return @intCast(hi - lo);
             },
             .add => {
-                const slice = self.add.items[start .. start + len];
-                return @intCast(std.mem.countScalar(u8, slice, '\n'));
+                const lo = lowerBound(self.add_newlines.items, start);
+                const hi = lowerBound(self.add_newlines.items, start + len);
+                return @intCast(hi - lo);
             },
+        }
+    }
+
+    fn appendAddBytesAssumeCapacity(self: *PieceTable, add_start: usize, text: []const u8) u32 {
+        self.add.appendSliceAssumeCapacity(text);
+        var count: u32 = 0;
+        var idx: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, text, idx, '\n')) |nl| {
+            self.add_newlines.appendAssumeCapacity(@intCast(add_start + nl));
+            count += 1;
+            idx = nl + 1;
+        }
+        return count;
+    }
+
+    pub const BatchEdit = struct {
+        start: usize,
+        end: usize,
+        text: []const u8,
+    };
+
+    /// Applies ascending, non-overlapping edits in a single O(P + M) pass.
+    pub fn applyBatchEdits(self: *PieceTable, gpa: std.mem.Allocator, edits: []const BatchEdit) !void {
+        if (edits.len == 0) return;
+        if (edits.len == 1) {
+            const edit = edits[0];
+            if (edit.end > edit.start) try self.delete(gpa, edit.start, edit.end - edit.start);
+            if (edit.text.len > 0) try self.insert(gpa, edit.start, edit.text);
+            return;
+        }
+        var inserted_bytes: usize = 0;
+        var added_breaks: usize = 0;
+        for (edits) |edit| {
+            inserted_bytes += edit.text.len;
+            if (edit.text.len > 0) added_breaks += std.mem.countScalar(u8, edit.text, '\n');
+        }
+        if (self.add.items.len + inserted_bytes > std.math.maxInt(u32)) return error.FileTooLarge;
+        try self.add.ensureUnusedCapacity(gpa, inserted_bytes);
+        try self.add_newlines.ensureUnusedCapacity(gpa, added_breaks);
+        var scratch: std.ArrayList(Piece) = .empty;
+        defer scratch.deinit(gpa);
+        try scratch.ensureTotalCapacity(gpa, self.pieces.items.len + 2 * edits.len);
+        self.applyBatchEditsWithScratch(edits, &scratch);
+    }
+
+    /// Non-allocating variant; caller must have reserved `add`, `add_newlines`, and `scratch`.
+    pub fn applyBatchEditsWithScratch(self: *PieceTable, edits: []const BatchEdit, scratch: *std.ArrayList(Piece)) void {
+        if (edits.len == 0) return;
+        if (self.change_observer) |observer| {
+            var idx = edits.len;
+            while (idx != 0) {
+                idx -= 1;
+                const edit = edits[idx];
+                observer.before(observer.context, self, edit.start, edit.end, edit.text);
+            }
+        }
+        const track_wrap = self.wrap_cache.hasCache();
+        const wrap_first_line = if (track_wrap) self.offsetToLineCol(edits[0].start).line else 0;
+        const wrap_old_last_line = if (track_wrap) self.offsetToLineCol(edits[edits.len - 1].end).line else 0;
+        const old_total_breaks = self.total_line_breaks;
+
+        scratch.clearRetainingCapacity();
+        const old_pieces = self.pieces.items;
+        var pi: usize = 0;
+        var in_piece: usize = 0;
+        var cur_off: usize = 0;
+        var out_off: usize = 0;
+        var out_line: usize = 0;
+
+        const appendPiece = struct {
+            fn call(dst: *std.ArrayList(Piece), p: Piece, off: *usize, line: *usize) void {
+                if (p.len == 0) return;
+                if (dst.items.len > 0) {
+                    const last = &dst.items[dst.items.len - 1];
+                    if (last.source == p.source and last.start + last.len == p.start) {
+                        last.len += p.len;
+                        last.line_breaks += p.line_breaks;
+                        off.* += p.len;
+                        line.* += p.line_breaks;
+                        return;
+                    }
+                }
+                var out_p = p;
+                out_p.doc_offset = off.*;
+                out_p.doc_line = line.*;
+                dst.appendAssumeCapacity(out_p);
+                off.* += p.len;
+                line.* += p.line_breaks;
+            }
+        }.call;
+
+        for (edits) |edit| {
+            // Emit kept bytes from `cur_off` to `edit.start`.
+            while (cur_off < edit.start and pi < old_pieces.len) {
+                const p = old_pieces[pi];
+                const avail = p.len - in_piece;
+                const take = @min(avail, edit.start - cur_off);
+                const brks = if (take == p.len and in_piece == 0)
+                    p.line_breaks
+                else
+                    self.countNewlines(p.source, p.start + in_piece, take);
+                appendPiece(scratch, .{
+                    .source = p.source,
+                    .start = p.start + in_piece,
+                    .len = take,
+                    .line_breaks = brks,
+                }, &out_off, &out_line);
+                cur_off += take;
+                in_piece += take;
+                if (in_piece == p.len) {
+                    pi += 1;
+                    in_piece = 0;
+                }
+            }
+
+            // Emit inserted text into `.add`.
+            if (edit.text.len > 0) {
+                const add_start = self.add.items.len;
+                const added_breaks = self.appendAddBytesAssumeCapacity(add_start, edit.text);
+                appendPiece(scratch, .{
+                    .source = .add,
+                    .start = add_start,
+                    .len = edit.text.len,
+                    .line_breaks = added_breaks,
+                }, &out_off, &out_line);
+            }
+
+            // Skip deleted bytes `[edit.start, edit.end)`.
+            while (cur_off < edit.end and pi < old_pieces.len) {
+                const p = old_pieces[pi];
+                const avail = p.len - in_piece;
+                const skip = @min(avail, edit.end - cur_off);
+                cur_off += skip;
+                in_piece += skip;
+                if (in_piece == p.len) {
+                    pi += 1;
+                    in_piece = 0;
+                }
+            }
+        }
+
+        // Emit tail after the last edit.
+        while (pi < old_pieces.len) {
+            const p = old_pieces[pi];
+            const take = p.len - in_piece;
+            const brks = if (take == p.len and in_piece == 0)
+                p.line_breaks
+            else
+                self.countNewlines(p.source, p.start + in_piece, take);
+            appendPiece(scratch, .{
+                .source = p.source,
+                .start = p.start + in_piece,
+                .len = take,
+                .line_breaks = brks,
+            }, &out_off, &out_line);
+            pi += 1;
+            in_piece = 0;
+        }
+
+        std.mem.swap(std.ArrayList(Piece), &self.pieces, scratch);
+        self.total_bytes = out_off;
+        self.total_line_breaks = out_line;
+        self.last_insert_end = null;
+        self.last_insert_piece = 0;
+        self.revision +%= 1;
+
+        if (track_wrap) {
+            const delta_lines = @as(isize, @intCast(out_line)) - @as(isize, @intCast(old_total_breaks));
+            const new_end_raw = @as(isize, @intCast(wrap_old_last_line + 1)) + delta_lines;
+            const new_end: usize = if (new_end_raw <= @as(isize, @intCast(wrap_first_line)))
+                wrap_first_line + 1
+            else
+                @intCast(new_end_raw);
+            self.wrap_cache.changed(wrap_first_line, wrap_old_last_line + 1, new_end);
         }
     }
 
@@ -262,8 +439,10 @@ pub const PieceTable = struct {
         const offset = @min(offset_in, self.total_bytes);
 
         const add_start = self.add.items.len;
-        try self.add.appendSlice(gpa, text);
+        if (add_start + text.len > std.math.maxInt(u32)) return error.FileTooLarge;
         const added_breaks = @as(u32, @intCast(std.mem.countScalar(u8, text, '\n')));
+        try self.add.ensureUnusedCapacity(gpa, text.len);
+        try self.add_newlines.ensureUnusedCapacity(gpa, added_breaks);
 
         // Coalesce sequential inserts at the exact end of the previous insert.
         if (self.last_insert_end) |last_end| {
@@ -271,6 +450,7 @@ pub const PieceTable = struct {
                 const piece = &self.pieces.items[self.last_insert_piece];
                 if (piece.doc_offset + piece.len == offset and piece.source == .add and piece.start + piece.len == add_start) {
                     self.notifyChange(offset, offset, text, added_breaks);
+                    _ = self.appendAddBytesAssumeCapacity(add_start, text);
                     self.revision +%= 1;
                     piece.len += text.len;
                     piece.line_breaks += added_breaks;
@@ -299,6 +479,7 @@ pub const PieceTable = struct {
             try self.pieces.ensureUnusedCapacity(gpa, extra);
             self.notifyChange(offset, offset, text, added_breaks);
         }
+        _ = self.appendAddBytesAssumeCapacity(add_start, text);
         var inserted_idx = loc.piece_idx;
         if (loc.piece_idx == self.pieces.items.len) {
             try self.pieces.append(gpa, new_piece);
@@ -519,15 +700,8 @@ pub const PieceTable = struct {
                 return piece.doc_offset + (self.originalNewlineAt(base + remaining) - piece.start);
             },
             .add => {
-                const slice = self.add.items[piece.start .. piece.start + piece.len];
-                var idx: usize = 0;
-                var seen: usize = 0;
-                while (std.mem.indexOfScalarPos(u8, slice, idx, '\n')) |found| {
-                    if (seen == remaining) return piece.doc_offset + found;
-                    seen += 1;
-                    idx = found + 1;
-                }
-                unreachable;
+                const base = lowerBound(self.add_newlines.items, piece.start);
+                return piece.doc_offset + (self.add_newlines.items[base + remaining] - piece.start);
             },
         }
     }

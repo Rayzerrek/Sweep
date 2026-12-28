@@ -33,14 +33,12 @@ pub fn makeUserSettingsStruct(app: *const App) platform.UserSettings {
     us.terminal_font_size = app.settings.terminal_font_size;
     us.tab_size = if (app.activeEditorDoc()) |d| lifecycle_workspace.effectiveTabSize(app, d.language) else app.settings.tab_size;
     us.insert_spaces = app.settings.insert_spaces;
-    us.print_width = app.settings.print_width;
-    us.show_print_width_guide = app.settings.show_print_width_guide;
-    us.word_wrap = @backingInt(app.settings.word_wrap);
+    us.word_wrap = app.settings.word_wrap;
     us.show_line_numbers = app.settings.show_line_numbers;
     us.highlight_active_line = app.settings.highlight_active_line;
     us.cursor_blink = app.settings.cursor_blink;
     us.theme_mode = @backingInt(app.settings.theme);
-    us.transparent_background = app.settings.transparent_background;
+    us.backdrop_mode = @backingInt(app.settings.backdrop);
     @memcpy(&us.font_family, &app.settings.font_family);
     return us;
 }
@@ -341,20 +339,17 @@ pub fn onDialogEvent(
                 app.settings.tab_size = new_tab_size;
             }
             app.settings.insert_spaces = us.insert_spaces;
-            app.settings.print_width = @intCast(std.math.clamp(us.print_width, settings_mod.min_print_width, settings_mod.max_print_width));
-            app.settings.show_print_width_guide = us.show_print_width_guide;
-            const new_wrap = std.enums.fromInt(settings_mod.WordWrap, us.word_wrap) orelse app.settings.word_wrap;
-            if (new_wrap != app.settings.word_wrap) {
-                app.settings.word_wrap = new_wrap;
-                if (new_wrap != .off) app.word_wrap_on_mode = new_wrap;
+            if (us.word_wrap != app.settings.word_wrap) {
+                app.settings.word_wrap = us.word_wrap;
                 ui_layout.forgetPreferredColumns(app);
             }
             app.settings.show_line_numbers = us.show_line_numbers;
             app.settings.highlight_active_line = us.highlight_active_line;
             app.settings.cursor_blink = us.cursor_blink;
-            if (app.settings.transparent_background != us.transparent_background) {
-                app.settings.transparent_background = us.transparent_background;
-                platform.c.sweep_window_set_transparent_background(us.transparent_background);
+            const new_backdrop = std.enums.fromInt(settings_mod.Backdrop, us.backdrop_mode) orelse app.settings.backdrop;
+            if (app.settings.backdrop != new_backdrop) {
+                app.settings.backdrop = new_backdrop;
+                platform.c.sweep_window_set_backdrop_mode(@backingInt(new_backdrop));
             }
             app.settings.setFontFamily(new_fam);
             const new_theme: theme.Choice = std.enums.fromInt(theme.Choice, us.theme_mode) orelse .auto;

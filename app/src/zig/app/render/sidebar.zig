@@ -44,10 +44,6 @@ fn drawFileIcon(x: f32, y: f32, icon: FileIcon, cp: theme.ChromePalette, sp: the
     platform.drawLine(x - 2, y - 1, x + 2, y - 1, 1, true, cp.text_muted, 175);
 }
 
-pub fn headerActionX(width: f32, action: u8) f32 {
-    return width - 96.0 + 22.0 * @as(f32, @floatFromInt(action));
-}
-
 pub fn rowActionX(slide_x: f32, full_w: f32, kind: app_mod.SidebarActionKind) f32 {
     const right = slide_x + full_w - 26.0;
     return switch (kind) {
@@ -71,24 +67,36 @@ pub fn render(app: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette) void 
     const full_w = @max(app.settings.sidebar_width, 140.0);
     const slide_x = sr.width - full_w;
 
-    const has_backdrop = platform.c.sweep_window_has_backdrop();
-    if (has_backdrop) {
-        // Subtle translucent tint over Windows 11 Mica Alt keeps sidebar hierarchy clear.
-        const tint_a: u8 = if (cp.is_dark) 42 else 56;
-        platform.drawRect(sr.x, sr.y, sr.width, sr.height, cp.sidebar_bg, tint_a);
+    const backdrop = platform.c.sweep_window_backdrop_mode();
+    const has_backdrop = backdrop != platform.c.SWEEP_BACKDROP_OFF;
+    const is_acrylic = backdrop == platform.c.SWEEP_BACKDROP_ACRYLIC;
+    const full_h = sr.y + sr.height;
+    if (is_acrylic) {
+        // Continuous sidebar surface from top of window keeps titlebar and tree unified.
+        const tint_a: u8 = if (cp.is_dark) 96 else 112;
+        platform.drawRect(sr.x, 0, sr.width, full_h, cp.sidebar_bg, tint_a);
+        const sep_col: u32 = if (cp.is_dark) 0xFFFFFF else 0x000000;
+        platform.drawLine(sr.x + sr.width - 0.5, 0, sr.x + sr.width - 0.5, full_h, 1.0, false, sep_col, if (cp.is_dark) 26 else 20);
+    } else if (has_backdrop) {
+        const tint_a: u8 = if (cp.is_dark) 48 else 60;
+        platform.drawRect(sr.x, 0, sr.width, full_h, cp.sidebar_bg, tint_a);
+        const sep_col: u32 = if (cp.is_dark) 0xFFFFFF else 0x000000;
+        platform.drawLine(sr.x + sr.width - 0.5, 0, sr.x + sr.width - 0.5, full_h, 1.0, false, sep_col, if (cp.is_dark) 20 else 16);
     } else {
-        platform.drawRect(sr.x, sr.y, sr.width, sr.height, cp.sidebar_bg, 255);
-        platform.drawLine(sr.x + sr.width - 0.5, sr.y, sr.x + sr.width - 0.5, sr.y + sr.height, 1.0, false, cp.border, 150);
+        platform.drawRect(sr.x, 0, sr.width, full_h, cp.sidebar_bg, 255);
+        platform.drawLine(sr.x + sr.width - 0.5, 0, sr.x + sr.width - 0.5, full_h, 1.0, false, cp.border, 150);
     }
 
-    platform.pushClip(sr.x, sr.y, sr.width - 1, sr.height);
+    platform.pushClip(sr.x, sr.y, @max(sr.width - 1.0, 0.0), sr.height);
     defer platform.popClip();
     platform.c.sweep_set_draw_opacity(contentOpacity(sr.width / full_w));
     defer platform.c.sweep_set_draw_opacity(1.0);
 
+    const header_h = app.settings.metrics().titlebar_height;
+
     if (app.tree.root_path == null) {
         const btn_x = slide_x + 14.0;
-        const btn_y = sr.y + 16.0;
+        const btn_y = sr.y + (header_h - 28.0) * 0.5;
         const btn_w = full_w - 28.0;
         const bg = if (app.hovered_sidebar_action == .open_folder) cp.active_tab_bg else cp.inactive_tab_hover_bg;
         platform.drawRoundedRect(btn_x, btn_y, btn_w, 28, 6, 0, bg, 220);
@@ -98,11 +106,11 @@ pub fn render(app: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette) void 
     }
 
     const root_label = app_mod.baseName(app.tree.root_path.?);
-    platform.drawTextUi(slide_x + 12, sr.y + 8, full_w - 110, 18, root_label, 1, cp.text_muted, 235);
+    platform.drawTextUi(slide_x + 12, sr.y + (header_h - 18.0) * 0.5, full_w - 110, 18, root_label, 1, cp.text_muted, 235);
 
-    const act_y = sr.y + 6.0;
+    const act_y = sr.y + (header_h - 20.0) * 0.5;
     for (app_mod.sidebar_header_actions, 0..) |kind, i| {
-        const x = headerActionX(sr.width, @intCast(i));
+        const x = ui_layout.sidebarHeaderActionX(sr.width, @intCast(i));
         if (app.hovered_sidebar_action == kind) {
             const pressed = if (app.pressed_sidebar_btn) |hit| hit.kind == kind else false;
             platform.drawRoundedRect(x, act_y, 20, 20, 4, 0, cp.inactive_tab_hover_bg, if (pressed) 255 else 235);
@@ -130,7 +138,7 @@ pub fn render(app: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette) void 
     }
 
     if (app.workspace_index_initial and app.sidebar_inline_kind == .none) {
-        platform.drawTextUi(slide_x + 12, sr.y + 39, full_w - 24, 18, "Indexing files…", 0, cp.text_muted, 235);
+        platform.drawTextUi(slide_x + 12, sr.y + header_h + 5.0, full_w - 24, 18, "Indexing files…", 0, cp.text_muted, 235);
         return;
     }
 
@@ -139,13 +147,16 @@ pub fn render(app: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette) void 
     const active_path = if (active_doc) |d| d.path else null;
 
     const row_h: f32 = 24;
-    const top_y = sr.y + 34;
+    const top_y = sr.y + header_h;
     const now_ms = platform.timeMs();
     const inserting = (app.sidebar_inline_kind == .new_file or app.sidebar_inline_kind == .new_folder);
 
+    platform.pushClip(sr.x, top_y, @max(sr.width - 1.0, 0.0), @max(sr.height - header_h, 0.0));
+    defer platform.popClip();
+
     if (inserting) {
         const ins_ry = top_y + @as(f32, @floatFromInt(app.sidebar_inline_insert_vis_idx)) * row_h - app.sidebar_scroll;
-        if (ins_ry + row_h >= sr.y + 28 and ins_ry <= sr.y + sr.height) {
+        if (ins_ry + row_h >= top_y and ins_ry <= sr.y + sr.height) {
             renderInlineBox(app, slide_x, full_w, ins_ry, app.sidebar_inline_depth, app.sidebar_inline_kind == .new_folder, cp, sp);
         }
     }
@@ -156,7 +167,7 @@ pub fn render(app: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette) void 
     for (app.tree.visible_indices.items[first_vis..], first_vis..) |node_idx, vis_i| {
         const shift_row: usize = if (inserting and vis_i >= app.sidebar_inline_insert_vis_idx) vis_i + 1 else vis_i;
         const ry = top_y + @as(f32, @floatFromInt(shift_row)) * row_h - app.sidebar_scroll;
-        if (ry + row_h < sr.y + 28) continue;
+        if (ry + row_h < top_y) continue;
         if (ry > sr.y + sr.height) break;
 
         const node = app.tree.nodes.items[node_idx];
@@ -176,12 +187,19 @@ pub fn render(app: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette) void 
         if (is_selected) {
             if (has_backdrop) {
                 const sel_veil: u32 = if (cp.is_dark) 0xFFFFFF else 0x000000;
-                platform.drawRoundedRect(slide_x + 6, ry + 1, full_w - 12, row_h - 2, 5, 0, sel_veil, if (cp.is_dark) 22 else 16);
+                const sel_a: u8 = if (is_acrylic) (if (cp.is_dark) 28 else 20) else (if (cp.is_dark) 22 else 16);
+                platform.drawRoundedRect(slide_x + 6, ry + 1, full_w - 12, row_h - 2, 5, 0, sel_veil, sel_a);
             } else {
                 platform.drawRoundedRect(slide_x + 6, ry + 1, full_w - 12, row_h - 2, 5, 0, cp.active_tab_bg, 255);
             }
         } else if (is_row_hover) {
-            const ha: u8 = @intFromFloat(@round((if (has_backdrop) @as(f32, if (cp.is_dark) 16.0 else 11.0) else 205.0) * app.sidebar_hover_alpha));
+            const max_ha: f32 = if (is_acrylic)
+                (if (cp.is_dark) 18.0 else 13.0)
+            else if (has_backdrop)
+                (if (cp.is_dark) 16.0 else 11.0)
+            else
+                205.0;
+            const ha: u8 = @intFromFloat(@round(max_ha * app.sidebar_hover_alpha));
             if (ha > 2) {
                 const hover_col = if (has_backdrop) (if (cp.is_dark) @as(u32, 0xFFFFFF) else 0x000000) else cp.inactive_tab_hover_bg;
                 platform.drawRoundedRect(slide_x + 6, ry + 1, full_w - 12, row_h - 2, 5, 0, hover_col, ha);

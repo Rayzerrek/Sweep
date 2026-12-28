@@ -575,16 +575,16 @@ bool createDialogControls() {
 
         // Creation order is tab order, so build editor-page rows top to bottom.
         for (int row = 0; row <= settingsEditorLastRow; ++row) {
-            if (row == settingsWordWrapRow) {
-                HWND wrapCb = makeCombo(idSetWordWrap);
-                complete = complete && wrapCb;
-                if (wrapCb) {
-                    const wchar_t* modes[] = { L"Off", L"Viewport", L"Print Width", L"Bounded" };
+            if (row == settingsBackdropRow) {
+                HWND backdropCb = makeCombo(idSetBackdrop);
+                complete = complete && backdropCb;
+                if (backdropCb) {
+                    const wchar_t* modes[] = { L"Off", L"Mica", L"Mica Alt", L"Acrylic" };
                     for (const wchar_t* mode : modes) {
-                        if (SendMessageW(wrapCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(mode)) < 0) complete = false;
+                        if (SendMessageW(backdropCb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(mode)) < 0) complete = false;
                     }
-                    const uint32_t mode = state.settings.word_wrap;
-                    SendMessageW(wrapCb, CB_SETCURSEL, mode < ARRAYSIZE(modes) ? mode : 1, 0);
+                    const uint32_t mode = state.settings.backdrop_mode;
+                    SendMessageW(backdropCb, CB_SETCURSEL, mode < ARRAYSIZE(modes) ? mode : 2, 0);
                 }
             }
             for (const auto& setting : numericSettings) {
@@ -657,7 +657,7 @@ void refreshDialogControlMetrics() {
         if (id == idList) {
             clampListScroll(ctrl);
             InvalidateRect(ctrl, nullptr, FALSE);
-        } else if (id == idSetTheme || id == idSetFontFamily || id == idSetWordWrap || id == idShellDefault) {
+        } else if (id == idSetTheme || id == idSetFontFamily || id == idSetBackdrop || id == idShellDefault) {
             SendMessageW(ctrl, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), px(24));
             SendMessageW(ctrl, CB_SETITEMHEIGHT, 0, px(28));
         }
@@ -679,7 +679,7 @@ void refreshSettingsVisibility() {
     };
     show(idSetTheme, p == 0);
     show(idSetFontFamily, p == 0);
-    show(idSetWordWrap, p == 0);
+    show(idSetBackdrop, p == 0);
     for (const auto& setting : numericSettings) {
         show(setting.edit, p == setting.page);
         show(setting.up, p == setting.page);
@@ -754,7 +754,7 @@ void layoutDialogControls() {
         const int comboW = px(176);
         place(idSetTheme, right - comboW, settingsRowTop(0) + px(6), comboW, px(120));
         place(idSetFontFamily, right - comboW, settingsRowTop(1) + px(6), comboW, px(172));
-        place(idSetWordWrap, right - comboW, settingsRowTop(settingsWordWrapRow) + px(6), comboW, px(148));
+        place(idSetBackdrop, right - comboW, settingsRowTop(settingsBackdropRow) + px(6), comboW, px(148));
         for (const auto& setting : numericSettings) {
             const RECT frame = numericFrame(setting, w);
             place(setting.edit, frame.right - px(65), frame.top + px(6), px(36), px(20));

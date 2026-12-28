@@ -936,8 +936,11 @@ pub const TerminalSession = struct {
                 .underline = false,
                 .invisible = false,
             };
-            var cached_style_id: u16 = 0;
-            var cached_style = default_style;
+            const StyleCacheEntry = struct { valid: bool = false, id: u16 = 0, style: ResolvedCellStyle = undefined };
+            var style_cache: [64]StyleCacheEntry = undefined;
+            if (row_styled) @memset(&style_cache, .{});
+            var cached_bg_raw: ?c.GhosttyCell = null;
+            var cached_bg_style = default_style;
             const dst_row = self.cells.items[row_idx * cols .. (row_idx + 1) * cols];
 
             for (0..cols) |col_idx| {
@@ -960,16 +963,20 @@ pub const TerminalSession = struct {
                 var style = default_style;
                 const is_bg_tag = tag == c.GHOSTTY_CELL_CONTENT_BG_COLOR_RGB or tag == c.GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE;
                 if (row_styled and !is_bg_tag and style_id != 0) {
-                    if (style_id == cached_style_id) {
-                        style = cached_style;
+                    const slot = &style_cache[style_id & 63];
+                    if (slot.valid and slot.id == style_id) {
+                        style = slot.style;
                     } else if (self.resolveCellStyle(col_idx, fg, bg)) |resolved| {
                         style = resolved;
-                        cached_style_id = style_id;
-                        cached_style = resolved;
+                        slot.* = .{ .valid = true, .id = style_id, .style = resolved };
                     }
                 } else if (is_bg_tag) {
-                    if (self.resolveCellStyle(col_idx, fg, bg)) |resolved| {
-                        style = resolved;
+                    if (cached_bg_raw == raw) {
+                        style = cached_bg_style;
+                    } else {
+                        style = self.resolveCellStyle(col_idx, fg, bg) orelse default_style;
+                        cached_bg_raw = raw;
+                        cached_bg_style = style;
                     }
                 }
 

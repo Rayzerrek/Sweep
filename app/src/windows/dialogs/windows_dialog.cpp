@@ -257,7 +257,7 @@ static void browseShellExecutable() {
 void closeDialogWindow(bool restoreFocus) {
     const HWND dlg = state.window;
     const HWND focus = state.previousFocus;
-    const bool restore = restoreFocus && (state.ownerDisabled || (dlg && GetActiveWindow() == dlg));
+    const bool restore = restoreFocus && (state.ownerDisabled || (dlg && (GetActiveWindow() == dlg || GetForegroundWindow() == dlg)));
     state.active = false;
     state.window = nullptr;
     state.previousFocus = nullptr;
@@ -268,12 +268,15 @@ void closeDialogWindow(bool restoreFocus) {
     if (IsWindow(state.backdrop) && GetCapture() == state.backdrop) ReleaseCapture();
     if (state.ownerDisabled && IsWindow(state.owner)) EnableWindow(state.owner, TRUE);
     state.ownerDisabled = false;
+    if (restore && IsWindow(state.owner) && IsWindowEnabled(state.owner)) {
+        SetActiveWindow(state.owner);
+        SetForegroundWindow(state.owner);
+    }
     if (IsWindow(dlg)) DestroyWindow(dlg);
     if (IsWindow(state.backdrop)) DestroyWindow(state.backdrop);
     state.backdrop = nullptr;
     releaseGdiResources();
     if (restore && IsWindow(state.owner) && IsWindowEnabled(state.owner)) {
-        SetActiveWindow(state.owner);
         SetFocus(IsWindow(focus) ? focus : state.owner);
     }
 }
@@ -358,7 +361,7 @@ static void computeDialogBounds(RECT& outRect) {
         break;
     case SWEEP_DIALOG_SETTINGS:
         state.width = 620.0f;
-        state.height = 696.0f;
+        state.height = 608.0f;
         break;
     case SWEEP_DIALOG_CONFIRM_CLOSE:
     case SWEEP_DIALOG_CONFIRM_DELETE:
@@ -645,11 +648,11 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     InvalidateRect(reinterpret_cast<HWND>(lp), nullptr, FALSE);
                     break;
                 }
-            } else if (id == idSetTheme || id == idSetFontFamily || id == idSetWordWrap || id == idShellDefault) {
+            } else if (id == idSetTheme || id == idSetFontFamily || id == idSetBackdrop || id == idShellDefault) {
                 const HWND combo = reinterpret_cast<HWND>(lp);
                 int& savedSel = id == idSetTheme ? state.themeSelectionOnOpen
                     : id == idSetFontFamily ? state.fontSelectionOnOpen
-                    : id == idSetWordWrap ? state.wordWrapSelectionOnOpen : state.shellSelectionOnOpen;
+                    : id == idSetBackdrop ? state.backdropSelectionOnOpen : state.shellSelectionOnOpen;
                 const int selection = static_cast<int>(SendMessageW(combo, CB_GETCURSEL, 0, 0));
                 if (code == CBN_DROPDOWN) {
                     savedSel = selection;
@@ -671,10 +674,10 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             else state.preferredShell = static_cast<uint32_t>(choice);
                             showShellError(error);
                         }
-                    } else if (id == idSetWordWrap) {
-                        // Combo rows are listed in SweepUserSettings::word_wrap order.
-                        if (state.settings.word_wrap != static_cast<uint32_t>(selection)) {
-                            state.settings.word_wrap = static_cast<uint32_t>(selection);
+                    } else if (id == idSetBackdrop) {
+                        // Combo rows are listed in SweepBackdropMode order.
+                        if (state.settings.backdrop_mode != static_cast<uint32_t>(selection)) {
+                            state.settings.backdrop_mode = static_cast<uint32_t>(selection);
                             changed = true;
                         }
                     } else if (id == idSetTheme) {
@@ -929,7 +932,7 @@ extern "C" int sweep_dialog_open(SweepDialogRequest req) {
     resetListScrollState();
     state.themeSelectionOnOpen = -1;
     state.fontSelectionOnOpen = -1;
-    state.wordWrapSelectionOnOpen = -1;
+    state.backdropSelectionOnOpen = -1;
     state.shellSelectionOnOpen = -1;
     state.shellCount = 0;
     state.shellFormOpen = false;

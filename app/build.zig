@@ -248,6 +248,18 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_installer_tests.step);
     test_step.dependOn(&run_config_tests.step);
 
+    const bench_module = b.createModule(.{
+        .root_source_file = b.path("src/zig/perf_bench.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseFast,
+    });
+    const bench_exe = b.addExecutable(.{
+        .name = "sweep-perf-bench",
+        .root_module = bench_module,
+    });
+    const run_bench = b.addRunArtifact(bench_exe);
+    b.step("bench", "Run Zig core performance benchmarks").dependOn(&run_bench.step);
+
     if (b.graph.host.result.os.tag == .windows) {
         const windows_test_module = b.createModule(.{
             .target = b.resolveTargetQuery(.{ .abi = .gnu }),

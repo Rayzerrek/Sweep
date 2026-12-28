@@ -23,46 +23,30 @@ pub const UiMetrics = struct {
     }
 };
 
-pub const min_print_width = 40;
-pub const max_print_width = 240;
-
-/// Mirrors VS Code's `editor.wordWrap`; the backing values cross the C ABI.
-pub const WordWrap = enum(u8) {
+/// Windows 11 backdrop material; backing values match `SweepBackdropMode`.
+pub const Backdrop = enum(u8) {
     off = 0,
-    /// Wrap at the viewport width.
-    on = 1,
-    /// Wrap at the print width, even past the viewport.
-    word_wrap_column = 2,
-    /// Wrap at whichever of the viewport and print width is narrower.
-    bounded = 3,
+    mica = 1,
+    mica_alt = 2,
+    acrylic = 3,
 
-    /// Accepts exactly VS Code's values so settings can be copied across.
-    pub fn parse(name: []const u8) ?WordWrap {
+    pub fn parse(name: []const u8) ?Backdrop {
         return names.get(name);
     }
 
-    const names = std.StaticStringMap(WordWrap).initComptime(.{
+    const names = std.StaticStringMap(Backdrop).initComptime(.{
         .{ "off", .off },
-        .{ "on", .on },
-        .{ "wordWrapColumn", .word_wrap_column },
-        .{ "bounded", .bounded },
+        .{ "none", .off },
+        .{ "mica", .mica },
+        .{ "mica_alt", .mica_alt },
+        .{ "micaAlt", .mica_alt },
+        .{ "acrylic", .acrylic },
     });
-
-    /// Returns the wrap column, or null when lines should not wrap. A missing
-    /// print width (`max_line_length = off`) falls back to the viewport.
-    pub fn column(self: WordWrap, print_width: ?u16, viewport_cols: u16) ?u16 {
-        return switch (self) {
-            .off => null,
-            .on => viewport_cols,
-            .word_wrap_column => print_width orelse viewport_cols,
-            .bounded => @min(print_width orelse viewport_cols, viewport_cols),
-        };
-    }
 };
 
 pub const Settings = struct {
     theme: theme.Choice = .auto,
-    transparent_background: bool = true,
+    backdrop: Backdrop = .mica_alt,
     inactive_pane_dim: bool = true,
     mouse_hide_while_typing: bool = true,
     syntax_highlighting: bool = true,
@@ -71,11 +55,9 @@ pub const Settings = struct {
     terminal_font_size: u8 = 13,
     tab_size: u8 = 2,
     insert_spaces: bool = true,
-    print_width: u16 = 80,
-    show_print_width_guide: bool = true,
     format_on_save: bool = true,
     show_line_numbers: bool = true,
-    word_wrap: WordWrap = .on,
+    word_wrap: bool = true,
     highlight_active_line: bool = true,
     cursor_blink: bool = true,
     auto_closing_brackets: bool = true,
@@ -110,25 +92,19 @@ test "settings defaults and metrics" {
     try std.testing.expectEqualStrings("Cascadia Code", s.fontFamilySlice());
     try std.testing.expectEqual(@as(u8, 14), s.editor_font_size);
     try std.testing.expectEqual(@as(u8, 2), s.tab_size);
-    try std.testing.expectEqual(@as(u16, 80), s.print_width);
-    try std.testing.expect(s.show_print_width_guide);
-    try std.testing.expectEqual(WordWrap.on, s.word_wrap);
+    try std.testing.expect(s.word_wrap);
     try std.testing.expectEqual(@as(f32, 232), s.metrics().sidebar_width);
     s.show_sidebar = false;
     try std.testing.expectEqual(@as(f32, 0), s.metrics().sidebar_width);
+    try std.testing.expectEqual(Backdrop.mica_alt, s.backdrop);
 }
 
-test "word wrap modes pick the VS Code wrap column" {
-    try std.testing.expectEqual(@as(?u16, null), WordWrap.off.column(80, 120));
-    try std.testing.expectEqual(@as(?u16, 120), WordWrap.on.column(80, 120));
-    try std.testing.expectEqual(@as(?u16, 80), WordWrap.word_wrap_column.column(80, 120));
-    try std.testing.expectEqual(@as(?u16, 80), WordWrap.word_wrap_column.column(80, 50));
-    try std.testing.expectEqual(@as(?u16, 50), WordWrap.word_wrap_column.column(null, 50));
-    try std.testing.expectEqual(@as(?u16, 80), WordWrap.bounded.column(80, 120));
-    try std.testing.expectEqual(@as(?u16, 50), WordWrap.bounded.column(80, 50));
-    try std.testing.expectEqual(@as(?u16, 50), WordWrap.bounded.column(null, 50));
-    try std.testing.expectEqual(WordWrap.word_wrap_column, WordWrap.parse("wordWrapColumn").?);
-    try std.testing.expectEqual(WordWrap.bounded, WordWrap.parse("bounded").?);
-    try std.testing.expectEqual(@as(?WordWrap, null), WordWrap.parse("word_wrap_column"));
-    try std.testing.expectEqual(@as(?WordWrap, null), WordWrap.parse("Bounded"));
+test "backdrop names parse into SweepBackdropMode values" {
+    try std.testing.expectEqual(Backdrop.off, Backdrop.parse("off").?);
+    try std.testing.expectEqual(Backdrop.off, Backdrop.parse("none").?);
+    try std.testing.expectEqual(Backdrop.mica, Backdrop.parse("mica").?);
+    try std.testing.expectEqual(Backdrop.mica_alt, Backdrop.parse("mica_alt").?);
+    try std.testing.expectEqual(Backdrop.mica_alt, Backdrop.parse("micaAlt").?);
+    try std.testing.expectEqual(Backdrop.acrylic, Backdrop.parse("acrylic").?);
+    try std.testing.expectEqual(@as(?Backdrop, null), Backdrop.parse("glass"));
 }

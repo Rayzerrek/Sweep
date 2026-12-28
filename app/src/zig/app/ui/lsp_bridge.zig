@@ -41,6 +41,7 @@ pub fn rescheduleLspWake(app: *App) void {
         app.doc_sync_deadline,
         app.hover_dwell_deadline,
         app.tab_bar.path_deadline,
+        app.tooltip.nextWakeMs(),
         app.lsp.nextPendingWakeMs(),
         app.scrollbars.nextFadeWakeMs(now),
     }) |cand| {
@@ -310,6 +311,11 @@ pub fn onLspWake(ctx: ?*anyopaque) callconv(.c) void {
 
     if (app.tab_bar.showPathIfDue(now)) {
         if (!platform.c.sweep_animations_enabled()) _ = app.tab_bar.tickPath(0, false);
+        ui_layout.syncPointerTooltip(app);
+        platform.c.sweep_window_request_animation_frame();
+        platform.c.sweep_window_invalidate();
+    }
+    if (app.tooltip.wake(now, platform.c.sweep_animations_enabled())) {
         platform.c.sweep_window_request_animation_frame();
         platform.c.sweep_window_invalidate();
     }

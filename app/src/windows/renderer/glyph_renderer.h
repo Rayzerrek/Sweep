@@ -77,6 +77,17 @@ private:
         const uint8_t* bytes() const { return length <= sizeof(inlineText) ? inlineText : text; }
     };
 
+    struct AsciiGlyph {
+        UINT x = 0;
+        UINT y = 0;
+        UINT width = 0;
+        UINT height = 0;
+        float offsetX = 0;
+        float offsetY = 0;
+        bool occupied = false;
+        bool empty = false;
+    };
+
     SweepComPtr<ID3D12Device> deviceOwner;
     SweepComPtr<ID3D12RootSignature> root;
     SweepComPtr<ID3D12PipelineState> pipeline;
@@ -93,6 +104,8 @@ private:
 
     Frame frames[frameCount];
     Glyph glyphs[cacheSlots];
+    // Fast direct-mapped cache for monospace ASCII glyphs (8 font/style tags, 4 subpixel phases, 95 chars).
+    AsciiGlyph asciiGlyphs[8][4][95] = {};
     UINT frameIndex = 0;
     UINT shelfX = 0;
     UINT shelfY = 0;
@@ -104,6 +117,7 @@ private:
     UINT pendingQuads = 0;
     float scale = 1.0f;
     D3D12_RECT textClip = {};
+    bool asciiCacheDirty = false;
     bool passOpen = false;
     ID3D12Resource* passBuffer = nullptr;
 
@@ -113,5 +127,6 @@ private:
     HRESULT allocateUpload(UINT bytes, UINT alignment, UINT& page, UINT& offset);
     HRESULT appendQuad(const Quad& quad);
     void flushQuads();
+    HRESULT uploadAtlasRegion(const BYTE* src, UINT stride, UINT dstX, UINT dstY, UINT w, UINT h);
     HRESULT uploadGlyph(const Glyph& glyph);
 };

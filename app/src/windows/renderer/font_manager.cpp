@@ -47,6 +47,8 @@ void FontManager::shutdown() {
     codeFamily[0] = 0;
     codeEdSize = 0.0f;
     codeTermSize = 0.0f;
+    codeEdW = 0.0f;
+    codeTermW = 0.0f;
 }
 
 HRESULT FontManager::buildUiFonts() {
@@ -214,21 +216,43 @@ HRESULT FontManager::buildMonoSet(const wchar_t* family, float size, SweepComPtr
 }
 
 HRESULT FontManager::setCodeFonts(const wchar_t* family, float editorSize, float terminalSize,
-                                    float& outEdW, float& outEdH, float& outTermW, float& outTermH) {
+                                    float& outEdW, float& outEdH, float& outTermW, float& outTermH,
+                                    bool* outChanged) {
     if (!family) return E_INVALIDARG;
     if (editorFonts[0] && terminalFonts[0] &&
         codeEdSize == editorSize && codeTermSize == terminalSize &&
         wcscmp(codeFamily, family) == 0) {
+        outEdW = codeEdW;
+        outEdH = codeEdH;
+        outTermW = codeTermW;
+        outTermH = codeTermH;
+        if (outChanged) *outChanged = false;
         return S_OK;
     }
-    HRESULT hr = buildMonoSet(family, editorSize, editorFonts, outEdW, outEdH);
+    SweepComPtr<IDWriteTextFormat> newEditor[4];
+    SweepComPtr<IDWriteTextFormat> newTerminal[4];
+    float edW = 0.0f, edH = 0.0f, termW = 0.0f, termH = 0.0f;
+    HRESULT hr = buildMonoSet(family, editorSize, newEditor, edW, edH);
     if (FAILED(hr)) return hr;
-    hr = buildMonoSet(family, terminalSize, terminalFonts, outTermW, outTermH);
+    hr = buildMonoSet(family, terminalSize, newTerminal, termW, termH);
     if (FAILED(hr)) return hr;
+    for (int i = 0; i < 4; ++i) {
+        editorFonts[i] = newEditor[i];
+        terminalFonts[i] = newTerminal[i];
+    }
     wcsncpy(codeFamily, family, ARRAYSIZE(codeFamily) - 1);
     codeFamily[ARRAYSIZE(codeFamily) - 1] = 0;
     codeEdSize = editorSize;
     codeTermSize = terminalSize;
+    codeEdW = edW;
+    codeEdH = edH;
+    codeTermW = termW;
+    codeTermH = termH;
+    outEdW = edW;
+    outEdH = edH;
+    outTermW = termW;
+    outTermH = termH;
+    if (outChanged) *outChanged = true;
     return S_OK;
 }
 
@@ -271,12 +295,21 @@ float FontManager::measureUiWidth(uint32_t styleFlags, const uint8_t* utf8, size
     const uint32_t styleKey = styleFlags & 15u;
     uint64_t hash = 14695981039346656037ULL ^ styleKey;
     for (size_t i = 0; i < len; ++i) hash = (hash ^ utf8[i]) * 1099511628211ULL;
-    const size_t slot = static_cast<size_t>(hash % widthCacheSlots);
-    WidthCacheEntry& cached = widthCache[slot];
-    if (len <= sizeof(cached.inlineKey) && cached.occupied &&
-        cached.hash == hash && cached.len == len && cached.styleFlags == styleKey &&
-        memcmp(cached.inlineKey, utf8, len) == 0) {
-        return cached.width;
+    const size_t baseSlot = static_cast<size_t>(hash & (widthCacheSlots - 1));
+    size_t insertSlot = baseSlot;
+    if (len <= sizeof(WidthCacheEntry::inlineKey)) {
+        for (size_t probe = 0; probe < 8; ++probe) {
+            const size_t slot = (baseSlot + probe) & (widthCacheSlots - 1);
+            const WidthCacheEntry& cached = widthCache[slot];
+            if (!cached.occupied) {
+                insertSlot = slot;
+                break;
+            }
+            if (cached.hash == hash && cached.len == len && cached.styleFlags == styleKey &&
+                memcmp(cached.inlineKey, utf8, len) == 0) {
+                return cached.width;
+            }
+        }
     }
 
     wchar_t stack[2048];
@@ -296,13 +329,14 @@ float FontManager::measureUiWidth(uint32_t styleFlags, const uint8_t* utf8, size
 
     DWRITE_TEXT_METRICS tm = {};
     if (FAILED(layout->GetMetrics(&tm))) return 0.0f;
-    if (len <= sizeof(cached.inlineKey)) {
-        cached.occupied = true;
-        cached.hash = hash;
-        cached.len = len;
-        cached.styleFlags = styleKey;
-        cached.width = tm.widthIncludingTrailingWhitespace;
-        memcpy(cached.inlineKey, utf8, len);
+    if (len <= sizeof(WidthCacheEntry::inlineKey)) {
+        WidthCacheEntry& dst = widthCache[insertSlot];
+        dst.occupied = true;
+        dst.hash = hash;
+        dst.len = len;
+        dst.styleFlags = styleKey;
+        dst.width = tm.widthIncludingTrailingWhitespace;
+        memcpy(dst.inlineKey, utf8, len);
     }
     return tm.widthIncludingTrailingWhitespace;
 }

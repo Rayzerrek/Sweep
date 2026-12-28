@@ -177,8 +177,6 @@ fn offsetAnchor(view: EditorView, offset: usize, line_buf: *std.ArrayList(u8), g
 }
 
 fn drawPopoverBox(r: Rect, bg: u32, border: u32, alpha: u8) void {
-    platform.drawRoundedRect(r.x - 3, r.y - 1.5, r.width + 6, r.height + 5.5, 9, 0, 0x000000, alpha / 8);
-    platform.drawRoundedRect(r.x - 1, r.y - 0.5, r.width + 2, r.height + 2.5, 7, 0, 0x000000, alpha / 5);
     platform.drawRoundedRect(r.x, r.y, r.width, r.height, 6, 0, border, alpha);
     platform.drawRoundedRect(r.x + 1, r.y + 1, r.width - 2, r.height - 2, 5, 0, bg, alpha);
 }

@@ -46,19 +46,24 @@ typedef struct {
     SweepText detail;
 } SweepDialogItem;
 
+typedef enum {
+    SWEEP_BACKDROP_OFF = 0,
+    SWEEP_BACKDROP_MICA = 1,
+    SWEEP_BACKDROP_MICA_ALT = 2,
+    SWEEP_BACKDROP_ACRYLIC = 3
+} SweepBackdropMode;
+
 typedef struct {
     uint32_t editor_font_size;
     uint32_t terminal_font_size;
     uint32_t tab_size;
     bool insert_spaces;
-    uint32_t print_width;
-    bool show_print_width_guide;
-    uint32_t word_wrap; // 0 = off, 1 = viewport, 2 = print width, 3 = bounded
+    bool word_wrap;
     bool show_line_numbers;
     bool highlight_active_line;
     bool cursor_blink;
     uint32_t theme_mode; // 0 = dark, 1 = light, 2 = auto (system)
-    bool transparent_background;
+    uint32_t backdrop_mode; // SweepBackdropMode
     uint8_t font_family[128];
 } SweepUserSettings;
 
@@ -215,8 +220,9 @@ void* sweep_window_formatter_target(void);
 void sweep_window_post_formatter_done(void* target, void* job);
 void sweep_window_toast(uint32_t kind, const uint8_t* title, size_t title_len, const uint8_t* msg, size_t msg_len);
 void sweep_window_tool_status(SweepText report);
-void sweep_window_set_caption_drag_region(float drag_start_x_dip, float right_reserved_dip, float titlebar_height_dip);
-void sweep_window_set_transparent_background(bool enabled);
+void sweep_window_set_caption_drag_region(float left_drag_end_x_dip, float drag_start_x_dip, float right_reserved_dip, float titlebar_height_dip);
+void sweep_window_set_backdrop_mode(uint32_t mode);
+uint32_t sweep_window_backdrop_mode(void);
 bool sweep_window_has_backdrop(void);
 bool sweep_window_is_active(void);
 void sweep_window_set_mouse_hide_while_typing(bool enabled);
