@@ -197,6 +197,7 @@ constexpr CandidateSpec kTsCandidates[] = {
     { L"typescript-language-server", "ts-ls", L"--stdio" },
     { L"vtsls", "vtsls", L"--stdio" },
     { L"tsgo", "tsgo", L"--lsp --stdio" },
+    { L"tsc", "tsc", L"--lsp --stdio" },
 };
 
 constexpr CandidateSpec kPythonCandidates[] = {
@@ -603,6 +604,122 @@ wchar_t* joinDirectory(wchar_t* out, const wchar_t* base, size_t len, const wcha
     return end;
 }
 
+int parseTscMajorVersion(const char* text) {
+    // Only TypeScript 7+ ships native --lsp --stdio inside tsc.
+    for (const char* p = text; *p; ++p) {
+        if (_strnicmp(p, "version", 7) != 0) continue;
+        const char* q = p + 7;
+        while (*q == ' ' || *q == '\t' || *q == ':') ++q;
+        if (*q < '0' || *q > '9') continue;
+        int major = 0;
+        while (*q >= '0' && *q <= '9') {
+            if (major < 1000) major = major * 10 + (*q - '0');
+            ++q;
+        }
+        return major;
+    }
+    return 0;
+}
+
+bool tscSupportsLsp(const wchar_t* image, bool cmd) {
+    if (cmd && wcspbrk(image, L"%!^&")) return false;
+    const wchar_t* basename = wcsrchr(image, L'\\');
+    basename = basename ? basename + 1 : image;
+    wchar_t resolvedDir[kCommandChars];
+    const size_t dirLen = static_cast<size_t>(basename - image);
+    if (dirLen >= ARRAYSIZE(resolvedDir)) return false;
+    memcpy(resolvedDir, image, dirLen * sizeof(wchar_t));
+    resolvedDir[dirLen] = L'\0';
+
+    LaunchEnvironment env;
+    if (!env.source) return false;
+    env.loadRegistryPaths();
+    SweepLsp empty = {};
+    if (!env.build(empty, resolvedDir, nullptr)) return false;
+
+    wchar_t system[MAX_PATH];
+    wchar_t interpreter[MAX_PATH];
+    const wchar_t* application = image;
+    CommandLine command;
+    if (cmd) {
+        const UINT len = GetSystemDirectoryW(system, ARRAYSIZE(system));
+        if (len == 0 || len + ARRAYSIZE(L"\\cmd.exe") > ARRAYSIZE(interpreter)) return false;
+        memcpy(interpreter, system, len * sizeof(wchar_t));
+        memcpy(interpreter + len, L"\\cmd.exe", sizeof(L"\\cmd.exe"));
+        application = interpreter;
+        if (!command.quoteArg(interpreter) || !command.append(L" /D /V:OFF /S /C \"\"") ||
+            !command.append(image) || !command.append(L"\" --version\"")) return false;
+    } else if (!command.quoteArg(image) || !command.append(L" --version")) {
+        return false;
+    }
+    const wchar_t* cwd = (cmd && separator(image[0])) ? system : resolvedDir;
+
+    Handle readPipe;
+    Handle writePipe;
+    SECURITY_ATTRIBUTES inherit = { sizeof(inherit), nullptr, TRUE };
+    if (!CreatePipe(&readPipe.value, &writePipe.value, &inherit, 0)) return false;
+    SetHandleInformation(readPipe.value, HANDLE_FLAG_INHERIT, 0);
+
+    Handle stdIn;
+    stdIn.value = CreateFileW(L"\\\\.\\NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &inherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Handle stdErr;
+    if (!stdIn || !sweep_win::openNullStdError(stdErr, inherit)) return false;
+    Handle job;
+    if (!sweep_win::createKillOnCloseJob(job)) return false;
+
+    HANDLE inherited[] = { stdIn.value, writePipe.value, stdErr.value };
+    StdioAttributeList attributes;
+    if (!attributes.prepare(inherited, job.value)) return false;
+    STARTUPINFOEXW startup = {};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = stdIn.value;
+    startup.StartupInfo.hStdOutput = writePipe.value;
+    startup.StartupInfo.hStdError = stdErr.value;
+    startup.lpAttributeList = attributes.list;
+    PROCESS_INFORMATION info = {};
+    const DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
+    if (!CreateProcessW(application, command.finish(), nullptr, nullptr, TRUE, flags,
+            env.block, cwd, &startup.StartupInfo, &info)) {
+        return false;
+    }
+    Handle process;
+    process.value = info.hProcess;
+    CloseHandle(info.hThread);
+    writePipe.close();
+
+    char buf[256] = {};
+    size_t total = 0;
+    const ULONGLONG deadline = GetTickCount64() + 3000;
+    bool exited = false;
+    for (;;) {
+        DWORD avail = 0;
+        if (PeekNamedPipe(readPipe.value, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            char discard[256];
+            DWORD got = 0;
+            const bool intoBuf = total < sizeof(buf) - 1;
+            char* dst = intoBuf ? buf + total : discard;
+            const DWORD want = intoBuf ? static_cast<DWORD>(sizeof(buf) - 1 - total) : sizeof(discard);
+            if (ReadFile(readPipe.value, dst, want, &got, nullptr) && intoBuf) total += got;
+            if (got > 0) continue;
+        }
+        if (exited) break;
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) {
+            job.close();
+            WaitForSingleObject(process.value, INFINITE);
+            return false;
+        }
+        const DWORD waitMs = static_cast<DWORD>(deadline - now < 25 ? deadline - now : 25);
+        if (WaitForSingleObject(process.value, waitMs) == WAIT_OBJECT_0) exited = true;
+    }
+    buf[total] = '\0';
+    DWORD exitCode = 1;
+    if (!GetExitCodeProcess(process.value, &exitCode) || exitCode != 0) return false;
+    return parseTscMajorVersion(buf) >= 7;
+}
+
 bool findLauncher(const wchar_t* base, size_t len, const wchar_t* relative, const wchar_t* binary,
     wchar_t* image, bool* cmd, bool skipRustup = false) {
     const size_t nameLen = wcslen(binary);
@@ -623,6 +740,9 @@ bool findLauncher(const wchar_t* base, size_t len, const wchar_t* relative, cons
                 if (fileExists(image)) return false;
                 LaunchEnvironment::copy(stem, binary, nameLen);
                 memcpy(out, extensions[i], 5 * sizeof(wchar_t));
+            }
+            if (cmd && _wcsicmp(binary, L"tsc") == 0 && !tscSupportsLsp(image, i != 0)) {
+                continue;
             }
             if (cmd) *cmd = i != 0;
             return true;

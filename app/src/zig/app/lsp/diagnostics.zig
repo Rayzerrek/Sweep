@@ -35,6 +35,7 @@ pub fn normalizeSource(raw: []const u8) []const u8 {
         .{ .alias = "tsserver", .canonical = "ts" },
         .{ .alias = "vtsls", .canonical = "ts" },
         .{ .alias = "tsgo", .canonical = "ts" },
+        .{ .alias = "tsc", .canonical = "ts" },
         .{ .alias = "eslint", .canonical = "eslint" },
         .{ .alias = "biome", .canonical = "biome" },
         .{ .alias = "ruff", .canonical = "ruff" },
