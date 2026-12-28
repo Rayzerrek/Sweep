@@ -92,7 +92,7 @@ pub fn syncPlatformThemeAndMetrics(app: *const App) void {
     if (app.active_dialog != .none) {
         platform.c.sweep_dialog_set_palette(chrome);
     }
-    platform.c.sweep_window_set_caption_drag_region(180.0, 138.0, app.settings.metrics().titlebar_height);
+    platform.c.sweep_window_set_caption_drag_region(0.0, 180.0, 138.0, app.settings.metrics().titlebar_height);
     for (app.terminals.items) |term| {
         term.applyTheme(t);
     }
@@ -153,9 +153,9 @@ pub fn workspaceRect(app: *const App) Rect {
     const m = app.settings.metrics();
     const sb_w = effectiveSidebarWidth(app);
     const x = sb_w + m.workspace_padding;
-    const y = m.titlebar_height + m.workspace_padding;
+    const y = m.titlebar_height;
     const w = @max(app.client_w - sb_w - m.workspace_padding * 2.0, 40.0);
-    const h = @max(app.client_h - m.titlebar_height - m.workspace_padding * 2.0, 40.0);
+    const h = @max(app.client_h - m.titlebar_height - m.workspace_padding, 40.0);
     return .{ .x = x, .y = y, .width = w, .height = h };
 }
 
@@ -446,9 +446,11 @@ pub fn beginScrollbarInteraction(app: *App, sb: ScrollbarHit) void {
 }
 
 pub fn updateTabLayout(app: *App) void {
+    const m = app.settings.metrics();
     const pane = app.panes.focusedLeaf();
     const active_id = if (pane) |leaf| leaf.active_doc_id else null;
-    app.tab_bar.layout(app.docs.items, active_id, app.client_w, app.settings.metrics().titlebar_height, 138.0);
+    const left_x = effectiveSidebarWidth(app) + m.workspace_padding;
+    app.tab_bar.layout(app.docs.items, active_id, left_x, app.client_w, m.titlebar_height, 138.0);
 }
 
 pub fn selectTab(app: *App, idx: usize) void {

@@ -16,11 +16,21 @@ const App = app_mod.App;
 const Rect = pane_tree.Rect;
 const SidebarActionKind = app_mod.SidebarActionKind;
 
+pub fn paneBgAlpha(cp: theme.ChromePalette, backdrop_mode: u32) u8 {
+    return if (backdrop_mode == platform.c.SWEEP_BACKDROP_ACRYLIC)
+        (if (cp.is_dark) 216 else 226)
+    else
+        255;
+}
+
 pub fn render(app: *App) void {
     const appearance = ui_layout.currentAppearance(app);
     const cp = ui_layout.currentChromePalette(app);
     const sp = appearance.syntax;
     const m = app.settings.metrics();
+    const backdrop_mode = platform.c.sweep_window_backdrop_mode();
+    const pane_alpha = paneBgAlpha(cp, backdrop_mode);
+    const sb_w = ui_layout.effectiveSidebarWidth(app);
 
     if (app.panes.focused_pane_id != app.pane_focus_last_id) {
         app.pane_focus_last_id = app.panes.focused_pane_id;
@@ -33,9 +43,9 @@ pub fn render(app: *App) void {
         }
     }
 
-    renderTitlebar(app, cp, m);
+    renderTitlebarBg(app, cp, m, backdrop_mode, sb_w);
 
-    if (ui_layout.effectiveSidebarWidth(app) > 0.5) {
+    if (sb_w > 0.5) {
         render_sidebar.render(app, cp, sp);
     }
 
@@ -56,9 +66,9 @@ pub fn render(app: *App) void {
                 app.session_editor_focus = leaf.id;
                 focused_vp = ui_layout.editorViewportRect(app, leaf);
             }
-            render_editor.render(app, leaf, focused, show_editor_header, cp, sp, m);
+            render_editor.render(app, leaf, focused, show_editor_header, cp, sp, m, pane_alpha);
         } else {
-            render_terminal.render(app, leaf, focused, cp, m);
+            render_terminal.render(app, leaf, focused, cp, m, pane_alpha);
         }
         const pane_rad: f32 = if (m.pane_gap > 1) 6 else 0;
         if (multi and !focused and app.settings.inactive_pane_dim) {
@@ -66,12 +76,30 @@ pub fn render(app: *App) void {
             platform.drawRoundedRect(leaf.bounds.x, leaf.bounds.y, leaf.bounds.width, leaf.bounds.height, pane_rad, 0, cp.pane_bg, dim_alpha);
         }
         const active_border = focused and !app.sidebar_focused;
-        const border_alpha: u8 = if (multi and active_border)
-            @intFromFloat(@round(75.0 + 85.0 * app.pane_focus_t))
-        else
-            75;
-        platform.drawRoundedRect(leaf.bounds.x, leaf.bounds.y, leaf.bounds.width, leaf.bounds.height, pane_rad, 1.0, cp.border, border_alpha);
+        if (backdrop_mode == platform.c.SWEEP_BACKDROP_ACRYLIC) {
+            const border_col: u32 = if (cp.is_dark) 0xFFFFFF else 0x000000;
+            const border_alpha: u8 = if (active_border)
+                (if (cp.is_dark) 46 else 36)
+            else
+                (if (cp.is_dark) 26 else 20);
+            platform.drawRoundedRect(leaf.bounds.x, leaf.bounds.y, leaf.bounds.width, leaf.bounds.height, pane_rad, 1.0, border_col, border_alpha);
+        } else {
+            const border_alpha: u8 = if (multi and active_border)
+                @intFromFloat(@round(75.0 + 85.0 * app.pane_focus_t))
+            else
+                75;
+            platform.drawRoundedRect(leaf.bounds.x, leaf.bounds.y, leaf.bounds.width, leaf.bounds.height, pane_rad, 1.0, cp.border, border_alpha);
+        }
     }
+
+    // Draw the tab bar after panes so the grounded active tab sits cleanly over the pane's top border.
+    const connected_to_pane = if (!show_editor_header) blk: {
+        const leaf = app.panes.focusedLeaf() orelse break :blk false;
+        break :blk leaf.kind == .editor and leaf.bounds.y <= m.titlebar_height + 1.0;
+    } else false;
+    ui_layout.updateTabLayout(app);
+    app.tab_bar.render(app.docs.items, cp, backdrop_mode, platform.c.sweep_window_is_active(), pane_alpha, connected_to_pane);
+    platform.c.sweep_window_set_caption_drag_region(sb_w, app.tab_bar.captionStart(), 138.0, m.titlebar_height);
 
     renderIntelliSenseOverlays(app, focused_vp, cp, sp);
 
@@ -80,17 +108,16 @@ pub fn render(app: *App) void {
     app.context_menu.render(cp, platform.timeMs(), platform.c.sweep_animations_enabled());
 }
 
-fn renderTitlebar(app: *App, cp: theme.ChromePalette, m: settings_mod.UiMetrics) void {
-    const has_backdrop = platform.c.sweep_window_has_backdrop();
-    const win_active = platform.c.sweep_window_is_active();
-    if (!has_backdrop) {
+fn renderTitlebarBg(app: *const App, cp: theme.ChromePalette, m: settings_mod.UiMetrics, backdrop_mode: u32, sb_w: f32) void {
+    if (backdrop_mode == platform.c.SWEEP_BACKDROP_ACRYLIC) {
+        const tint_a: u8 = if (cp.is_dark) 40 else 48;
+        if (app.client_w > sb_w) {
+            platform.drawRect(sb_w, 0, app.client_w - sb_w, m.titlebar_height, cp.window_bg, tint_a);
+        }
+    } else if (backdrop_mode == platform.c.SWEEP_BACKDROP_OFF) {
         platform.drawRect(0, 0, app.client_w, m.titlebar_height, cp.titlebar_bg, 255);
         platform.drawLine(0, m.titlebar_height - 0.5, app.client_w, m.titlebar_height - 0.5, 1.0, false, cp.border, 130);
     }
-
-    ui_layout.updateTabLayout(app);
-    app.tab_bar.render(app.docs.items, cp, has_backdrop, win_active);
-    platform.c.sweep_window_set_caption_drag_region(app.tab_bar.captionStart(), 138.0, m.titlebar_height);
 }
 
 fn renderIntelliSenseOverlays(
@@ -199,6 +226,8 @@ fn renderPointerTooltip(app: *const App, cp: theme.ChromePalette) void {
         const sidebar = ui_layout.sidebarRect(app);
         const i = std.mem.indexOfScalar(SidebarActionKind, &app_mod.sidebar_header_actions, kind).?;
         drawPointerTooltip(app, .{ .x = render_sidebar.headerActionX(sidebar.width, @intCast(i)), .y = sidebar.y + 6, .width = 20, .height = 20 }, label, "", cp, 520);
+    } else if (app.tab_bar.hovered == .new_tab and app.tab_bar.pressed == .none) {
+        drawPointerTooltip(app, .{ .x = app.tab_bar.newTabX(), .y = app.tab_bar.height * 0.5 - 13, .width = 28, .height = 26 }, "New Tab", "Ctrl+N", cp, 520);
     } else if (platform.c.sweep_window_is_active()) {
         if (app.tab_bar.pathTooltip(app.docs.items)) |tip| {
             drawPointerTooltip(app, .{ .x = tip.x, .y = 0, .width = app.tab_bar.width, .height = app.tab_bar.height }, tip.path, "", cp, app.client_w);

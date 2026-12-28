@@ -22,20 +22,21 @@ pub fn render(
     cp: theme.ChromePalette,
     sp: theme.SyntaxPalette,
     m: settings_mod.UiMetrics,
+    pane_alpha: u8,
 ) void {
     const b = pane.bounds;
     const pane_rad: f32 = if (m.pane_gap > 1) 6 else 0;
-    platform.drawRoundedRect(b.x, b.y, b.width, b.height, pane_rad, 0, cp.pane_bg, 255);
+    platform.drawRoundedRect(b.x, b.y, b.width, b.height, pane_rad, 0, cp.pane_bg, pane_alpha);
 
     const doc = ui_layout.docForLeaf(app, pane) orelse return;
     const header_h: f32 = if (show_header) m.pane_header_height else 0;
     if (show_header) {
         if (pane_rad > 0) {
             platform.pushClip(b.x, b.y, b.width, header_h);
-            platform.drawRoundedRect(b.x, b.y, b.width, header_h + pane_rad, pane_rad, 0, cp.pane_header_bg, 255);
+            platform.drawRoundedRect(b.x, b.y, b.width, header_h + pane_rad, pane_rad, 0, cp.pane_header_bg, pane_alpha);
             platform.popClip();
         } else {
-            platform.drawRect(b.x, b.y, b.width, header_h, cp.pane_header_bg, 255);
+            platform.drawRect(b.x, b.y, b.width, header_h, cp.pane_header_bg, pane_alpha);
         }
         platform.drawTextUi(b.x + 12, b.y + (header_h - 17) * 0.5, b.width - 40, 18, doc.display_name, if (focused) 1 else 0, if (focused) cp.text_primary else cp.text_muted, 240);
         platform.drawLine(b.x, b.y + header_h - 0.5, b.x + b.width, b.y + header_h - 0.5, 1.0, false, cp.border, 120);
@@ -83,7 +84,11 @@ pub fn render(
         const active = row.line == active_line;
         const gutter_color = if (active) sp.gutter_active_fg else sp.gutter_fg;
         if (app.settings.highlight_active_line and active) {
-            platform.drawRect(b.x, ly, b.width, view.cell_h, sp.active_line_bg, 255);
+            if (pane_alpha < 255) {
+                platform.drawRect(b.x, ly, b.width, view.cell_h, cp.text_primary, if (cp.is_dark) 11 else 9);
+            } else {
+                platform.drawRect(b.x, ly, b.width, view.cell_h, sp.active_line_bg, 255);
+            }
         }
         if (row.continuation) {
             // Deliberately leave the line-number column empty on continuation rows.

@@ -85,6 +85,7 @@ float gClientH = 800.0f;
 float gEditorCellW = 8.0f, gEditorCellH = 19.0f;
 float gTermCellW = 8.0f, gTermCellH = 18.0f;
 float gTitlebarHeight = 42.0f;
+float gCaptionLeftDragEndX = 0.0f;
 float gCaptionReserved = 138.0f;
 float gCaptionDragStartX = 280.0f;
 uint32_t gRequestedBackdropMode = SWEEP_BACKDROP_MICA_ALT;
@@ -662,7 +663,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const int cap = hitCaptionButton(dx, dy);
         if (cap == 1) return HTMAXBUTTON;
         if (dy < gTitlebarHeight && cap < 0) {
-            if (dx >= gCaptionDragStartX && dx < gClientW - gCaptionReserved) {
+            if (dx < gCaptionLeftDragEndX || (dx >= gCaptionDragStartX && dx < gClientW - gCaptionReserved)) {
                 return HTCAPTION;
             }
         }
@@ -1415,7 +1416,8 @@ extern "C" void sweep_window_toast(uint32_t kind, const uint8_t* title, size_t t
     }
 }
 
-extern "C" void sweep_window_set_caption_drag_region(float drag_start_x_dip, float right_reserved_dip, float titlebar_height_dip) {
+extern "C" void sweep_window_set_caption_drag_region(float left_drag_end_x_dip, float drag_start_x_dip, float right_reserved_dip, float titlebar_height_dip) {
+    gCaptionLeftDragEndX = left_drag_end_x_dip;
     gCaptionDragStartX = drag_start_x_dip;
     gCaptionReserved = right_reserved_dip;
     gTitlebarHeight = titlebar_height_dip;

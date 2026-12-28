@@ -324,6 +324,7 @@ fn finishTitlebarClick(app: *App, x: f32, y: f32) void {
             const id = app.docs.items[idx].id;
             if (close_id == id) lifecycle_workspace.closeDocById(app, id, false) catch {};
         },
+        .new_tab => ui_commands.executeCommand(app, .new_file),
         else => {},
     }
 }
@@ -762,6 +763,12 @@ pub fn onMouseButton(ctx: ?*anyopaque, btn: u32, down: bool, clicks: u32, x: f32
                 app.tab_bar.pressed = hit;
                 app.tab_bar.pressed_doc = app.docs.items[idx].id;
                 _ = app.tab_bar.setHover(hit);
+                platform.c.sweep_window_invalidate();
+            },
+            .new_tab => {
+                app.tab_bar.pressed = .new_tab;
+                app.tab_bar.pressed_doc = null;
+                _ = app.tab_bar.setHover(.new_tab);
                 platform.c.sweep_window_invalidate();
             },
             .none => {},

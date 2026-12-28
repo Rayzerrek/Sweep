@@ -220,7 +220,7 @@ void* sweep_window_formatter_target(void);
 void sweep_window_post_formatter_done(void* target, void* job);
 void sweep_window_toast(uint32_t kind, const uint8_t* title, size_t title_len, const uint8_t* msg, size_t msg_len);
 void sweep_window_tool_status(SweepText report);
-void sweep_window_set_caption_drag_region(float drag_start_x_dip, float right_reserved_dip, float titlebar_height_dip);
+void sweep_window_set_caption_drag_region(float left_drag_end_x_dip, float drag_start_x_dip, float right_reserved_dip, float titlebar_height_dip);
 void sweep_window_set_backdrop_mode(uint32_t mode);
 uint32_t sweep_window_backdrop_mode(void);
 bool sweep_window_has_backdrop(void);

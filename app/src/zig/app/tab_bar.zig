@@ -4,9 +4,10 @@ const theme = @import("../workspace/theme.zig");
 const motion = @import("motion.zig");
 const Document = @import("../editor/document.zig").Document;
 
-const start_x: f32 = 8;
-const min_tab_w: f32 = 76;
-const max_tab_w: f32 = 164;
+const min_tab_w: f32 = 84;
+const max_tab_w: f32 = 196;
+const new_tab_gap: f32 = 4;
+const new_tab_w: f32 = 28;
 const close_w: f32 = 26;
 const path_dwell_ms = 400;
 const path_tooltip_dwell_ms = 650;
@@ -16,6 +17,7 @@ pub const Hit = union(enum) {
     none,
     tab: usize,
     close: usize,
+    new_tab,
 };
 
 const PathTarget = struct { index: usize, doc_id: u32 };
@@ -26,6 +28,7 @@ pub const TabBarState = struct {
     total: usize = 0,
     active: ?usize = null,
     ensured_active: ?u32 = null,
+    start_x: f32 = 6,
     width: f32 = 0,
     height: f32 = 0,
     hovered: Hit = .none,
@@ -42,8 +45,9 @@ pub const TabBarState = struct {
     path_progress: f32 = 0,
     path_tooltip_ready: bool = false,
 
-    pub fn layout(self: *TabBarState, docs: []const *Document, active_id: ?u32, client_w: f32, height: f32, right_reserved: f32) void {
+    pub fn layout(self: *TabBarState, docs: []const *Document, active_id: ?u32, start_x: f32, client_w: f32, height: f32, right_reserved: f32) void {
         self.total = docs.len;
+        self.start_x = start_x;
         self.height = height;
         if (active_id) |id| {
             if (self.active == null or self.active.? >= docs.len or docs[self.active.?].id != id) {
@@ -59,7 +63,7 @@ pub const TabBarState = struct {
             self.active = null;
         }
 
-        const available = @max(0, client_w - right_reserved - start_x - 8);
+        const available = @max(0, client_w - right_reserved - start_x - new_tab_gap - new_tab_w - 8);
         self.count = @min(docs.len, @max(1, @as(usize, @intFromFloat(@floor(available / min_tab_w)))));
         self.width = if (self.count == 0) 0 else @min(max_tab_w, @floor(available / @as(f32, @floatFromInt(self.count))));
         self.first = if (docs.len > self.count) @min(self.first, docs.len - self.count) else 0;
@@ -83,20 +87,26 @@ pub const TabBarState = struct {
     }
 
     fn tabsEnd(self: *const TabBarState) f32 {
-        return start_x + @as(f32, @floatFromInt(self.count)) * self.width;
+        return self.start_x + @as(f32, @floatFromInt(self.count)) * self.width;
     }
 
     fn tabX(self: *const TabBarState, idx: usize) f32 {
-        return start_x + @as(f32, @floatFromInt(idx - self.first)) * self.width;
+        return self.start_x + @as(f32, @floatFromInt(idx - self.first)) * self.width;
+    }
+
+    pub fn newTabX(self: *const TabBarState) f32 {
+        return self.tabsEnd() + new_tab_gap;
     }
 
     pub fn captionStart(self: *const TabBarState) f32 {
-        return self.tabsEnd() + 4;
+        return self.newTabX() + new_tab_w + 4;
     }
 
     pub fn hitTest(self: *const TabBarState, x: f32, y: f32) Hit {
-        if (y < 5 or y >= self.height or x < start_x or x >= self.tabsEnd()) return .none;
-        const idx = self.first + @as(usize, @intFromFloat(@floor((x - start_x) / self.width)));
+        const nx = self.newTabX();
+        if (y >= 6 and y < self.height - 6 and x >= nx and x < nx + new_tab_w) return .new_tab;
+        if (y < 6 or y >= self.height or x < self.start_x or x >= self.tabsEnd() or self.width <= 0) return .none;
+        const idx = self.first + @as(usize, @intFromFloat(@floor((x - self.start_x) / self.width)));
         const tx = self.tabX(idx);
         if (x >= tx + self.width - close_w) return .{ .close = idx };
         return .{ .tab = idx };
@@ -186,8 +196,8 @@ pub const TabBarState = struct {
         const idx = self.active orelse return false;
         if (idx >= docs.len or docs[idx].id != id) return false;
         if (self.drag_x == null and @abs(x - self.drag_start) < 6) return false;
-        const left = std.math.clamp(x - self.drag_grab, start_x, self.tabsEnd() - self.width);
-        const next = self.first + @as(usize, @intFromFloat(@round((left - start_x) / self.width)));
+        const left = std.math.clamp(x - self.drag_grab, self.start_x, self.tabsEnd() - self.width);
+        const next = self.first + @as(usize, @intFromFloat(@round((left - self.start_x) / self.width)));
         const changed = self.drag_x != left or next != idx;
         self.drag_x = left;
         if (idx != next) {
@@ -248,7 +258,17 @@ pub const TabBarState = struct {
         return any;
     }
 
-    pub fn render(self: *const TabBarState, docs: []const *Document, cp: theme.ChromePalette, has_backdrop: bool, window_active: bool) void {
+    pub fn render(
+        self: *const TabBarState,
+        docs: []const *Document,
+        cp: theme.ChromePalette,
+        backdrop_mode: u32,
+        window_active: bool,
+        pane_alpha: u8,
+        connected_to_pane: bool,
+    ) void {
+        const has_backdrop = backdrop_mode != platform.c.SWEEP_BACKDROP_OFF;
+        const is_acrylic = backdrop_mode == platform.c.SWEEP_BACKDROP_ACRYLIC;
         const cy = self.height * 0.5;
         for (self.first..self.first + self.count) |idx| {
             if (self.drag_x != null and self.active == idx) continue;
@@ -273,14 +293,52 @@ pub const TabBarState = struct {
                     platform.drawLine(tx, cy - 6.0, tx, cy + 6.0, 1.0, false, sep_col, sep_alpha);
                 }
             }
-            self.drawTab(docs[idx], idx, tx, cp, has_backdrop, window_active);
+            self.drawTab(docs[idx], idx, tx, cp, backdrop_mode, window_active, pane_alpha, connected_to_pane);
         }
         if (self.drag_x) |x| {
-            if (self.active) |idx| self.drawTab(docs[idx], idx, x, cp, has_backdrop, window_active);
+            if (self.active) |idx| self.drawTab(docs[idx], idx, x, cp, backdrop_mode, window_active, pane_alpha, connected_to_pane);
         }
+
+        // New-tab button sits immediately to the right of the last visible tab.
+        const nx = self.newTabX();
+        const add_hover = self.hovered == .new_tab;
+        const add_press = self.pressed == .new_tab;
+        if (add_hover or add_press) {
+            if (has_backdrop) {
+                const veil: u32 = if (cp.is_dark) 0xFFFFFF else 0x000000;
+                const veil_a: u8 = if (add_press)
+                    (if (cp.is_dark) 34 else 24)
+                else if (is_acrylic)
+                    (if (cp.is_dark) 22 else 16)
+                else
+                    (if (cp.is_dark) 18 else 14);
+                platform.drawRoundedRect(nx, cy - 13, new_tab_w, 26, 5, 0, veil, veil_a);
+            } else {
+                const fill = if (add_press) cp.active_tab_bg else cp.inactive_tab_hover_bg;
+                platform.drawRoundedRect(nx, cy - 13, new_tab_w, 26, 5, 0, fill, 255);
+            }
+        }
+        const add_col = if (add_hover or add_press) cp.text_primary else cp.text_muted;
+        const add_alpha: u8 = if (window_active) 235 else 145;
+        const acx = nx + new_tab_w * 0.5;
+        const arm: f32 = if (add_press) 4.0 else 4.5;
+        platform.drawLine(acx - arm, cy, acx + arm, cy, 1.2, true, add_col, add_alpha);
+        platform.drawLine(acx, cy - arm, acx, cy + arm, 1.2, true, add_col, add_alpha);
     }
 
-    fn drawTab(self: *const TabBarState, doc: *const Document, idx: usize, x: f32, cp: theme.ChromePalette, has_backdrop: bool, window_active: bool) void {
+    fn drawTab(
+        self: *const TabBarState,
+        doc: *const Document,
+        idx: usize,
+        x: f32,
+        cp: theme.ChromePalette,
+        backdrop_mode: u32,
+        window_active: bool,
+        pane_alpha: u8,
+        connected_to_pane: bool,
+    ) void {
+        const has_backdrop = backdrop_mode != platform.c.SWEEP_BACKDROP_OFF;
+        const is_acrylic = backdrop_mode == platform.c.SWEEP_BACKDROP_ACRYLIC;
         const active = self.active == idx;
         const hover = switch (self.hovered) {
             .tab, .close => |i| i == idx,
@@ -288,25 +346,36 @@ pub const TabBarState = struct {
         };
         const close_hover = self.hovered == .close and self.hovered.close == idx;
         const close_press = self.pressed == .close and self.pressed.close == idx;
-        const cy = self.height * 0.5;
         const tab_y: f32 = 6;
-        const tab_h = @max(self.height - 12, 16);
-        const tab_w = self.width - 3;
+        const tab_h = @max(self.height - 6, 18);
+        const tab_w = self.width - 2;
         const tab_x = x + 1;
+        const cy = tab_y + tab_h * 0.5;
         const right = tab_x + tab_w;
         if (active) {
-            if (!has_backdrop) {
-                platform.drawRoundedRect(tab_x - 1, tab_y, tab_w + 2, tab_h + 2, 7.5, 0, 0x000000, 22);
+            // Clip the bottom corners off so the active tab grounds directly onto the pane edge.
+            platform.pushClip(tab_x, tab_y, tab_w, tab_h);
+            platform.drawRoundedRect(tab_x, tab_y, tab_w, tab_h + 7, 7, 0, cp.pane_bg, pane_alpha);
+            if (is_acrylic) {
+                const border_col: u32 = if (cp.is_dark) 0xFFFFFF else 0x000000;
+                const border_a: u8 = if (window_active) (if (cp.is_dark) 34 else 26) else 18;
+                platform.drawRoundedRect(tab_x + 0.5, tab_y + 0.5, tab_w - 1, tab_h + 7, 7, 1.0, border_col, border_a);
+            } else {
+                platform.drawRoundedRect(tab_x + 0.5, tab_y + 0.5, tab_w - 1, tab_h + 7, 7, 1.0, cp.border, if (window_active) 145 else 95);
             }
-            platform.drawRoundedGradient(tab_x, tab_y, tab_w, tab_h, 6, theme.mix(cp.pane_bg, cp.text_primary, 0.05), cp.pane_bg, 255);
-            platform.drawRoundedRect(tab_x, tab_y, tab_w, tab_h, 6, 1.0, cp.active_tab_border, if (window_active) 175 else 110);
+            platform.popClip();
+            if (connected_to_pane) {
+                // Bridge over the pane's top hairline so active tab and editor read as one surface.
+                platform.drawRect(tab_x + 1, self.height - 0.5, tab_w - 2, 2.0, cp.pane_bg, pane_alpha);
+            }
         } else if (hover) {
+            const pill_h = @max(tab_h - 6, 16);
             if (has_backdrop) {
                 const veil: u32 = if (cp.is_dark) 0xFFFFFF else 0x000000;
-                const veil_a: u8 = if (cp.is_dark) 18 else 14;
-                platform.drawRoundedRect(tab_x, tab_y, tab_w, tab_h, 6, 0, veil, veil_a);
+                const veil_a: u8 = if (is_acrylic) (if (cp.is_dark) 22 else 16) else (if (cp.is_dark) 18 else 14);
+                platform.drawRoundedRect(tab_x + 1, tab_y + 2, tab_w - 2, pill_h, 5, 0, veil, veil_a);
             } else {
-                platform.drawRoundedRect(tab_x, tab_y, tab_w, tab_h, 6, 0, cp.inactive_tab_hover_bg, 255);
+                platform.drawRoundedRect(tab_x + 1, tab_y + 2, tab_w - 2, pill_h, 5, 0, cp.inactive_tab_hover_bg, 255);
             }
         }
 
@@ -341,6 +410,23 @@ pub const TabBarState = struct {
         }
     }
 };
+
+test "tab bar offsets from sidebar edge and hit-tests new tab button" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.initFromFileBytes(gpa, 1, "C:\\proj\\main.zig", "");
+    defer doc.deinit(gpa);
+    const docs = &.{&doc};
+    var tabs: TabBarState = .{};
+    tabs.layout(docs, 1, 238, 1280, 42, 138);
+
+    try std.testing.expectEqual(@as(f32, 238), tabs.start_x);
+    try std.testing.expectEqual(Hit.none, tabs.hitTest(200, 20));
+    try std.testing.expectEqual(Hit{ .tab = 0 }, tabs.hitTest(250, 20));
+    const nx = tabs.newTabX();
+    try std.testing.expectEqual(Hit.new_tab, tabs.hitTest(nx + 4, 20));
+    try std.testing.expect(tabs.captionStart() > nx + new_tab_w);
+    try std.testing.expectEqual(Hit.none, tabs.hitTest(tabs.captionStart() + 10, 20));
+}
 
 test "tab path fades in after dwell and reverses without restarting" {
     const gpa = std.testing.allocator;
