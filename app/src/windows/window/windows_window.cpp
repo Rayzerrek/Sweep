@@ -553,6 +553,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (LOWORD(wp) != WA_INACTIVE) {
             if (gCallbacks.window_activated) gCallbacks.window_activated(gCallbacks.context);
             activateOwnedDialogIfBlocking();
+            if (IsWindowEnabled(hwnd) && GetFocus() != hwnd) SetFocus(hwnd);
             break;
         }
         [[fallthrough]];
@@ -799,10 +800,13 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const bool down = (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_LBUTTONDBLCLK);
         const uint32_t clicks = (msg == WM_LBUTTONDBLCLK) ? 2 : 1;
 
+        if (down && IsWindowEnabled(hwnd) && GetFocus() != hwnd) {
+            SetFocus(hwnd);
+        }
         if (btn == 0) {
             const int cap = hitCaptionButton(x, y);
             if (down) {
-                SetCapture(hwnd);
+                if (IsWindowEnabled(hwnd)) SetCapture(hwnd);
                 gClientPointerDown = true;
                 if (cap >= 0) {
                     if (gCallbacks.cancel_input) gCallbacks.cancel_input(gCallbacks.context);
@@ -1203,6 +1207,8 @@ extern "C" int sweep_window_run(SweepWindowCallbacks callbacks, bool smoke_test)
     ShowWindow(mainHwnd, initialShowCmd);
     if (!IsWindowVisible(mainHwnd) || IsIconic(mainHwnd)) ShowWindow(mainHwnd, initialShowCmd);
     SetForegroundWindow(mainHwnd);
+    gWindowActive = (GetActiveWindow() == mainHwnd) || (GetForegroundWindow() == mainHwnd);
+    if (gWindowActive && IsWindowEnabled(mainHwnd)) SetFocus(mainHwnd);
     UpdateWindow(mainHwnd);
     if (gRenderer.startupPending()) SetTimer(mainHwnd, kGraphicsStartupTimerId, 16, nullptr);
     if (gCloseAfterStartup) PostMessageW(mainHwnd, WM_CLOSE, 0, 0);
@@ -1417,10 +1423,10 @@ extern "C" void sweep_window_toast(uint32_t kind, const uint8_t* title, size_t t
 }
 
 extern "C" void sweep_window_set_caption_drag_region(float left_drag_end_x_dip, float drag_start_x_dip, float right_reserved_dip, float titlebar_height_dip) {
-    gCaptionLeftDragEndX = left_drag_end_x_dip;
-    gCaptionDragStartX = drag_start_x_dip;
-    gCaptionReserved = right_reserved_dip;
-    gTitlebarHeight = titlebar_height_dip;
+    gCaptionLeftDragEndX = (isfinite(left_drag_end_x_dip) && left_drag_end_x_dip >= 0.0f) ? left_drag_end_x_dip : 0.0f;
+    gCaptionDragStartX = (isfinite(drag_start_x_dip) && drag_start_x_dip >= 0.0f) ? drag_start_x_dip : 0.0f;
+    gCaptionReserved = (isfinite(right_reserved_dip) && right_reserved_dip >= 0.0f) ? right_reserved_dip : 0.0f;
+    gTitlebarHeight = (isfinite(titlebar_height_dip) && titlebar_height_dip >= 0.0f) ? titlebar_height_dip : 0.0f;
 }
 
 extern "C" void sweep_window_set_backdrop_mode(uint32_t mode) {

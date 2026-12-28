@@ -92,7 +92,9 @@ pub fn syncPlatformThemeAndMetrics(app: *const App) void {
     if (app.active_dialog != .none) {
         platform.c.sweep_dialog_set_palette(chrome);
     }
-    platform.c.sweep_window_set_caption_drag_region(0.0, 180.0, 138.0, app.settings.metrics().titlebar_height);
+    const sb_w = effectiveSidebarWidth(app);
+    const drag_start = if (app.tab_bar.width > 0) app.tab_bar.captionStart() else sb_w + 180.0;
+    platform.c.sweep_window_set_caption_drag_region(sb_w, drag_start, 138.0, app.settings.metrics().titlebar_height);
     for (app.terminals.items) |term| {
         term.applyTheme(t);
     }

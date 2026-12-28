@@ -257,7 +257,7 @@ static void browseShellExecutable() {
 void closeDialogWindow(bool restoreFocus) {
     const HWND dlg = state.window;
     const HWND focus = state.previousFocus;
-    const bool restore = restoreFocus && (state.ownerDisabled || (dlg && GetActiveWindow() == dlg));
+    const bool restore = restoreFocus && (state.ownerDisabled || (dlg && (GetActiveWindow() == dlg || GetForegroundWindow() == dlg)));
     state.active = false;
     state.window = nullptr;
     state.previousFocus = nullptr;
@@ -268,12 +268,15 @@ void closeDialogWindow(bool restoreFocus) {
     if (IsWindow(state.backdrop) && GetCapture() == state.backdrop) ReleaseCapture();
     if (state.ownerDisabled && IsWindow(state.owner)) EnableWindow(state.owner, TRUE);
     state.ownerDisabled = false;
+    if (restore && IsWindow(state.owner) && IsWindowEnabled(state.owner)) {
+        SetActiveWindow(state.owner);
+        SetForegroundWindow(state.owner);
+    }
     if (IsWindow(dlg)) DestroyWindow(dlg);
     if (IsWindow(state.backdrop)) DestroyWindow(state.backdrop);
     state.backdrop = nullptr;
     releaseGdiResources();
     if (restore && IsWindow(state.owner) && IsWindowEnabled(state.owner)) {
-        SetActiveWindow(state.owner);
         SetFocus(IsWindow(focus) ? focus : state.owner);
     }
 }
