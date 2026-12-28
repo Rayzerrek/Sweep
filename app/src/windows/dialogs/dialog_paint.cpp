@@ -205,10 +205,6 @@ void paintDialogBackground(HDC dc, RECT client) {
         SelectObject(dc, old);
 
         const int rowLeft = px(24);
-        const int rowRight = client.right - px(24);
-        fillSolid(dc, { rowLeft, px(96), rowRight, px(96) + 1 }, border);
-        const int footerTop = settingsFooterTop(client.bottom);
-        fillSolid(dc, { rowLeft, footerTop, rowRight, footerTop + 1 }, border);
 
         struct RowLabel { const wchar_t* title; const wchar_t* desc; };
         const RowLabel editorRows[] = {
@@ -253,7 +249,6 @@ void paintDialogBackground(HDC dc, RECT client) {
             if (state.settingsPage == setting.page) drawNumericSetting(dc, setting, client.right);
         }
         if (state.settingsPage == 1) {
-            fillSolid(dc, { rowLeft, px(194), rowRight, px(194) + 1 }, border);
             drawEditFrame(dc, idShellName);
             drawEditFrame(dc, idShellPath);
             drawEditFrame(dc, idShellArgs);
