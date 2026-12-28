@@ -10,8 +10,6 @@ const wrap = @import("editor/wrap.zig");
 const completion = @import("app/lsp/completion.zig");
 const project_search = @import("workspace/project_search.zig");
 const css_frameworks = @import("app/css_frameworks.zig");
-const tailwind = @import("app/css_frameworks/tailwind.zig");
-const bootstrap = @import("app/css_frameworks/bootstrap.zig");
 
 const PieceTable = pt.PieceTable;
 const Document = doc_mod.Document;
@@ -215,7 +213,7 @@ fn benchCursorBracketsAndNormalize(gpa: std.mem.Allocator, io: std.Io) !void {
     printResult("cursor_normalize_10k", medianMs(&nsamples), "normalize 10k unsorted cursors");
 }
 
-fn benchSyntaxAdvanceState(gpa: std.mem.Allocator, io: std.Io) !void {
+fn benchSyntaxAdvanceState(io: std.Io) !void {
     const line = "    pub const result = computeSomething(alpha, beta, gamma + 12345) * factor; // trailing comment";
     const lines = 50_000;
     var samples: [5]i96 = undefined;
@@ -230,7 +228,6 @@ fn benchSyntaxAdvanceState(gpa: std.mem.Allocator, io: std.Io) !void {
         }
         s.* = nowNs(io) - t0;
     }
-    _ = gpa;
     std.mem.doNotOptimizeAway(sink);
     printResult("syntax_advance_state_50k", medianMs(&samples), "advanceLineState 50k TS lines");
 }
@@ -316,10 +313,10 @@ fn benchLspCompletion4096(gpa: std.mem.Allocator, io: std.Io) !void {
 }
 
 fn benchProjectSearchScan(gpa: std.mem.Allocator, io: std.Io) !void {
-    var tmp_dir_name_buf: [64]u8 = undefined;
-    const tmp_name = try std.fmt.bufPrint(&tmp_dir_name_buf, ".sweep_perf_tmp_{d}", .{nowNs(io)});
+    var tmp_dir_name_buf: [80]u8 = undefined;
+    const tmp_name = try std.fmt.bufPrint(&tmp_dir_name_buf, ".zig-cache/sweep_perf_tmp_{d}", .{nowNs(io)});
     const cwd = std.Io.Dir.cwd();
-    try cwd.createDir(io, tmp_name, .default_dir);
+    try cwd.createDirPath(io, tmp_name);
     defer cwd.deleteTree(io, tmp_name) catch {};
     var root = try cwd.openDir(io, tmp_name, .{ .iterate = true });
     defer root.close(io);
@@ -366,8 +363,6 @@ fn benchCssFrameworks(gpa: std.mem.Allocator, io: std.Io) !void {
     }
     std.mem.doNotOptimizeAway(sink);
     printResult("css_framework_collect_500", medianMs(&samples), "500x css_frameworks.complete (TW+BS)");
-    _ = tailwind;
-    _ = bootstrap;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -379,7 +374,7 @@ pub fn main(init: std.process.Init) !void {
     try benchConvertLineEndings(gpa, io);
     try benchSearchEditedCi(gpa, io);
     try benchCursorBracketsAndNormalize(gpa, io);
-    try benchSyntaxAdvanceState(gpa, io);
+    try benchSyntaxAdvanceState(io);
     try benchSyntaxUnclosedBraces(gpa, io);
     try benchWrapColdReflow(gpa, io);
     try benchLspCompletion4096(gpa, io);

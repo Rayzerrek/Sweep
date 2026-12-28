@@ -134,11 +134,13 @@ pub const History = struct {
                         const old_len = prev_op.inserted.len;
                         try last.typing_buf.ensureTotalCapacity(gpa, @max(64, old_len + new_op.inserted.len));
                         last.typing_buf.appendSliceAssumeCapacity(prev_op.inserted);
+                        const old_inserted = prev_op.inserted;
+                        prev_op.inserted = last.typing_buf.items;
                         if (last.payload.len > 0) {
                             gpa.free(last.payload);
                             last.payload = &.{};
                         } else if (old_len > 0) {
-                            gpa.free(prev_op.inserted);
+                            gpa.free(old_inserted);
                         }
                     }
                     try last.typing_buf.appendSlice(gpa, new_op.inserted);

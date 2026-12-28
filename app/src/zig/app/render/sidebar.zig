@@ -44,10 +44,6 @@ fn drawFileIcon(x: f32, y: f32, icon: FileIcon, cp: theme.ChromePalette, sp: the
     platform.drawLine(x - 2, y - 1, x + 2, y - 1, 1, true, cp.text_muted, 175);
 }
 
-pub fn headerActionX(width: f32, action: u8) f32 {
-    return ui_layout.sidebarHeaderActionX(width, action);
-}
-
 pub fn rowActionX(slide_x: f32, full_w: f32, kind: app_mod.SidebarActionKind) f32 {
     const right = slide_x + full_w - 26.0;
     return switch (kind) {
@@ -91,7 +87,7 @@ pub fn render(app: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette) void 
         platform.drawLine(sr.x + sr.width - 0.5, 0, sr.x + sr.width - 0.5, full_h, 1.0, false, cp.border, 150);
     }
 
-    platform.pushClip(sr.x, sr.y, sr.width - 1, sr.height);
+    platform.pushClip(sr.x, sr.y, @max(sr.width - 1.0, 0.0), sr.height);
     defer platform.popClip();
     platform.c.sweep_set_draw_opacity(contentOpacity(sr.width / full_w));
     defer platform.c.sweep_set_draw_opacity(1.0);
@@ -114,7 +110,7 @@ pub fn render(app: *App, cp: theme.ChromePalette, sp: theme.SyntaxPalette) void 
 
     const act_y = sr.y + (header_h - 20.0) * 0.5;
     for (app_mod.sidebar_header_actions, 0..) |kind, i| {
-        const x = headerActionX(sr.width, @intCast(i));
+        const x = ui_layout.sidebarHeaderActionX(sr.width, @intCast(i));
         if (app.hovered_sidebar_action == kind) {
             const pressed = if (app.pressed_sidebar_btn) |hit| hit.kind == kind else false;
             platform.drawRoundedRect(x, act_y, 20, 20, 4, 0, cp.inactive_tab_hover_bg, if (pressed) 255 else 235);

@@ -348,25 +348,18 @@ pub fn convertLineEndings(doc: *Document, gpa: std.mem.Allocator, target: LineEn
             head_set = true;
         }
         if (hit > i) try out.appendSlice(gpa, raw[i..hit]);
-        if (raw[hit] == '\r' and hit + 1 < raw.len and raw[hit + 1] == '\n') {
-            if (!head_set and (orig_head == hit or orig_head == hit + 1)) {
-                new_head = out.items.len;
-                head_set = true;
-            }
+        const is_crlf = raw[hit] == '\r' and hit + 1 < raw.len and raw[hit + 1] == '\n';
+        if (!head_set and (orig_head == hit or (is_crlf and orig_head == hit + 1))) {
+            new_head = out.items.len;
+            head_set = true;
+        }
+        if (is_crlf) {
             try out.appendSlice(gpa, eol);
             i = hit + 2;
         } else if (raw[hit] == '\n') {
-            if (!head_set and orig_head == hit) {
-                new_head = out.items.len;
-                head_set = true;
-            }
             try out.appendSlice(gpa, eol);
             i = hit + 1;
         } else {
-            if (!head_set and orig_head == hit) {
-                new_head = out.items.len;
-                head_set = true;
-            }
             try out.append(gpa, raw[hit]);
             i = hit + 1;
         }

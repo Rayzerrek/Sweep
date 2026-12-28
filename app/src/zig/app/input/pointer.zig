@@ -176,7 +176,7 @@ fn hitSidebarAction(app: *const App, x: f32, y: f32) ?SidebarActionHit {
         const act_y = (m.titlebar_height - 20.0) * 0.5;
         if (y < act_y or y >= act_y + 20.0) return null;
         for (app_mod.sidebar_header_actions, 0..) |kind, i| {
-            const hx = render_sidebar.headerActionX(sb_w, @intCast(i));
+            const hx = ui_layout.sidebarHeaderActionX(sb_w, @intCast(i));
             if (x >= hx and x < hx + 20.0) return .{ .kind = kind };
         }
         return null;
@@ -1054,7 +1054,7 @@ pub fn onMouseMove(ctx: ?*anyopaque, x: f32, y: f32, mods: u32) callconv(.c) u32
         }
         if (popup.containsAny(x, y)) {
             lifecycle_terminal.clearTerminalLinkHover(app);
-            ui_layout.syncPointerTooltip(app);
+            ui_layout.dismissPointerTooltip(app);
             return platform.c.SWEEP_CURSOR_ARROW;
         }
     }

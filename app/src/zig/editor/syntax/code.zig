@@ -443,7 +443,9 @@ fn findBlockCommentEnd(lang: Language, line: []const u8, from: usize) ?usize {
 /// Fast state-only scanner for off-screen lines. Skips straight across identifiers,
 /// whitespace, numbers, and operators to comment/string delimiters.
 fn advanceStateFast(lang: Language, line: []const u8, start_state: LexState) LexState {
-    const gpa = std.heap.page_allocator;
+    // State-only scanning never allocates; use an empty fixed buffer to enforce that invariant.
+    var no_alloc = std.heap.FixedBufferAllocator.init(&.{});
+    const gpa = no_alloc.allocator();
     var state = start_state;
     var i: usize = 0;
     var ts_expr_depth: u8 = switch (start_state) {
@@ -457,7 +459,7 @@ fn advanceStateFast(lang: Language, line: []const u8, start_state: LexState) Lex
         state = .normal;
     } else if (state == .multiline_string) {
         if (lang == .java) {
-            const res = strings.scanStringContent(gpa, .java, line, 0, .{ .quote = '"', .triple = true }, 0, null, 0) catch return .multiline_string;
+            const res = strings.scanStringContent(gpa, .java, line, 0, .{ .quote = '"', .triple = true }, 0, null, 0) catch unreachable;
             if (!res.closed) return .multiline_string;
             i = res.next_i;
             state = .normal;
@@ -465,7 +467,7 @@ fn advanceStateFast(lang: Language, line: []const u8, start_state: LexState) Lex
             return .multiline_string;
         }
     } else if (state == .ts_template) {
-        const res = strings.scanTsTemplate(gpa, line, 0, 0, null, 0, false) catch return .ts_template;
+        const res = strings.scanTsTemplate(gpa, line, 0, 0, null, 0, false) catch unreachable;
         if (res.end_state != .normal) return res.end_state;
         i = res.next_i;
         state = .normal;
@@ -475,13 +477,13 @@ fn advanceStateFast(lang: Language, line: []const u8, start_state: LexState) Lex
         state = .normal;
     } else if (strings.isPyTripleState(state)) {
         const cfg = strings.pyStateConfig(state);
-        const res = strings.scanStringContent(gpa, .python, line, 0, cfg, 0, null, 0) catch return state;
+        const res = strings.scanStringContent(gpa, .python, line, 0, cfg, 0, null, 0) catch unreachable;
         if (!res.closed) return state;
         i = res.next_i;
         state = .normal;
     } else if (state == .rust_raw_0 or state == .rust_raw_1) {
         const hashes: usize = if (state == .rust_raw_1) 1 else 0;
-        const res = strings.scanRustRawString(gpa, line, 0, hashes, 0, null, 0, false) catch return state;
+        const res = strings.scanRustRawString(gpa, line, 0, hashes, 0, null, 0, false) catch unreachable;
         if (!res.closed) return state;
         i = res.next_i;
         state = .normal;
@@ -510,7 +512,7 @@ fn advanceStateFast(lang: Language, line: []const u8, start_state: LexState) Lex
             }
             ts_expr_depth -= 1;
             if (ts_expr_depth == 0) {
-                const res = strings.scanTsTemplate(gpa, line, pos + 1, 0, null, 0, false) catch return .normal;
+                const res = strings.scanTsTemplate(gpa, line, pos + 1, 0, null, 0, false) catch unreachable;
                 if (res.end_state != .normal) return res.end_state;
                 i = res.next_i;
                 continue;
@@ -519,12 +521,12 @@ fn advanceStateFast(lang: Language, line: []const u8, start_state: LexState) Lex
             continue;
         }
 
-        if (ch == '#' and lang == .python) return .normal;
+        if (ch == '#' and lang == .python) break;
 
         if (ch == '/') {
             if (pos + 1 < line.len) {
                 const next = line[pos + 1];
-                if (next == '/' and lang.hasSlashLineComment()) return .normal;
+                if (next == '/' and lang.hasSlashLineComment()) break;
                 if (next == '*' and lang.hasSlashBlockComment()) {
                     i = findBlockCommentEnd(lang, line, pos + 2) orelse return .block_comment;
                     continue;
@@ -536,7 +538,7 @@ fn advanceStateFast(lang: Language, line: []const u8, start_state: LexState) Lex
 
         if (ch == '`') {
             if (lang == .ts_js) {
-                const res = strings.scanTsTemplate(gpa, line, pos, 0, null, 0, true) catch return .normal;
+                const res = strings.scanTsTemplate(gpa, line, pos, 0, null, 0, true) catch unreachable;
                 if (res.end_state != .normal) return res.end_state;
                 i = res.next_i;
                 continue;
@@ -578,7 +580,7 @@ fn advanceStateFast(lang: Language, line: []const u8, start_state: LexState) Lex
                 .multiline = is_triple,
             };
             const open_len: usize = if (is_triple) 3 else 1;
-            const res = strings.scanStringContent(gpa, .python, line, pos + open_len, cfg, 0, null, 0) catch return .normal;
+            const res = strings.scanStringContent(gpa, .python, line, pos + open_len, cfg, 0, null, 0) catch unreachable;
             if (!res.closed and is_triple) return strings.pyTripleStateFor(ch, is_f, is_raw);
             i = res.next_i;
             continue;
@@ -591,7 +593,7 @@ fn advanceStateFast(lang: Language, line: []const u8, start_state: LexState) Lex
             if (p > 0 and line[p - 1] == 'r') {
                 const start_ok = p == 1 or !keywords.isIdentChar(line[p - 2]) or (p >= 2 and (line[p - 2] == 'b' or line[p - 2] == 'c') and (p == 2 or !keywords.isIdentChar(line[p - 3])));
                 if (start_ok) {
-                    const res = strings.scanRustRawString(gpa, line, p, hashes, 0, null, 0, true) catch return .normal;
+                    const res = strings.scanRustRawString(gpa, line, p, hashes, 0, null, 0, true) catch unreachable;
                     if (!res.closed) return if (hashes == 1) .rust_raw_1 else .rust_raw_0;
                     i = res.next_i;
                     continue;
@@ -600,7 +602,7 @@ fn advanceStateFast(lang: Language, line: []const u8, start_state: LexState) Lex
         }
 
         if (lang == .java and ch == '"' and pos + 2 < line.len and line[pos + 1] == '"' and line[pos + 2] == '"') {
-            const res = strings.scanStringContent(gpa, .java, line, pos + 3, .{ .quote = '"', .triple = true, .multiline = true }, 0, null, 0) catch return .normal;
+            const res = strings.scanStringContent(gpa, .java, line, pos + 3, .{ .quote = '"', .triple = true, .multiline = true }, 0, null, 0) catch unreachable;
             if (!res.closed) return .multiline_string;
             i = res.next_i;
             continue;
@@ -614,13 +616,13 @@ fn advanceStateFast(lang: Language, line: []const u8, start_state: LexState) Lex
                 if (pos >= 2 and ((line[pos - 2] == '$' and p1 == '@') or (line[pos - 2] == '@' and p1 == '$'))) {
                     is_raw = true;
                     is_interp = true;
-                } else if (p1 == 'R' or p1 == '@') {
+                } else if (p1 == '@' or (p1 == 'R' and (pos == 1 or !keywords.isIdentChar(line[pos - 2])))) {
                     is_raw = true;
                 } else if (p1 == '$') {
                     is_interp = true;
                 }
             }
-            const res = strings.scanStringContent(gpa, lang, line, pos + 1, .{ .quote = '"', .raw = is_raw, .interpolated = is_interp }, 0, null, 0) catch return .normal;
+            const res = strings.scanStringContent(gpa, lang, line, pos + 1, .{ .quote = '"', .raw = is_raw, .interpolated = is_interp }, 0, null, 0) catch unreachable;
             i = res.next_i;
             continue;
         }

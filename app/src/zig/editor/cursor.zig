@@ -98,7 +98,11 @@ pub const CursorSet = struct {
 
         const tracked = self.primarySelection();
 
-        // Fast O(C) sorted check; avoid O(C^2) insertion sort for large unsorted sets.
+        const Cmp = struct {
+            fn lt(_: void, a: Selection, b: Selection) bool {
+                return lessThan(a, b);
+            }
+        };
         var sorted = true;
         for (1..len) |idx| {
             if (lessThan(self.items.items[idx], self.items.items[idx - 1])) {
@@ -106,26 +110,7 @@ pub const CursorSet = struct {
                 break;
             }
         }
-        if (!sorted) {
-            if (len <= 32) {
-                var i: usize = 1;
-                while (i < len) : (i += 1) {
-                    const key = self.items.items[i];
-                    var j = i;
-                    while (j > 0 and lessThan(key, self.items.items[j - 1])) : (j -= 1) {
-                        self.items.items[j] = self.items.items[j - 1];
-                    }
-                    self.items.items[j] = key;
-                }
-            } else {
-                const Cmp = struct {
-                    fn lt(_: void, a: Selection, b: Selection) bool {
-                        return lessThan(a, b);
-                    }
-                };
-                std.mem.sort(Selection, self.items.items, {}, Cmp.lt);
-            }
-        }
+        if (!sorted) std.mem.sort(Selection, self.items.items, {}, Cmp.lt);
 
         var write_idx: usize = 0;
         var primary_idx: usize = 0;
@@ -537,83 +522,72 @@ fn scanBrackets(table: *const PieceTable, from: usize, comptime direction: Brack
     }
     var pi = lo - 1;
 
+    const Step = struct {
+        inline fn handleByte(
+            tbl: *const PieceTable,
+            offset: usize,
+            byte: u8,
+            exp: *[128]u8,
+            heap_exp: *std.ArrayList(u8),
+            d: *usize,
+            overflowed: *bool,
+        ) ?Bracket {
+            const mate = otherBracket(byte) orelse return null;
+            const pushes = if (direction == .forward) isOpeningBracket(byte) else !isOpeningBracket(byte);
+            if (pushes) {
+                if (check_types) {
+                    if (d.* < exp.len) {
+                        exp[d.*] = mate;
+                    } else if (!overflowed.*) {
+                        heap_exp.append(std.heap.page_allocator, mate) catch {
+                            overflowed.* = true;
+                        };
+                    }
+                }
+                d.* += 1;
+                return null;
+            }
+            if (d.* == 0) return .{ .offset = offset, .byte = byte };
+            d.* -= 1;
+            if (check_types) {
+                const want = if (d.* < exp.len)
+                    exp[d.*]
+                else if (!overflowed.* and d.* - exp.len < heap_exp.items.len)
+                    heap_exp.pop().?
+                else blk: {
+                    const opp_dir: BracketDirection = if (direction == .forward) .backward else .forward;
+                    const opp_from = if (direction == .forward) offset else offset + 1;
+                    const prev = scanBrackets(tbl, opp_from, opp_dir, false) orelse return .{ .offset = std.math.maxInt(usize), .byte = 0 };
+                    break :blk otherBracket(prev.byte).?;
+                };
+                if (byte != want) return .{ .offset = std.math.maxInt(usize), .byte = 0 };
+            }
+            return null;
+        }
+    };
+
+    var in_piece = from - pieces[pi].doc_offset;
     if (direction == .forward) {
-        var in_piece = from - pieces[pi].doc_offset;
         while (pi < pieces.len) : (pi += 1) {
             const piece = pieces[pi];
             const slice = table.pieceSlice(piece);
             var i = in_piece;
             while (i < slice.len) : (i += 1) {
-                const byte = slice[i];
-                if (otherBracket(byte)) |mate| {
-                    if (isOpeningBracket(byte)) {
-                        if (check_types) {
-                            if (depth < expected.len) {
-                                expected[depth] = mate;
-                            } else if (!heap_overflowed) {
-                                heap_expected.append(std.heap.page_allocator, mate) catch {
-                                    heap_overflowed = true;
-                                };
-                            }
-                        }
-                        depth += 1;
-                    } else {
-                        if (depth == 0) return .{ .offset = piece.doc_offset + i, .byte = byte };
-                        depth -= 1;
-                        if (check_types) {
-                            const want = if (depth < expected.len)
-                                expected[depth]
-                            else if (!heap_overflowed and depth - expected.len < heap_expected.items.len)
-                                heap_expected.pop().?
-                            else blk: {
-                                const pos = piece.doc_offset + i;
-                                const prev = scanBrackets(table, pos, .backward, false) orelse return null;
-                                break :blk otherBracket(prev.byte).?;
-                            };
-                            if (byte != want) return null;
-                        }
-                    }
+                if (Step.handleByte(table, piece.doc_offset + i, slice[i], &expected, &heap_expected, &depth, &heap_overflowed)) |res| {
+                    return if (res.offset == std.math.maxInt(usize)) null else res;
                 }
             }
             in_piece = 0;
         }
     } else {
-        var in_piece = from - pieces[pi].doc_offset;
         while (true) {
             const piece = pieces[pi];
             const slice = table.pieceSlice(piece);
             var i = in_piece;
             while (i > 0) {
                 i -= 1;
-                const byte = slice[i];
-                if (otherBracket(byte)) |mate| {
-                    if (!isOpeningBracket(byte)) {
-                        if (check_types) {
-                            if (depth < expected.len) {
-                                expected[depth] = mate;
-                            } else if (!heap_overflowed) {
-                                heap_expected.append(std.heap.page_allocator, mate) catch {
-                                    heap_overflowed = true;
-                                };
-                            }
-                        }
-                        depth += 1;
-                    } else {
-                        if (depth == 0) return .{ .offset = piece.doc_offset + i, .byte = byte };
-                        depth -= 1;
-                        if (check_types) {
-                            const want = if (depth < expected.len)
-                                expected[depth]
-                            else if (!heap_overflowed and depth - expected.len < heap_expected.items.len)
-                                heap_expected.pop().?
-                            else blk: {
-                                const pos = piece.doc_offset + i;
-                                const prev = scanBrackets(table, pos + 1, .forward, false) orelse return null;
-                                break :blk otherBracket(prev.byte).?;
-                            };
-                            if (byte != want) return null;
-                        }
-                    }
+                if (Step.handleByte(table, piece.doc_offset + i, slice[i], &expected, &heap_expected, &depth, &heap_overflowed)) |res| {
+                    return if (res.offset == std.math.maxInt(usize)) null else res;
                 }
             }
             if (pi == 0) break;

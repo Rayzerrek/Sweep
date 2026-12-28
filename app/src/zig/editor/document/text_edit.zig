@@ -193,7 +193,6 @@ pub fn commitTextEdits(
     // syntax_cache.invalidateFrom only shrinks, so do not preallocate states for the whole file.
     try doc.table.add.ensureUnusedCapacity(gpa, inserted_bytes);
     try doc.table.add_newlines.ensureUnusedCapacity(gpa, added_breaks);
-    try doc.table.pieces.ensureUnusedCapacity(gpa, 3 * edits.len);
     try doc.cursors.items.ensureTotalCapacity(gpa, @max(after.len, 1));
     const line_hint = doc.table.offsetToLineCol(edits[0].start).line;
 
@@ -206,6 +205,8 @@ pub fn commitTextEdits(
         const be = try gpa.alloc(pt.PieceTable.BatchEdit, edits.len);
         for (edits, be) |e, *dst| dst.* = .{ .start = e.start, .end = e.end, .text = e.text };
         batch_edits = be;
+    } else {
+        try doc.table.pieces.ensureUnusedCapacity(gpa, 2);
     }
 
     const total_payload = deleted_bytes + inserted_bytes;

@@ -24,6 +24,13 @@ pub const Hit = union(enum) {
 
 const PathTarget = struct { index: usize, doc_id: u32 };
 
+pub const PaneSeam = struct {
+    has_left_fillet: bool,
+    has_right_fillet: bool,
+    border_col: u32,
+    border_alpha: u8,
+};
+
 pub const TabBarState = struct {
     first: usize = 0,
     count: usize = 0,
@@ -31,6 +38,7 @@ pub const TabBarState = struct {
     active: ?usize = null,
     ensured_active: ?u32 = null,
     start_x: f32 = 6,
+    right_limit: f32 = 0,
     width: f32 = 0,
     height: f32 = 0,
     hovered: Hit = .none,
@@ -46,10 +54,13 @@ pub const TabBarState = struct {
     path_deadline: ?i64 = null,
     path_progress: f32 = 0,
     path_tooltip_ready: bool = false,
+    path_overflows: ?bool = null,
+    path_overflow_width: f32 = 0,
 
     pub fn layout(self: *TabBarState, docs: []const *Document, active_id: ?u32, start_x: f32, client_w: f32, height: f32, right_reserved: f32) void {
         self.total = docs.len;
         self.start_x = start_x;
+        self.right_limit = client_w - right_reserved;
         self.height = height;
         if (active_id) |id| {
             if (self.active == null or self.active.? >= docs.len or docs[self.active.?].id != id) {
@@ -100,6 +111,23 @@ pub const TabBarState = struct {
         return self.tabsEnd() + new_tab_gap;
     }
 
+    pub fn newTabRect(self: *const TabBarState) pane_tree.Rect {
+        return .{
+            .x = self.newTabX(),
+            .y = self.height * 0.5 - 13.0,
+            .width = new_tab_w,
+            .height = 26.0,
+        };
+    }
+
+    fn newTabFits(self: *const TabBarState) bool {
+        return self.height > 0 and self.newTabX() + new_tab_w <= self.right_limit;
+    }
+
+    fn showCloseButton(self: *const TabBarState) bool {
+        return self.width >= close_w + 12;
+    }
+
     pub fn captionStart(self: *const TabBarState) f32 {
         return self.newTabX() + new_tab_w + 4;
     }
@@ -118,15 +146,15 @@ pub const TabBarState = struct {
     }
 
     pub fn hitTest(self: *const TabBarState, x: f32, y: f32) Hit {
-        if (self.count == 0 or self.width <= 0 or y < 6 or y >= self.height) return .none;
-        const nx = self.newTabX();
-        if (y < self.height - 6 and x >= nx and x < nx + new_tab_w) return .new_tab;
+        if (self.height <= 0 or y < 0 or y >= self.height) return .none;
+        if (self.newTabFits() and self.newTabRect().contains(x, y)) return .new_tab;
+        if (self.count == 0 or self.width <= 0 or y < 6) return .none;
         if (x < self.start_x or x >= self.tabsEnd()) return .none;
         const slot: usize = @intFromFloat(@floor((x - self.start_x) / self.width));
         if (slot >= self.count) return .none;
         const idx = self.first + slot;
         const tx = self.tabX(idx);
-        if (x >= tx + self.width - close_w) return .{ .close = idx };
+        if (self.showCloseButton() and x >= tx + self.width - close_w) return .{ .close = idx };
         return .{ .tab = idx };
     }
 
@@ -144,6 +172,7 @@ pub const TabBarState = struct {
         if (std.meta.eql(next, self.path_target)) return false;
         self.path_target = next;
         self.path_tooltip_ready = false;
+        self.path_overflows = null;
         const delay: i64 = if (std.meta.eql(next, self.path_visible)) path_tooltip_dwell_ms else path_dwell_ms;
         self.path_deadline = if (next != null) now + delay else null;
         return true;
@@ -170,6 +199,7 @@ pub const TabBarState = struct {
         self.path_deadline = null;
         self.path_progress = 0;
         self.path_tooltip_ready = false;
+        self.path_overflows = null;
         return visible;
     }
 
@@ -202,13 +232,17 @@ pub const TabBarState = struct {
         return .{ .x = cx - 9, .y = cy - 9, .width = 18, .height = 18 };
     }
 
-    pub fn pathTooltip(self: *const TabBarState, docs: []const *Document) ?struct { x: f32, path: []const u8 } {
+    pub fn pathTooltip(self: *TabBarState, docs: []const *Document) ?struct { x: f32, path: []const u8 } {
         if (!self.path_tooltip_ready) return null;
         const target = self.path_visible orelse return null;
         const i = target.index;
         if (i < self.first or i >= self.first + self.count or i >= docs.len) return null;
         const path = self.pathLabel(docs[i], i) orelse return null;
-        if (platform.measureTextUi(path, 4) <= self.labelWidth()) return null;
+        if (self.path_overflows == null or self.path_overflow_width != self.width) {
+            self.path_overflow_width = self.width;
+            self.path_overflows = platform.measureTextUi(path, 4) > self.labelWidth();
+        }
+        if (!self.path_overflows.?) return null;
         return .{ .x = self.tabX(i), .path = path };
     }
 
@@ -301,48 +335,50 @@ pub const TabBarState = struct {
         backdrop_mode: u32,
         window_active: bool,
         pane_alpha: u8,
-        connected_pane: ?pane_tree.Rect,
+        pane_seam: ?PaneSeam,
     ) void {
-        if (self.width < 4) return;
+        if (self.height <= 0) return;
         const has_backdrop = backdrop_mode != platform.c.SWEEP_BACKDROP_OFF;
         const is_acrylic = backdrop_mode == platform.c.SWEEP_BACKDROP_ACRYLIC;
         const cy = self.height * 0.5;
-        const visible_end = @min(self.first + self.count, docs.len);
-        for (self.first..visible_end) |idx| {
-            if (self.drag_x != null and self.active == idx) continue;
-            const slot = idx - self.first;
-            const offset = if (slot < self.slot_offsets.len) self.slot_offsets[slot].pos else 0;
-            const tx = self.tabX(idx) + offset;
-            // Draw subtle separator hairline between adjacent inactive, non-hovered tabs.
-            if (idx > self.first) {
-                const cur_active = self.active == idx;
-                const prev_active = self.active == idx - 1;
-                const cur_hover = switch (self.hovered) {
-                    .tab, .close => |i| i == idx,
-                    else => false,
-                };
-                const prev_hover = switch (self.hovered) {
-                    .tab, .close => |i| i == idx - 1,
-                    else => false,
-                };
-                if (!cur_active and !prev_active and !cur_hover and !prev_hover) {
-                    const sep_col: u32 = if (has_backdrop) (if (cp.is_dark) 0xFFFFFF else 0x000000) else cp.border;
-                    const sep_alpha: u8 = if (has_backdrop) 28 else 95;
-                    platform.drawLine(tx, cy - 6.0, tx, cy + 6.0, 1.0, false, sep_col, sep_alpha);
+        if (self.count > 0 and self.width >= 4) {
+            const visible_end = @min(self.first + self.count, docs.len);
+            for (self.first..visible_end) |idx| {
+                if (self.drag_x != null and self.active == idx) continue;
+                const slot = idx - self.first;
+                const offset = if (slot < self.slot_offsets.len) self.slot_offsets[slot].pos else 0;
+                const tx = self.tabX(idx) + offset;
+                // Draw subtle separator hairline between adjacent inactive, non-hovered tabs.
+                if (idx > self.first) {
+                    const cur_active = self.active == idx;
+                    const prev_active = self.active == idx - 1;
+                    const cur_hover = switch (self.hovered) {
+                        .tab, .close => |i| i == idx,
+                        else => false,
+                    };
+                    const prev_hover = switch (self.hovered) {
+                        .tab, .close => |i| i == idx - 1,
+                        else => false,
+                    };
+                    if (!cur_active and !prev_active and !cur_hover and !prev_hover) {
+                        const sep_col: u32 = if (has_backdrop) (if (cp.is_dark) 0xFFFFFF else 0x000000) else cp.border;
+                        const sep_alpha: u8 = if (has_backdrop) 28 else 95;
+                        platform.drawLine(tx, cy - 6.0, tx, cy + 6.0, 1.0, false, sep_col, sep_alpha);
+                    }
+                }
+                self.drawTab(docs[idx], idx, tx, cp, backdrop_mode, window_active, pane_alpha, pane_seam);
+            }
+            if (self.drag_x) |x| {
+                if (self.active) |idx| {
+                    if (idx < docs.len) self.drawTab(docs[idx], idx, x, cp, backdrop_mode, window_active, pane_alpha, pane_seam);
                 }
             }
-            self.drawTab(docs[idx], idx, tx, cp, backdrop_mode, window_active, pane_alpha, connected_pane);
-        }
-        if (self.drag_x) |x| {
-            if (self.active) |idx| {
-                if (idx < docs.len) self.drawTab(docs[idx], idx, x, cp, backdrop_mode, window_active, pane_alpha, connected_pane);
-            }
         }
 
-        if (self.count == 0 or self.width <= 0) return;
+        if (!self.newTabFits()) return;
 
         // New-tab button sits immediately to the right of the last visible tab.
-        const nx = self.newTabX();
+        const nr = self.newTabRect();
         const add_hover = self.hovered == .new_tab;
         const add_press = self.pressed == .new_tab;
         if (add_hover or add_press) {
@@ -354,15 +390,15 @@ pub const TabBarState = struct {
                     (if (cp.is_dark) 22 else 16)
                 else
                     (if (cp.is_dark) 18 else 14);
-                platform.drawRoundedRect(nx, cy - 13, new_tab_w, 26, 5, 0, veil, veil_a);
+                platform.drawRoundedRect(nr.x, nr.y, nr.width, nr.height, 5, 0, veil, veil_a);
             } else {
                 const fill = if (add_press) cp.active_tab_bg else cp.inactive_tab_hover_bg;
-                platform.drawRoundedRect(nx, cy - 13, new_tab_w, 26, 5, 0, fill, 255);
+                platform.drawRoundedRect(nr.x, nr.y, nr.width, nr.height, 5, 0, fill, 255);
             }
         }
         const add_col = if (add_hover or add_press) cp.text_primary else cp.text_muted;
         const add_alpha: u8 = if (window_active) 235 else 145;
-        const acx = nx + new_tab_w * 0.5;
+        const acx = nr.x + nr.width * 0.5;
         const arm: f32 = if (add_press) 4.0 else 4.5;
         platform.drawLine(acx - arm, cy, acx + arm, cy, 1.2, true, add_col, add_alpha);
         platform.drawLine(acx, cy - arm, acx, cy + arm, 1.2, true, add_col, add_alpha);
@@ -377,7 +413,7 @@ pub const TabBarState = struct {
         backdrop_mode: u32,
         window_active: bool,
         pane_alpha: u8,
-        connected_pane: ?pane_tree.Rect,
+        pane_seam: ?PaneSeam,
     ) void {
         if (self.width < 4) return;
         const has_backdrop = backdrop_mode != platform.c.SWEEP_BACKDROP_OFF;
@@ -396,14 +432,17 @@ pub const TabBarState = struct {
         const cy = tab_y + tab_h * 0.5;
         const right = tab_x + tab_w;
         if (active) {
-            const connected = if (connected_pane) |p|
-                (tab_x >= p.x - 0.5 and right <= p.x + p.width + 0.5)
+            const has_left_fillet = if (pane_seam) |s| s.has_left_fillet else false;
+            const has_right_fillet = if (pane_seam) |s| s.has_right_fillet else false;
+            const border_col: u32 = if (pane_seam) |s|
+                s.border_col
+            else if (is_acrylic)
+                (if (cp.is_dark) 0xFFFFFF else 0x000000)
             else
-                false;
-            const has_left_fillet = connected and tab_x > connected_pane.?.x + 1.5;
-            const has_right_fillet = connected and right + fillet_radius <= connected_pane.?.x + connected_pane.?.width + 0.5;
-            const border_col: u32 = if (is_acrylic) (if (cp.is_dark) 0xFFFFFF else 0x000000) else cp.border;
-            const border_a: u8 = if (is_acrylic)
+                cp.border;
+            const border_a: u8 = if (pane_seam) |s|
+                s.border_alpha
+            else if (is_acrylic)
                 (if (window_active) (if (cp.is_dark) 36 else 28) else 18)
             else
                 (if (window_active) 115 else 75);
@@ -462,6 +501,7 @@ pub const TabBarState = struct {
         if (path) |label| {
             if (path_opacity > 0) platform.drawTextUi(tab_x + 11, cy - 9, self.labelWidth(), 18, label, 4, ink, @intFromFloat(label_alpha * path_opacity));
         }
+        if (!self.showCloseButton()) return;
         const cx = right - 13;
         if (close_hover) {
             const inset: f32 = if (close_press) 0.75 else 0.0;

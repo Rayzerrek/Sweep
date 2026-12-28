@@ -21,6 +21,8 @@ pub fn scan(arena: Allocator, io: std.Io, root: std.Io.Dir, query: []const u8, c
     var collector = Collector{ .arena = path_arena.allocator(), .io = io, .cancelled = cancelled, .files = &files };
     try collector.walk(root, 0, 0);
 
+    if (files.items.len == 0) return .{ .limited = collector.limited };
+
     var state = ParallelState{
         .io = io,
         .root = root,
@@ -51,7 +53,19 @@ pub fn scan(arena: Allocator, io: std.Io, root: std.Io.Dir, query: []const u8, c
 
     if (state.err) |e| return e;
     if (cancelled.load(.acquire)) return error.Cancelled;
-    return .{ .matches = state.matches, .limited = state.limited };
+    if (state.ranked.items.len > 1) {
+        std.mem.sort(RankedMatch, state.ranked.items, {}, struct {
+            fn lt(_: void, a: RankedMatch, b: RankedMatch) bool {
+                if (a.file_idx != b.file_idx) return a.file_idx < b.file_idx;
+                if (a.match.line != b.match.line) return a.match.line < b.match.line;
+                return a.match.column < b.match.column;
+            }
+        }.lt);
+    }
+    var out_matches: std.ArrayList(Match) = .empty;
+    try out_matches.ensureTotalCapacity(arena, state.ranked.items.len);
+    for (state.ranked.items) |rm| out_matches.appendAssumeCapacity(rm.match);
+    return .{ .matches = out_matches, .limited = state.limited };
 }
 
 const Collector = struct {
@@ -99,6 +113,9 @@ const Collector = struct {
     }
 };
 
+const RankedMatch = struct { file_idx: usize, match: Match };
+const LocalMatch = struct { line: usize, column: usize, preview: []const u8 };
+
 const ParallelState = struct {
     io: std.Io,
     root: std.Io.Dir,
@@ -110,29 +127,30 @@ const ParallelState = struct {
     stop: std.atomic.Value(bool) = .init(false),
     read_budget: std.atomic.Value(usize) = .init(max_total_bytes),
     mutex: std.Io.Mutex = .init,
-    matches: std.ArrayList(Match) = .empty,
+    ranked: std.ArrayList(RankedMatch) = .empty,
     limited: bool = false,
     err: ?anyerror = null,
 
     fn worker(self: *ParallelState) void {
-        const buffer = std.heap.page_allocator.alloc(u8, max_file_bytes + 1) catch |e| {
+        var buffer = std.heap.page_allocator.alloc(u8, 64 * 1024) catch |e| {
             self.recordError(e);
             return;
         };
         defer std.heap.page_allocator.free(buffer);
 
-        var local_matches: std.ArrayList(Match) = .empty;
+        var local_matches: std.ArrayList(LocalMatch) = .empty;
         defer local_matches.deinit(std.heap.page_allocator);
 
         while (true) {
             if (self.cancelled.load(.acquire) or self.stop.load(.acquire)) return;
             const idx = self.next_index.fetchAdd(1, .monotonic);
             if (idx >= self.files.len) return;
-            self.scanFile(self.files[idx], buffer, &local_matches);
-            if (local_matches.items.len > 0) {
-                self.flushMatches(local_matches.items);
-                local_matches.clearRetainingCapacity();
+            const rel_path = self.files[idx];
+            self.scanFile(rel_path, &buffer, &local_matches);
+            if (local_matches.items.len > 0 and !self.cancelled.load(.acquire) and !self.stop.load(.acquire)) {
+                self.flushMatches(idx, rel_path, local_matches.items);
             }
+            local_matches.clearRetainingCapacity();
         }
     }
 
@@ -143,50 +161,45 @@ const ParallelState = struct {
         self.stop.store(true, .release);
     }
 
-    fn flushMatches(self: *ParallelState, batch: []const Match) void {
+    fn flushMatches(self: *ParallelState, file_idx: usize, rel_path: []const u8, batch: []const LocalMatch) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.matches.items.len >= max_results) {
+        if (self.err != null or self.cancelled.load(.acquire)) return;
+        if (self.ranked.items.len >= max_results) {
             self.limited = true;
             self.stop.store(true, .release);
             return;
         }
-        var cached_path: ?[]const u8 = null;
-        var cached_src: []const u8 = "";
+        const path_owned = self.result_arena.dupe(u8, rel_path) catch |e| {
+            if (self.err == null) self.err = e;
+            self.stop.store(true, .release);
+            return;
+        };
         for (batch) |m| {
-            if (self.matches.items.len >= max_results) {
+            if (self.ranked.items.len >= max_results) {
                 self.limited = true;
                 self.stop.store(true, .release);
                 return;
             }
-            const path_owned = if (cached_path != null and cached_src.ptr == m.path.ptr and cached_src.len == m.path.len)
-                cached_path.?
-            else blk: {
-                const dup = self.result_arena.dupe(u8, m.path) catch |e| {
-                    if (self.err == null) self.err = e;
-                    self.stop.store(true, .release);
-                    return;
-                };
-                cached_path = dup;
-                cached_src = m.path;
-                break :blk dup;
-            };
             const preview_owned = self.result_arena.dupe(u8, m.preview) catch |e| {
                 if (self.err == null) self.err = e;
                 self.stop.store(true, .release);
                 return;
             };
-            self.matches.append(self.result_arena, .{
-                .path = path_owned,
-                .line = m.line,
-                .column = m.column,
-                .preview = preview_owned,
+            self.ranked.append(self.result_arena, .{
+                .file_idx = file_idx,
+                .match = .{
+                    .path = path_owned,
+                    .line = m.line,
+                    .column = m.column,
+                    .preview = preview_owned,
+                },
             }) catch |e| {
                 if (self.err == null) self.err = e;
                 self.stop.store(true, .release);
                 return;
             };
-            if (self.matches.items.len == max_results) {
+            if (self.ranked.items.len == max_results) {
                 self.limited = true;
                 self.stop.store(true, .release);
                 return;
@@ -194,7 +207,7 @@ const ParallelState = struct {
         }
     }
 
-    fn scanFile(self: *ParallelState, rel_path: []const u8, buffer: []u8, out: *std.ArrayList(Match)) void {
+    fn scanFile(self: *ParallelState, rel_path: []const u8, buffer: *[]u8, out: *std.ArrayList(LocalMatch)) void {
         const file = self.root.openFile(self.io, rel_path, .{ .follow_symlinks = false }) catch return;
         defer file.close(self.io);
         const info = file.stat(self.io) catch return;
@@ -218,9 +231,19 @@ const ParallelState = struct {
             } else break;
         }
 
-        const n = file.readPositionalAll(self.io, buffer[0 .. size + 1], 0) catch return;
+        if (need > buffer.len) {
+            const next_cap = @min(max_file_bytes + 1, @max(need, buffer.len * 2));
+            const next_buf = std.heap.page_allocator.alloc(u8, next_cap) catch |e| {
+                self.recordError(e);
+                return;
+            };
+            std.heap.page_allocator.free(buffer.*);
+            buffer.* = next_buf;
+        }
+
+        const n = file.readPositionalAll(self.io, buffer.*[0..need], 0) catch return;
         if (n != size) return;
-        const bytes = buffer[0..n];
+        const bytes = buffer.*[0..n];
         const first_hit = std.mem.find(u8, bytes, self.query) orelse return;
         if (std.mem.findScalar(u8, bytes, 0) != null or !std.unicode.utf8ValidateSlice(bytes)) return;
         var hit = first_hit;
@@ -238,7 +261,6 @@ const ParallelState = struct {
                 var end = @min(start + 180, line.len);
                 while (end < line.len and (line[end] & 0xc0) == 0x80) end -= 1;
                 out.append(std.heap.page_allocator, .{
-                    .path = rel_path,
                     .line = line_no,
                     .column = column,
                     .preview = line[start..end],

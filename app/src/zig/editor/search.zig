@@ -73,79 +73,90 @@ pub const SearchState = struct {
         if (needle.len == 0 or needle.len > table.totalBytes()) return;
 
         if (table.singleSlice()) |haystack| {
-            try self.collectInSlice(gpa, haystack, 0, needle, table);
+            try self.collectInSlice(gpa, haystack, needle);
             return;
         }
 
-        // Stream piece slices with a small boundary overlap buffer so edited files
-        // never materialize a full contiguous copy during search.
+        // Stream piece slices with a rolling tail buffer so edited files stay O(N)
+        // with zero per-boundary copyRange lookups.
         const max_overlap = needle.len - 1;
         var join_stack: [512]u8 = undefined;
         const join_heap = if (2 * max_overlap > join_stack.len) try gpa.alloc(u8, 2 * max_overlap) else null;
         defer if (join_heap) |buf| gpa.free(buf);
         const join_buf = join_heap orelse join_stack[0 .. 2 * max_overlap];
 
-        const pieces = table.pieces.items;
-        var next_match_start: usize = 0;
+        var tail_stack: [256]u8 = undefined;
+        const tail_heap = if (max_overlap > tail_stack.len) try gpa.alloc(u8, max_overlap) else null;
+        defer if (tail_heap) |buf| gpa.free(buf);
+        const tail_buf = tail_heap orelse tail_stack[0..max_overlap];
+        var tail_len: usize = 0;
 
-        for (pieces, 0..) |piece, pi| {
+        var next_match_start: usize = 0;
+        for (table.pieces.items) |piece| {
             const slice = table.pieceSlice(piece);
+            if (slice.len == 0) continue;
+
+            if (tail_len > 0) {
+                const tail_doc_start = piece.doc_offset - tail_len;
+                const right_len = @min(slice.len, max_overlap);
+                const win_len = tail_len + right_len;
+                @memcpy(join_buf[0..tail_len], tail_buf[0..tail_len]);
+                @memcpy(join_buf[tail_len..win_len], slice[0..right_len]);
+                const window = join_buf[0..win_len];
+                var pos = next_match_start -| tail_doc_start;
+                while (pos + needle.len <= window.len) {
+                    const rel = findInSlice(window, pos, needle, self.options.case_sensitive) orelse break;
+                    const doc_start = tail_doc_start + rel;
+                    if (doc_start >= piece.doc_offset) break;
+                    if (wordOkTable(table, doc_start, needle.len, self.options.whole_word)) {
+                        try self.matches.append(gpa, .{ .start = doc_start, .end = doc_start + needle.len });
+                        pos = rel + needle.len;
+                        next_match_start = doc_start + needle.len;
+                    } else {
+                        pos = rel + 1;
+                        next_match_start = doc_start + 1;
+                    }
+                }
+                if (slice.len < max_overlap) {
+                    // Carry the unconsumed tail + short piece forward for multi-piece needles.
+                    const keep_from = @max(next_match_start -| tail_doc_start, win_len -| max_overlap);
+                    const next_tail_len = win_len - keep_from;
+                    @memcpy(tail_buf[0..next_tail_len], window[keep_from..win_len]);
+                    tail_len = next_tail_len;
+                    continue;
+                }
+                tail_len = 0;
+            }
+
             if (slice.len >= needle.len) {
-                const local_from = if (next_match_start > piece.doc_offset) next_match_start - piece.doc_offset else 0;
-                if (local_from + needle.len <= slice.len) {
-                    var pos = local_from;
-                    while (findInSlice(slice, pos, needle, self.options.case_sensitive)) |rel| {
-                        const doc_start = piece.doc_offset + rel;
-                        if (wordOkTable(table, doc_start, needle.len, self.options.whole_word)) {
-                            try self.matches.append(gpa, .{ .start = doc_start, .end = doc_start + needle.len });
-                            pos = rel + needle.len;
-                            next_match_start = doc_start + needle.len;
-                        } else {
-                            pos = rel + 1;
-                            next_match_start = doc_start + 1;
-                        }
+                var pos = next_match_start -| piece.doc_offset;
+                while (findInSlice(slice, pos, needle, self.options.case_sensitive)) |rel| {
+                    const doc_start = piece.doc_offset + rel;
+                    if (wordOkTable(table, doc_start, needle.len, self.options.whole_word)) {
+                        try self.matches.append(gpa, .{ .start = doc_start, .end = doc_start + needle.len });
+                        pos = rel + needle.len;
+                        next_match_start = doc_start + needle.len;
+                    } else {
+                        pos = rel + 1;
+                        next_match_start = doc_start + 1;
                     }
                 }
             }
 
-            // Check matches straddling the boundary after `piece`.
-            if (needle.len > 1 and pi + 1 < pieces.len) {
-                const boundary = piece.doc_offset + piece.len;
-                const min_start = @max(next_match_start, boundary -| max_overlap);
-                if (min_start < boundary) {
-                    const left_len = boundary - min_start;
-                    const right_len = @min(max_overlap, table.totalBytes() - boundary);
-                    const total_len = left_len + right_len;
-                    if (total_len >= needle.len) {
-                        _ = table.copyRange(min_start, min_start + total_len, join_buf[0..total_len]);
-                        const window = join_buf[0..total_len];
-                        var pos: usize = 0;
-                        while (pos + needle.len <= window.len and min_start + pos < boundary) {
-                            const rel = findInSlice(window, pos, needle, self.options.case_sensitive) orelse break;
-                            const doc_start = min_start + rel;
-                            if (doc_start >= boundary) break;
-                            if (wordOkTable(table, doc_start, needle.len, self.options.whole_word)) {
-                                try self.matches.append(gpa, .{ .start = doc_start, .end = doc_start + needle.len });
-                                pos = rel + needle.len;
-                                next_match_start = doc_start + needle.len;
-                            } else {
-                                pos = rel + 1;
-                                next_match_start = doc_start + 1;
-                            }
-                        }
-                    }
-                }
+            if (max_overlap > 0) {
+                const keep_from = @max(next_match_start -| piece.doc_offset, slice.len -| max_overlap);
+                tail_len = slice.len - keep_from;
+                if (tail_len > 0) @memcpy(tail_buf[0..tail_len], slice[keep_from..]);
             }
         }
     }
 
-    fn collectInSlice(self: *SearchState, gpa: std.mem.Allocator, haystack: []const u8, base_offset: usize, needle: []const u8, table: *const PieceTable) !void {
-        _ = table;
+    fn collectInSlice(self: *SearchState, gpa: std.mem.Allocator, haystack: []const u8, needle: []const u8) !void {
         var pos: usize = 0;
         while (pos + needle.len <= haystack.len) {
             const found = findInSlice(haystack, pos, needle, self.options.case_sensitive) orelse break;
             if (wordOk(haystack, found, needle.len, self.options.whole_word)) {
-                try self.matches.append(gpa, .{ .start = base_offset + found, .end = base_offset + found + needle.len });
+                try self.matches.append(gpa, .{ .start = found, .end = found + needle.len });
                 pos = found + needle.len;
             } else {
                 pos = found + 1;
@@ -207,34 +218,18 @@ pub const SearchState = struct {
 
 fn findFirstByteCI(haystack: []const u8, pos: usize, limit: usize, first_lo: u8, first_hi: u8) ?usize {
     if (first_lo == first_hi) {
-        const idx = std.mem.indexOfScalarPos(u8, haystack[0..limit], pos, first_lo) orelse return null;
-        return idx;
+        return std.mem.indexOfScalarPos(u8, haystack[0..limit], pos, first_lo);
     }
-    const is_alpha_pair = (first_hi | 0x20) == first_lo and first_lo >= 'a' and first_lo <= 'z';
     var i = pos;
-    if (is_alpha_pair) {
-        const Vec = @Vector(16, u8);
-        const mask: Vec = @splat(0x20);
-        const target: Vec = @splat(first_lo);
-        while (i + 16 <= limit) : (i += 16) {
-            const chunk: Vec = haystack[i..][0..16].*;
-            const eq = (chunk | mask) == target;
-            if (@reduce(.Or, eq)) {
-                const bits: u16 = @bitCast(eq);
-                return i + @ctz(bits);
-            }
-        }
-    } else {
-        const Vec = @Vector(16, u8);
-        const lo_v: Vec = @splat(first_lo);
-        const hi_v: Vec = @splat(first_hi);
-        while (i + 16 <= limit) : (i += 16) {
-            const chunk: Vec = haystack[i..][0..16].*;
-            const eq = (chunk == lo_v) | (chunk == hi_v);
-            if (@reduce(.Or, eq)) {
-                const bits: u16 = @bitCast(eq);
-                return i + @ctz(bits);
-            }
+    const Vec = @Vector(16, u8);
+    const mask: Vec = @splat(0x20);
+    const target: Vec = @splat(first_lo);
+    while (i + 16 <= limit) : (i += 16) {
+        const chunk: Vec = haystack[i..][0..16].*;
+        const eq = (chunk | mask) == target;
+        if (@reduce(.Or, eq)) {
+            const bits: u16 = @bitCast(eq);
+            return i + @ctz(bits);
         }
     }
     while (i < limit) : (i += 1) {
@@ -263,10 +258,10 @@ fn findInSlice(haystack: []const u8, pos: usize, needle: []const u8, case_sensit
 
 /// Piece-streaming literal search over `[from, end_limit)` without copying the document.
 pub fn findNextLiteral(table: *const PieceTable, from: usize, end_limit: usize, needle: []const u8) ?usize {
-    if (needle.len == 0 or from >= end_limit or end_limit - from < needle.len) return null;
+    const limit = @min(end_limit, table.totalBytes());
+    if (needle.len == 0 or from >= limit or limit - from < needle.len) return null;
     if (table.singleSlice()) |slice| {
-        const end = @min(end_limit, slice.len);
-        return std.mem.indexOfPos(u8, slice[0..end], from, needle);
+        return std.mem.indexOfPos(u8, slice[0..limit], from, needle);
     }
 
     const pieces = table.pieces.items;
@@ -279,46 +274,63 @@ pub fn findNextLiteral(table: *const PieceTable, from: usize, end_limit: usize, 
     var pi = if (lo > 0) lo - 1 else 0;
     const max_overlap = needle.len - 1;
     var join_stack: [512]u8 = undefined;
+    var tail_stack: [256]u8 = undefined;
     var heap_join: ?[]u8 = null;
+    var heap_tail: ?[]u8 = null;
     defer if (heap_join) |buf| std.heap.page_allocator.free(buf);
+    defer if (heap_tail) |buf| std.heap.page_allocator.free(buf);
+    var tail_len: usize = 0;
+    const tail_buf = if (max_overlap <= tail_stack.len)
+        tail_stack[0..max_overlap]
+    else blk: {
+        heap_tail = std.heap.page_allocator.alloc(u8, max_overlap) catch return null;
+        break :blk heap_tail.?;
+    };
+    const join_buf = if (2 * max_overlap <= join_stack.len)
+        join_stack[0 .. 2 * max_overlap]
+    else blk: {
+        heap_join = std.heap.page_allocator.alloc(u8, 2 * max_overlap) catch return null;
+        break :blk heap_join.?;
+    };
 
     while (pi < pieces.len) : (pi += 1) {
         const piece = pieces[pi];
-        if (piece.doc_offset >= end_limit) break;
-        const p_end = @min(piece.doc_offset + piece.len, end_limit);
-        const start_in = if (from > piece.doc_offset) from - piece.doc_offset else 0;
+        if (piece.doc_offset >= limit) break;
+        const p_end = @min(piece.doc_offset + piece.len, limit);
+        const start_in = from -| piece.doc_offset;
         const end_in = p_end - piece.doc_offset;
-        if (end_in > start_in) {
-            const slice = table.pieceSlice(piece)[0..end_in];
-            if (slice.len >= start_in + needle.len) {
-                if (std.mem.indexOfPos(u8, slice, start_in, needle)) |rel| {
-                    return piece.doc_offset + rel;
-                }
+        if (end_in <= start_in) continue;
+        const slice = table.pieceSlice(piece)[start_in..end_in];
+        const slice_doc_start = piece.doc_offset + start_in;
+
+        if (tail_len > 0) {
+            const right_len = @min(slice.len, max_overlap);
+            const win_len = tail_len + right_len;
+            @memcpy(join_buf[0..tail_len], tail_buf[0..tail_len]);
+            @memcpy(join_buf[tail_len..win_len], slice[0..right_len]);
+            if (std.mem.indexOf(u8, join_buf[0..win_len], needle)) |rel| {
+                const hit = slice_doc_start - tail_len + rel;
+                if (hit + needle.len <= limit) return hit;
+            }
+            if (slice.len < max_overlap) {
+                const keep_from = win_len -| max_overlap;
+                const next_len = win_len - keep_from;
+                @memcpy(tail_buf[0..next_len], join_buf[keep_from..win_len]);
+                tail_len = next_len;
+                continue;
+            }
+            tail_len = 0;
+        }
+
+        if (slice.len >= needle.len) {
+            if (std.mem.indexOf(u8, slice, needle)) |rel| {
+                return slice_doc_start + rel;
             }
         }
-        // Check boundary crossing into the next piece.
-        if (needle.len > 1 and pi + 1 < pieces.len and p_end < end_limit) {
-            const min_start = @max(from, p_end -| max_overlap);
-            if (min_start < p_end) {
-                const max_end = @min(end_limit, p_end + max_overlap);
-                const total_len = max_end - min_start;
-                if (total_len >= needle.len) {
-                    const buf = if (total_len <= join_stack.len)
-                        join_stack[0..total_len]
-                    else blk: {
-                        if (heap_join == null or heap_join.?.len < total_len) {
-                            if (heap_join) |old| std.heap.page_allocator.free(old);
-                            heap_join = std.heap.page_allocator.alloc(u8, total_len) catch return null;
-                        }
-                        break :blk heap_join.?[0..total_len];
-                    };
-                    _ = table.copyRange(min_start, max_end, buf);
-                    if (std.mem.indexOf(u8, buf, needle)) |rel| {
-                        const hit = min_start + rel;
-                        if (hit < p_end and hit + needle.len <= end_limit) return hit;
-                    }
-                }
-            }
+        if (max_overlap > 0) {
+            const keep_from = slice.len -| max_overlap;
+            tail_len = slice.len - keep_from;
+            if (tail_len > 0) @memcpy(tail_buf[0..tail_len], slice[keep_from..]);
         }
     }
     return null;

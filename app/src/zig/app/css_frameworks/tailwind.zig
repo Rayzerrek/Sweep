@@ -445,6 +445,7 @@ pub fn collect(token: []const u8, collector: anytype) void {
 
     // 3. Parametric spacing/sizing utilities: only expand prefixes relevant to `base_query`
     // to keep typing latency sub-millisecond.
+    const matchesSubseqCI = @TypeOf(collector.*).matchesSubseqCI;
     var css_buf: [128]u8 = undefined;
     for (spacing_prefixes) |sp| {
         if (!prefixRelevant(base_query, sp.prefix)) continue;
@@ -453,7 +454,7 @@ pub fn collect(token: []const u8, collector: anytype) void {
             // When user hasn't typed `-` yet, only show the most common stops.
             if (dash_pos == null and !isPopularSpacing(step.key)) continue;
             const lbl = joinVariant2(&label_buf, variant_prefix, sp.prefix, step.key) orelse continue;
-            if (!matchesSubseqCI(token, lbl)) continue;
+            if (!matchesSubseqCI(base_query, lbl[variant_prefix.len..])) continue;
             const css = std.fmt.bufPrint(&css_buf, "{s}: {s};", .{ sp.prop, step.val }) catch continue;
             collector.offer("Tailwind", lbl, css, 12);
         }
@@ -469,7 +470,7 @@ pub fn collect(token: []const u8, collector: anytype) void {
 
         for (special_colors) |sc| {
             const lbl = joinVariant2(&label_buf, variant_prefix, cp.prefix, sc.name) orelse continue;
-            if (!matchesSubseqCI(token, lbl)) continue;
+            if (!matchesSubseqCI(base_query, lbl[variant_prefix.len..])) continue;
             const css = std.fmt.bufPrint(&css_buf, "{s}: {s};", .{ cp.prop, sc.val }) catch continue;
             collector.offer("Tailwind", lbl, css, 12);
         }
@@ -481,7 +482,7 @@ pub fn collect(token: []const u8, collector: anytype) void {
                 if (!std.ascii.eqlIgnoreCase(after_prefix[0..cd], pal.name)) continue;
                 for (shades) |sh| {
                     const lbl = joinVariant3(&label_buf, variant_prefix, cp.prefix, pal.name, "-", sh) orelse continue;
-                    if (!matchesSubseqCI(token, lbl)) continue;
+                    if (!matchesSubseqCI(base_query, lbl[variant_prefix.len..])) continue;
                     const hex = shadeHexHint(pal, sh);
                     const css = if (hex.len > 0)
                         std.fmt.bufPrint(&css_buf, "{s}: {s};", .{ cp.prop, hex }) catch continue
@@ -497,7 +498,7 @@ pub fn collect(token: []const u8, collector: anytype) void {
                     &.{ "500", "600" };
                 for (show_shades) |sh| {
                     const lbl = joinVariant3(&label_buf, variant_prefix, cp.prefix, pal.name, "-", sh) orelse continue;
-                    if (!matchesSubseqCI(token, lbl)) continue;
+                    if (!matchesSubseqCI(base_query, lbl[variant_prefix.len..])) continue;
                     const hex = shadeHexHint(pal, sh);
                     const css = if (hex.len > 0)
                         std.fmt.bufPrint(&css_buf, "{s}: {s};", .{ cp.prop, hex }) catch continue
@@ -508,19 +509,6 @@ pub fn collect(token: []const u8, collector: anytype) void {
             }
         }
     }
-}
-
-fn matchesSubseqCI(query: []const u8, candidate: []const u8) bool {
-    if (query.len == 0) return true;
-    if (query.len > candidate.len) return false;
-    var qi: usize = 0;
-    for (candidate) |c| {
-        if (std.ascii.toLower(c) == std.ascii.toLower(query[qi])) {
-            qi += 1;
-            if (qi == query.len) return true;
-        }
-    }
-    return false;
 }
 
 fn shadeHexHint(pal: Palette, sh: []const u8) []const u8 {

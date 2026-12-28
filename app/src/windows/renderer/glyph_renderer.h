@@ -117,6 +117,7 @@ private:
     UINT pendingQuads = 0;
     float scale = 1.0f;
     D3D12_RECT textClip = {};
+    bool asciiCacheDirty = false;
     bool passOpen = false;
     ID3D12Resource* passBuffer = nullptr;
 
@@ -126,5 +127,6 @@ private:
     HRESULT allocateUpload(UINT bytes, UINT alignment, UINT& page, UINT& offset);
     HRESULT appendQuad(const Quad& quad);
     void flushQuads();
+    HRESULT uploadAtlasRegion(const BYTE* src, UINT stride, UINT dstX, UINT dstY, UINT w, UINT h);
     HRESULT uploadGlyph(const Glyph& glyph);
 };

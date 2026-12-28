@@ -937,8 +937,9 @@ pub const TerminalSession = struct {
                 .invisible = false,
             };
             const StyleCacheEntry = struct { valid: bool = false, id: u16 = 0, style: ResolvedCellStyle = undefined };
-            var style_cache: [64]StyleCacheEntry = @splat(.{});
-            var cached_bg_valid = false;
+            var style_cache: [64]StyleCacheEntry = undefined;
+            if (row_styled) @memset(&style_cache, .{});
+            var cached_bg_raw: ?c.GhosttyCell = null;
             var cached_bg_style = default_style;
             const dst_row = self.cells.items[row_idx * cols .. (row_idx + 1) * cols];
 
@@ -962,7 +963,6 @@ pub const TerminalSession = struct {
                 var style = default_style;
                 const is_bg_tag = tag == c.GHOSTTY_CELL_CONTENT_BG_COLOR_RGB or tag == c.GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE;
                 if (row_styled and !is_bg_tag and style_id != 0) {
-                    cached_bg_valid = false;
                     const slot = &style_cache[style_id & 63];
                     if (slot.valid and slot.id == style_id) {
                         style = slot.style;
@@ -971,15 +971,13 @@ pub const TerminalSession = struct {
                         slot.* = .{ .valid = true, .id = style_id, .style = resolved };
                     }
                 } else if (is_bg_tag) {
-                    if (col_idx > 0 and raw == raw_cells.ptr[col_idx - 1] and cached_bg_valid) {
+                    if (cached_bg_raw == raw) {
                         style = cached_bg_style;
-                    } else if (self.resolveCellStyle(col_idx, fg, bg)) |resolved| {
-                        style = resolved;
-                        cached_bg_valid = true;
-                        cached_bg_style = resolved;
+                    } else {
+                        style = self.resolveCellStyle(col_idx, fg, bg) orelse default_style;
+                        cached_bg_raw = raw;
+                        cached_bg_style = style;
                     }
-                } else {
-                    cached_bg_valid = false;
                 }
 
                 var inline_buf: [4]u8 = .{ 0, 0, 0, 0 };

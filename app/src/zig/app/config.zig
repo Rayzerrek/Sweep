@@ -181,10 +181,12 @@ fn readShellProfile(state: *State) !custom_shell.Profile {
 
 fn readEditor(state: *State, editor: *Settings, tab_size_set: *bool) !void {
     if (lua.lua_type(state, -1) != lua.LUA_TTABLE) return error.InvalidConfigValue;
+    var backdrop_set = false;
     var fields = FieldIterator.init(state);
     while (fields.next()) |key| {
         if (std.mem.eql(u8, key, "transparent_background")) {
-            editor.backdrop = if (try readBool(state)) .mica_alt else .off;
+            const enabled = try readBool(state);
+            if (!backdrop_set) editor.backdrop = if (enabled) .mica_alt else .off;
             continue;
         }
         switch (std.meta.stringToEnum(std.meta.FieldEnum(Settings), key) orelse continue) {
@@ -197,6 +199,7 @@ fn readEditor(state: *State, editor: *Settings, tab_size_set: *bool) !void {
                 if (lua.lua_type(state, -1) != lua.LUA_TSTRING) return error.InvalidConfigValue;
                 editor.backdrop = settings_mod.Backdrop.parse(readString(state, -1)) orelse
                     return error.InvalidConfigValue;
+                backdrop_set = true;
             },
             .font_family => {
                 if (lua.lua_type(state, -1) != lua.LUA_TSTRING) return error.InvalidConfigValue;

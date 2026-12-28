@@ -163,6 +163,35 @@ fn emitLitAndSpan(
     lit_start.* = i.*;
 }
 
+/// Lazy upper bound for `}` inside a string literal so unmatched `{` scans stay linear.
+const CloseBraceHint = struct {
+    checked: bool = false,
+    last: ?usize = null,
+
+    fn mayClose(self: *CloseBraceHint, line: []const u8, open_idx: usize, search_end: ?usize) bool {
+        if (!self.checked) {
+            self.checked = true;
+            const hay = if (search_end) |end| line[0..@min(end, line.len)] else line;
+            self.last = std.mem.lastIndexOfScalar(u8, hay, '}');
+        }
+        return self.last != null and self.last.? > open_idx;
+    }
+};
+
+fn findPlainStringEnd(line: []const u8, start_pos: usize, quote: u8, raw: bool) usize {
+    var j = start_pos;
+    while (j < line.len) {
+        const ch = line[j];
+        if (!raw and ch == '\\') {
+            j += if (j + 1 < line.len) 2 else 1;
+            continue;
+        }
+        if (ch == quote) return j;
+        j += 1;
+    }
+    return line.len;
+}
+
 pub fn scanRustRawString(
     gpa: std.mem.Allocator,
     line: []const u8,
@@ -181,8 +210,18 @@ pub fn scanRustRawString(
         i += open_len;
     }
     var lit_start = i;
-    var last_close_brace: ?usize = null;
-    var checked_close_brace = false;
+    var brace_hint: CloseBraceHint = .{};
+    const rust_end = if (out_tokens != null) blk: {
+        var j = i;
+        while (j < line.len) : (j += 1) {
+            if (line[j] == '"') {
+                var k: usize = 0;
+                while (k < hashes and j + 1 + k < line.len and line[j + 1 + k] == '#') : (k += 1) {}
+                if (k == hashes) break :blk j;
+            }
+        }
+        break :blk line.len;
+    } else null;
     while (i < line.len) {
         if (line[i] == '"') {
             var k: usize = 0;
@@ -198,17 +237,11 @@ pub fn scanRustRawString(
                 try emitLitAndSpan(gpa, out_tokens, base_offset, &lit_start, &i, 2, .constant);
                 continue;
             }
-            if (line[i] == '{') {
-                if (!checked_close_brace) {
-                    checked_close_brace = true;
-                    last_close_brace = std.mem.lastIndexOfScalar(u8, line, '}');
-                }
-                if (last_close_brace != null and last_close_brace.? > i) {
-                    if (try format_spec.checkAndEmitBracePlaceholder(gpa, .rust, line, i, lit_start, base_offset, out_tokens)) |next_i| {
-                        i = next_i;
-                        lit_start = i;
-                        continue;
-                    }
+            if (line[i] == '{' and brace_hint.mayClose(line, i, rust_end)) {
+                if (try format_spec.checkAndEmitBracePlaceholder(gpa, .rust, line, i, lit_start, base_offset, out_tokens)) |next_i| {
+                    i = next_i;
+                    lit_start = i;
+                    continue;
                 }
             }
         }
@@ -281,8 +314,8 @@ pub fn scanStringContent(
 ) error{OutOfMemory}!StringScanResult {
     var i = start_pos;
     var lit_start = i;
-    var last_close_brace: ?usize = null;
-    var checked_close_brace = false;
+    var brace_hint: CloseBraceHint = .{};
+    var plain_end: ?usize = null;
 
     while (i < line.len) {
         const c = line[i];
@@ -308,11 +341,7 @@ pub fn scanStringContent(
         // Backslash escapes (unless raw string)
         if (!cfg.raw and c == '\\') {
             if (lang == .java and i + 1 < line.len and line[i + 1] == '{') {
-                if (!checked_close_brace) {
-                    checked_close_brace = true;
-                    last_close_brace = std.mem.lastIndexOfScalar(u8, line, '}');
-                }
-                if (last_close_brace != null and last_close_brace.? > i + 1) {
+                if (brace_hint.mayClose(line, i + 1, null)) {
                     const scan = format_spec.findBalancedBraceExpr(line, i + 2, .java);
                     if (scan.closed) {
                         try emitToken(gpa, out_tokens, base_offset + lit_start, i - lit_start, .string);
@@ -349,19 +378,13 @@ pub fn scanStringContent(
                 try emitLitAndSpan(gpa, out_tokens, base_offset, &lit_start, &i, 2, .constant);
                 continue;
             }
-            if (c == '{') {
-                if (!checked_close_brace) {
-                    checked_close_brace = true;
-                    last_close_brace = std.mem.lastIndexOfScalar(u8, line, '}');
-                }
-                if (last_close_brace != null and last_close_brace.? > i) {
-                    if (format_spec.findInterpolatedCloseBrace(lang, line, i + 1, cfg.quote, cfg.triple)) |close_idx| {
-                        try emitToken(gpa, out_tokens, base_offset + lit_start, i - lit_start, .string);
-                        try format_spec.emitInterpolatedBraceField(gpa, lang, line, i, close_idx, base_offset, out_tokens, depth);
-                        i = close_idx + 1;
-                        lit_start = i;
-                        continue;
-                    }
+            if (c == '{' and brace_hint.mayClose(line, i, null)) {
+                if (format_spec.findInterpolatedCloseBrace(lang, line, i + 1, cfg.quote, cfg.triple)) |close_idx| {
+                    try emitToken(gpa, out_tokens, base_offset + lit_start, i - lit_start, .string);
+                    try format_spec.emitInterpolatedBraceField(gpa, lang, line, i, close_idx, base_offset, out_tokens, depth);
+                    i = close_idx + 1;
+                    lit_start = i;
+                    continue;
                 }
             }
         }
@@ -375,11 +398,10 @@ pub fn scanStringContent(
                     continue;
                 }
                 if (c == '{') {
-                    if (!checked_close_brace) {
-                        checked_close_brace = true;
-                        last_close_brace = std.mem.lastIndexOfScalar(u8, line, '}');
+                    if (!cfg.triple and !cfg.multiline_line_only and plain_end == null) {
+                        plain_end = findPlainStringEnd(line, start_pos, cfg.quote, cfg.raw);
                     }
-                    if (last_close_brace != null and last_close_brace.? > i) {
+                    if (brace_hint.mayClose(line, i, plain_end)) {
                         if (try format_spec.checkAndEmitBracePlaceholder(gpa, lang, line, i, lit_start, base_offset, out_tokens)) |next_i| {
                             i = next_i;
                             lit_start = i;

@@ -10,7 +10,8 @@ public:
     void shutdown();
 
     HRESULT setCodeFonts(const wchar_t* family, float editorSize, float terminalSize,
-                         float& outEdW, float& outEdH, float& outTermW, float& outTermH);
+                         float& outEdW, float& outEdH, float& outTermW, float& outTermH,
+                         bool* outChanged = nullptr);
 
     IDWriteFactory* dwriteFactory() const { return dwrite.Get(); }
     ID2D1Factory* d2dFactory() const { return d2d.Get(); }
@@ -33,13 +34,13 @@ public:
     float measureUiWidth(uint32_t styleFlags, const uint8_t* utf8, size_t len);
 
 private:
-    static constexpr size_t widthCacheSlots = 2048;
+    static constexpr size_t widthCacheSlots = 512;
     struct WidthCacheEntry {
         uint64_t hash = 0;
         size_t len = 0;
         uint32_t styleFlags = 0;
         float width = 0.0f;
-        uint8_t inlineKey[160] = {};
+        uint8_t inlineKey[128] = {};
         bool occupied = false;
     };
 
@@ -65,7 +66,9 @@ private:
     float codeEdSize = 0.0f;
     float codeTermSize = 0.0f;
     float codeEdW = 0.0f;
+    float codeEdH = 0.0f;
     float codeTermW = 0.0f;
+    float codeTermH = 0.0f;
 
     HRESULT buildMonoSet(const wchar_t* family, float size, SweepComPtr<IDWriteTextFormat> (&out)[4], float& cellW, float& cellH);
     HRESULT buildUiFonts();

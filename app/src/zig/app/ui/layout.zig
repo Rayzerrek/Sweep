@@ -219,8 +219,7 @@ fn wrapColumns(app: *const App, doc: *const Document, viewport_w: f32) ?u16 {
     return if (app.sidebar_anim_active and fit > 8) fit - fit % 8 else fit;
 }
 
-/// Horizontal content extent. Wrapped rows can still overflow the pane when
-/// `wordWrapColumn` wraps at a print width wider than the viewport.
+/// Horizontal content extent; wrapped rows fit within the viewport unless the pane is very narrow.
 fn editorHContentLen(app: *const App, doc: *const Document, rows: wrap.View, viewport_w: f32) f32 {
     const m = app.settings.metrics();
     // Same right margin wrapColumns reserves, so viewport-width wrapping never overflows.
@@ -556,7 +555,7 @@ pub fn ensureCaretVisible(app: *App, doc: *Document, pane: *const PaneSlot) void
     const view_w = @max(vp.width - gutterWidth(app, doc) - m.code_padding_left - 16.0, app.ed_cell_w * 4.0);
     const vis_col = row.indent() + view.columnAt(row, head, app.gpa, &app.line_buf);
     const caret_x = @as(f32, @floatFromInt(vis_col)) * app.ed_cell_w;
-    // Wrapped rows only scroll sideways when the wrap column is wider than the pane.
+    // Wrapped rows only scroll sideways when the minimum wrap width exceeds the pane.
     const max_x = if (view.rows.cache != null) maxScrollX(app, doc, view.rows, vp.width) else std.math.inf(f32);
     if (caret_x < doc.scroll_x) {
         doc.scroll_x = caret_x;
@@ -594,7 +593,7 @@ pub fn dismissPointerTooltip(app: *App) void {
     if (app.tooltip.dismiss()) platform.c.sweep_window_invalidate();
 }
 
-fn resolvePointerTooltip(app: *const App) ?tooltip_mod.Spec {
+fn resolvePointerTooltip(app: *App) ?tooltip_mod.Spec {
     if (app.context_menu.is_open or app.active_dialog != .none or !platform.c.sweep_window_is_active()) return null;
     const m = app.settings.metrics();
 
@@ -655,7 +654,7 @@ fn resolvePointerTooltip(app: *const App) ?tooltip_mod.Spec {
                 const act_y = sidebar.y + (m.titlebar_height - 20.0) * 0.5;
                 return .{
                     .key = (@as(u64, 3) << 40) | @as(u64, @backingInt(kind)),
-                    .anchor = .{ .x = render_sidebar.headerActionX(sidebar.width, @intCast(i)), .y = act_y, .width = 20, .height = 20 },
+                    .anchor = .{ .x = sidebarHeaderActionX(sidebar.width, @intCast(i)), .y = act_y, .width = 20, .height = 20 },
                     .label = label,
                     .prefer_above = false,
                 };
@@ -693,7 +692,7 @@ fn resolvePointerTooltip(app: *const App) ?tooltip_mod.Spec {
     if (app.tab_bar.hovered == .new_tab and app.tab_bar.pressed == .none and app.tab_bar.drag_x == null) {
         return .{
             .key = @as(u64, 5) << 40,
-            .anchor = .{ .x = app.tab_bar.newTabX(), .y = app.tab_bar.height * 0.5 - 13.0, .width = 28.0, .height = 26.0 },
+            .anchor = app.tab_bar.newTabRect(),
             .label = "New Tab",
             .shortcut = "Ctrl+N",
             .prefer_above = false,

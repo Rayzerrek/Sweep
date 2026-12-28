@@ -24,7 +24,8 @@ bool isLigatureCandidate(uint8_t b) {
     switch (b) {
         case '!': case '=': case '<': case '>': case '-': case '+': case '*': case '/':
         case ':': case '.': case '?': case '&': case '|': case '^': case '~': case '%':
-        case '#': case '@': case '\\': case ';':
+        case '#': case '@': case '\\': case ';': case '[': case ']': case '{': case '}':
+        case '(': case ')': case '_': case '$':
             return true;
         default:
             return false;
@@ -33,14 +34,16 @@ bool isLigatureCandidate(uint8_t b) {
 
 bool canUseAsciiFastPath(const uint8_t* utf8, size_t len, bool ligatures) {
     bool prevLig = false;
+    uint8_t prev = 0;
     for (size_t i = 0; i < len; ++i) {
         const uint8_t b = utf8[i];
         if (b < 0x20 || b > 0x7E) return false;
         if (ligatures) {
             const bool curLig = isLigatureCandidate(b);
-            if (prevLig && curLig) return false;
+            if ((prevLig && curLig) || (prev == 'w' && b == 'w')) return false;
             prevLig = curLig;
         }
+        prev = b;
     }
     return true;
 }
@@ -420,27 +423,19 @@ HRESULT GlyphRenderer::drawEllipse(float cx, float cy, float rx, float ry, float
     return appendQuad(q);
 }
 
-HRESULT GlyphRenderer::uploadGlyph(const Glyph& glyph) {
+HRESULT GlyphRenderer::uploadAtlasRegion(const BYTE* src, UINT stride, UINT dstX, UINT dstY, UINT w, UINT h) {
     flushQuads();
-    const UINT pitch = (glyph.width + 255u) & ~255u;
+    const UINT pitch = (w + 255u) & ~255u;
     UINT page = 0, offset = 0;
-    HRESULT hr = allocateUpload(pitch * glyph.height, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, page, offset);
+    const HRESULT hr = allocateUpload(pitch * h, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, page, offset);
     if (FAILED(hr)) return hr;
-
-    WICRect rect = { 0, 0, static_cast<INT>(glyph.width), static_cast<INT>(glyph.height) };
-    SweepComPtr<IWICBitmapLock> lock;
-    hr = rasterBitmap->Lock(&rect, WICBitmapLockRead, &lock);
-    if (FAILED(hr)) return hr;
-    UINT stride = 0, size = 0;
-    BYTE* src = nullptr;
-    hr = lock->GetStride(&stride);
-    if (SUCCEEDED(hr)) hr = lock->GetDataPointer(&size, &src);
-    if (FAILED(hr) || !src) return FAILED(hr) ? hr : E_UNEXPECTED;
 
     uint8_t* dst = frames[frameIndex].pages[page].mapped + offset;
-    for (UINT y = 0; y < glyph.height; ++y) {
-        for (UINT x = 0; x < glyph.width; ++x) {
-            dst[y * pitch + x] = src[y * stride + x * 4 + 3];
+    for (UINT y = 0; y < h; ++y) {
+        const BYTE* srow = src + y * stride;
+        uint8_t* drow = dst + y * pitch;
+        for (UINT x = 0; x < w; ++x) {
+            drow[x] = srow[x * 4 + 3];
         }
     }
 
@@ -450,18 +445,31 @@ HRESULT GlyphRenderer::uploadGlyph(const Glyph& glyph) {
     from.pResource = frames[frameIndex].pages[page].resource.Get();
     from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     from.PlacedFootprint.Offset = offset;
-    from.PlacedFootprint.Footprint = { DXGI_FORMAT_R8_UNORM, glyph.width, glyph.height, 1, pitch };
+    from.PlacedFootprint.Footprint = { DXGI_FORMAT_R8_UNORM, w, h, 1, pitch };
     to.pResource = atlas.Get();
     to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    commands->CopyTextureRegion(&to, glyph.x, glyph.y, 0, &from, nullptr);
+    commands->CopyTextureRegion(&to, dstX, dstY, 0, &from, nullptr);
     auto b2 = makeTransition(atlas.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     commands->ResourceBarrier(1, &b2);
     return S_OK;
 }
 
+HRESULT GlyphRenderer::uploadGlyph(const Glyph& glyph) {
+    WICRect rect = { 0, 0, static_cast<INT>(glyph.width), static_cast<INT>(glyph.height) };
+    SweepComPtr<IWICBitmapLock> lock;
+    HRESULT hr = rasterBitmap->Lock(&rect, WICBitmapLockRead, &lock);
+    if (FAILED(hr)) return hr;
+    UINT stride = 0, size = 0;
+    BYTE* src = nullptr;
+    hr = lock->GetStride(&stride);
+    if (SUCCEEDED(hr)) hr = lock->GetDataPointer(&size, &src);
+    if (FAILED(hr) || !src) return FAILED(hr) ? hr : E_UNEXPECTED;
+    return uploadAtlasRegion(src, stride, glyph.x, glyph.y, glyph.width, glyph.height);
+}
+
 HRESULT GlyphRenderer::drawText(const FontManager& fonts, IDWriteTextFormat* fmt, float x, float y, float maxW, float maxH,
                                 const uint8_t* utf8, size_t len, uint32_t keyTag, bool ligatures, uint32_t rgb, uint8_t alpha) {
-    if (!passOpen || !fmt || !utf8 || len == 0 || maxW <= 0.0f || maxH <= 0.0f) return S_OK;
+    if (!passOpen || !fmt || !utf8 || len == 0 || maxW <= 0.0f || maxH <= 0.0f || !isfinite(x) || !isfinite(y)) return S_OK;
 
     const float top = floorf(y * scale + 0.5f);
     const uint32_t kindBand = keyTag & 0xF00u;
@@ -476,14 +484,25 @@ HRESULT GlyphRenderer::drawText(const FontManager& fonts, IDWriteTextFormat* fmt
             const uint32_t color = packColor(rgb, alpha);
             const float invAtlas = 1.0f / static_cast<float>(atlasSize);
             const float charMaxW = ceilf(cellW) + 8.0f;
+            const float cellPx = cellW * scale;
 
-            for (size_t i = 0; i < len; ++i) {
+            size_t startIdx = 0;
+            const float clipLeft = static_cast<float>(textClip.left) - 8.0f;
+            if (cellPx > 0.0f && x * scale + cellPx < clipLeft) {
+                const float skip = floorf((clipLeft - x * scale) / cellPx);
+                if (skip > 0.0f) {
+                    if (skip >= static_cast<float>(len)) return S_OK;
+                    startIdx = static_cast<size_t>(skip);
+                }
+            }
+
+            for (size_t i = startIdx; i < len; ++i) {
                 const uint8_t ch = utf8[i];
                 if (ch == ' ') continue;
                 const float cx = (x + static_cast<float>(i) * cellW) * scale;
                 const float cLeft = floorf(cx);
                 if (cLeft > static_cast<float>(textClip.right) + 8.0f) break;
-                const UINT cPhase = static_cast<UINT>(fminf(3.0f, floorf((cx - cLeft) * 4.0f)));
+                const UINT cPhase = static_cast<UINT>(fmaxf(0.0f, fminf(3.0f, floorf((cx - cLeft) * 4.0f))));
                 AsciiGlyph& ag = asciiGlyphs[fontIdx][cPhase][ch - 0x20];
                 if (!ag.occupied) {
                     D2D1_RECT_F ink = {};
@@ -497,23 +516,11 @@ HRESULT GlyphRenderer::drawText(const FontManager& fonts, IDWriteTextFormat* fmt
                     if (bw <= 0.0f || bh <= 0.0f || bw > rasterSize || bh > rasterSize) {
                         ag.occupied = true;
                         ag.empty = true;
+                        asciiCacheDirty = true;
                         continue;
                     }
                     const UINT w = static_cast<UINT>(bw);
                     const UINT h = static_cast<UINT>(bh);
-                    UINT nextX = shelfX, nextY = shelfY, nextH = shelfHeight;
-                    if (nextX + w + 2 > atlasSize) {
-                        nextX = 0;
-                        nextY += nextH;
-                        nextH = 0;
-                    }
-                    if (nextY + h + 2 > atlasSize) {
-                        flushQuads();
-                        clearGlyphCache();
-                        nextX = 0;
-                        nextY = 0;
-                        nextH = 0;
-                    }
                     rasterTarget->BeginDraw();
                     rasterTarget->SetTextRenderingParams(linearTextParams.Get());
                     rasterTarget->PushAxisAlignedClip(D2D1::RectF(0.0f, 0.0f, w / scale, h / scale), D2D1_ANTIALIAS_MODE_ALIASED);
@@ -554,57 +561,26 @@ HRESULT GlyphRenderer::drawText(const FontManager& fonts, IDWriteTextFormat* fmt
                         if (minX > maxX || minY > maxY) {
                             ag.occupied = true;
                             ag.empty = true;
+                            asciiCacheDirty = true;
                             continue;
                         }
                         const UINT cropW = maxX - minX + 1;
                         const UINT cropH = maxY - minY + 1;
+                        UINT nextX = shelfX, nextY = shelfY, nextH = shelfHeight;
                         if (shelfX + cropW + 2 > atlasSize) {
                             nextX = 0;
                             nextY = shelfY + shelfHeight;
                             nextH = 0;
-                        } else {
-                            nextX = shelfX;
-                            nextY = shelfY;
-                            nextH = shelfHeight;
                         }
                         if (glyphCount == maxGlyphs || nextY + cropH + 2 > atlasSize) {
-                            lock.Reset();
                             flushQuads();
                             clearGlyphCache();
                             nextX = 0;
                             nextY = 0;
                             nextH = 0;
-                            hr = rasterBitmap->Lock(&lockRect, WICBitmapLockRead, &lock);
-                            if (FAILED(hr)) return hr;
-                            hr = lock->GetStride(&stride);
-                            if (SUCCEEDED(hr)) hr = lock->GetDataPointer(&size, &src);
-                            if (FAILED(hr) || !src) return FAILED(hr) ? hr : E_UNEXPECTED;
                         }
-                        flushQuads();
-                        const UINT pitch = (cropW + 255u) & ~255u;
-                        UINT page = 0, offset = 0;
-                        hr = allocateUpload(pitch * cropH, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, page, offset);
+                        hr = uploadAtlasRegion(src + minY * stride + minX * 4, stride, nextX + 1, nextY + 1, cropW, cropH);
                         if (FAILED(hr)) return hr;
-                        uint8_t* dst = frames[frameIndex].pages[page].mapped + offset;
-                        for (UINT ry = 0; ry < cropH; ++ry) {
-                            const BYTE* srow = src + (minY + ry) * stride + minX * 4;
-                            uint8_t* drow = dst + ry * pitch;
-                            for (UINT rx = 0; rx < cropW; ++rx) {
-                                drow[rx] = srow[rx * 4 + 3];
-                            }
-                        }
-                        auto b1 = makeTransition(atlas.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-                        commands->ResourceBarrier(1, &b1);
-                        D3D12_TEXTURE_COPY_LOCATION from = {}, to = {};
-                        from.pResource = frames[frameIndex].pages[page].resource.Get();
-                        from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-                        from.PlacedFootprint.Offset = offset;
-                        from.PlacedFootprint.Footprint = { DXGI_FORMAT_R8_UNORM, cropW, cropH, 1, pitch };
-                        to.pResource = atlas.Get();
-                        to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                        commands->CopyTextureRegion(&to, nextX + 1, nextY + 1, 0, &from, nullptr);
-                        auto b2 = makeTransition(atlas.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-                        commands->ResourceBarrier(1, &b2);
 
                         AsciiGlyph& dstGlyph = asciiGlyphs[fontIdx][cPhase][ch - 0x20];
                         dstGlyph.x = nextX + 1;
@@ -615,6 +591,7 @@ HRESULT GlyphRenderer::drawText(const FontManager& fonts, IDWriteTextFormat* fmt
                         dstGlyph.offsetY = inkY + static_cast<float>(minY);
                         dstGlyph.occupied = true;
                         dstGlyph.empty = false;
+                        asciiCacheDirty = true;
                         shelfX = nextX + cropW + 2;
                         shelfY = nextY;
                         shelfHeight = nextH > cropH + 2 ? nextH : cropH + 2;
@@ -811,7 +788,10 @@ void GlyphRenderer::clearGlyphCache() {
             if (g.text) HeapFree(GetProcessHeap(), 0, g.text);
             g = {};
         }
+    }
+    if (asciiCacheDirty) {
         memset(asciiGlyphs, 0, sizeof(asciiGlyphs));
+        asciiCacheDirty = false;
     }
     shelfX = shelfY = shelfHeight = glyphCount = keyBytes = 0;
 }

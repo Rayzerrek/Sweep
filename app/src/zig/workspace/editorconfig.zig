@@ -43,15 +43,6 @@ pub const Options = struct {
         return self.trim_trailing == .value and self.trim_trailing.value;
     }
 
-    /// Returns null when the file opts out of a line length with `off`.
-    pub fn printWidth(self: Options, fallback: u16) ?u16 {
-        if (self.max_line != .value) return fallback;
-        return switch (self.max_line.value) {
-            .off => null,
-            .columns => |n| n,
-        };
-    }
-
     fn overlay(self: *Options, higher: Options) void {
         inline for (.{ "style", "size", "tab_width", "eol", "final_newline", "trim_trailing", "max_line" }) |name| {
             if (@field(higher, name) != .missing) @field(self, name) = @field(higher, name);
@@ -315,13 +306,13 @@ test "EditorConfig reads max_line_length and trim_trailing_whitespace" {
         "[*.txt]\nmax_line_length = unset\n" ++
         "[*.c]\nmax_line_length = 0\n";
     const zig = forFile(cfg, "main.zig");
-    try std.testing.expectEqual(@as(?u16, 100), zig.printWidth(80));
+    try std.testing.expectEqual(@as(u16, 100), zig.max_line.value.columns);
     try std.testing.expect(zig.trimTrailingWhitespace());
     const md = forFile(cfg, "README.md");
-    try std.testing.expectEqual(@as(?u16, null), md.printWidth(80));
+    try std.testing.expectEqual(LineLength.off, md.max_line.value);
     try std.testing.expect(!md.trimTrailingWhitespace());
-    try std.testing.expectEqual(@as(?u16, 80), forFile(cfg, "a.txt").printWidth(80));
+    try std.testing.expectEqual(Property(LineLength).unset, forFile(cfg, "a.txt").max_line);
     // Invalid values are ignored, so the earlier section still applies.
-    try std.testing.expectEqual(@as(?u16, 100), forFile(cfg, "a.c").printWidth(80));
-    try std.testing.expectEqual(@as(?u16, 80), forFile("", "a.c").printWidth(80));
+    try std.testing.expectEqual(@as(u16, 100), forFile(cfg, "a.c").max_line.value.columns);
+    try std.testing.expectEqual(Property(LineLength).missing, forFile("", "a.c").max_line);
 }

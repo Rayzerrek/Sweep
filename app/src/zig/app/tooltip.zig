@@ -99,15 +99,18 @@ pub const TooltipState = struct {
             return self.setTarget(null, now_ms, anim_enabled);
         }
 
-        if (spec.key == self.active_key and self.showing) {
-            self.snapshot = Snapshot.fromSpec(spec);
-            self.pending_key = spec.key;
-            self.dwell_deadline = null;
-            return false;
-        }
-
-        if (spec.key == self.pending_key and self.dwell_deadline != null) {
-            self.snapshot = Snapshot.fromSpec(spec);
+        if ((spec.key == self.active_key and self.showing) or (spec.key == self.pending_key and self.dwell_deadline != null)) {
+            if (std.mem.eql(u8, self.snapshot.label(), spec.label) and std.mem.eql(u8, self.snapshot.shortcut(), spec.shortcut)) {
+                self.snapshot.anchor = spec.anchor;
+                self.snapshot.prefer_above = spec.prefer_above;
+                self.snapshot.width_limit = spec.width_limit;
+            } else {
+                self.snapshot = Snapshot.fromSpec(spec);
+            }
+            if (spec.key == self.active_key and self.showing) {
+                self.pending_key = spec.key;
+                self.dwell_deadline = null;
+            }
             return false;
         }
 
@@ -129,6 +132,10 @@ pub const TooltipState = struct {
         if (was_showing) {
             self.showing = false;
             self.warm_until_ms = now_ms + warmup_grace_ms;
+        } else if (self.progress > 0.0) {
+            // Avoid flashing the new label while a previous tooltip is fading out.
+            self.progress = 0.0;
+            self.active_key = 0;
         }
         return self.progress > 0.0;
     }
@@ -191,10 +198,11 @@ pub const TooltipState = struct {
         const x = std.math.clamp(anchor.x + anchor.width * 0.5 - w * 0.5, 6.0, @max(6.0, client_w - w - 6.0));
         const above_y = anchor.y - h - 6.0;
         const below_y = anchor.y + anchor.height + 6.0;
-        const y = if (self.snapshot.prefer_above)
+        const raw_y = if (self.snapshot.prefer_above)
             (if (above_y >= titlebar_h + 2.0) above_y else below_y)
         else
             (if (below_y + h <= client_h - 6.0) below_y else above_y);
+        const y = std.math.clamp(raw_y, 6.0, @max(6.0, client_h - h - 6.0));
 
         const placed_above = y < anchor.y;
         const slide = (1.0 - e) * (if (placed_above) @as(f32, 3.0) else -3.0);

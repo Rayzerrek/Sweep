@@ -239,7 +239,7 @@ pub fn bestCompletions(
                         .{ .range = range }
                     else
                         .{ .insert = shape.insert, .replace = shape.replace };
-                    defaults.range = try primaryRange(tmp, &positions, edit, caret_position.line, caret) orelse return error.InvalidCompletion;
+                    defaults.range = primaryRange(&positions, edit, caret_position.line, caret) orelse return error.InvalidCompletion;
                 }
             }
             break :blk list.items orelse return error.InvalidCompletion;
@@ -272,8 +272,7 @@ pub fn bestCompletions(
             cur = skipJsonValue(array, cur) orelse return error.InvalidCompletion;
             continue;
         }
-        cur += 1;
-
+        var obj = ObjectScanner.init(array, cur) orelse return error.InvalidCompletion;
         var raw_label_tok: ?[]const u8 = null;
         var raw_label_details: ?[]const u8 = null;
         var raw_kind: ?[]const u8 = null;
@@ -290,34 +289,9 @@ pub fn bestCompletions(
         var raw_text_edit_text: ?[]const u8 = null;
         var raw_additional_edits: ?[]const u8 = null;
 
-        var first_field = true;
-        while (true) {
-            cur = skipWs(array, cur);
-            if (cur >= array.len) return error.InvalidCompletion;
-            if (array[cur] == '}') {
-                cur += 1;
-                break;
-            }
-            if (!first_field) {
-                if (array[cur] != ',') return error.InvalidCompletion;
-                cur = skipWs(array, cur + 1);
-                if (cur >= array.len) return error.InvalidCompletion;
-                if (array[cur] == '}') {
-                    cur += 1;
-                    break;
-                }
-            }
-            first_field = false;
-            const key_end = scanJsonStringEnd(array, cur) orelse return error.InvalidCompletion;
-            const key = array[cur + 1 .. key_end - 1];
-            cur = skipWs(array, key_end);
-            if (cur >= array.len or array[cur] != ':') return error.InvalidCompletion;
-            cur = skipWs(array, cur + 1);
-            const val_start = cur;
-            const val_end = skipJsonValue(array, cur) orelse return error.InvalidCompletion;
-            const val = array[val_start..val_end];
-            cur = val_end;
-
+        while (obj.next() catch return error.InvalidCompletion) |f| {
+            const key = f.key;
+            const val = f.val;
             if (key.len >= 4) {
                 switch (key[0]) {
                     'l' => {
@@ -351,15 +325,16 @@ pub fn bestCompletions(
                 }
             }
         }
+        cur = obj.cur;
         const raw = array[item_start..cur];
 
-        const raw_label = fastJsonString(tmp, raw_label_tok, 512) orelse continue;
+        const raw_label = json_rpc.optionalString(tmp, raw_label_tok, 512) orelse continue;
         const label = cleanLabel(raw_label);
         if (label.len == 0 or std.mem.indexOfAny(u8, label, "\x00\r\n") != null) continue;
-        const format = fastOptionalUInt(raw_insert_format) orelse defaults.format;
+        const format = json_rpc.optionalUInt(raw_insert_format) orelse defaults.format;
         if (format != 1 and format != 2) continue;
 
-        const filter = cleanLabel(fastJsonString(tmp, raw_filter_text, 512) orelse label);
+        const filter = cleanLabel(json_rpc.optionalString(tmp, raw_filter_text, 512) orelse label);
         var range = defaults.range orelse fallback;
         var raw_text: ?[]const u8 = null;
         var tier: u8 = 0;
@@ -367,7 +342,7 @@ pub fn bestCompletions(
         if (raw_text_edit) |wire| {
             if (wire[0] != '{') continue;
             const edit = parseWireEditFast(wire) orelse continue;
-            range = primaryRangeFast(&positions, edit, caret_position.line, caret) orelse continue;
+            range = primaryRange(&positions, edit, caret_position.line, caret) orelse continue;
             if (!rankFilter(prefix, filter, caret - range.start, &tier, &score)) continue;
             raw_text = edit.newText orelse continue;
         } else {
@@ -375,9 +350,9 @@ pub fn bestCompletions(
             raw_text = if (defaults.range != null) raw_text_edit_text orelse raw_insert_text else raw_insert_text;
         }
 
-        const kind: u8 = @intCast(@min(fastOptionalUInt(raw_kind) orelse 0, 255));
-        const sort_text = fastJsonString(tmp, raw_sort_text, 512) orelse label;
-        const is_preselect = raw_preselect != null and std.mem.eql(u8, raw_preselect.?, "true");
+        const kind: u8 = @intCast(@min(json_rpc.optionalUInt(raw_kind) orelse 0, 255));
+        const sort_text = json_rpc.optionalString(tmp, raw_sort_text, 512) orelse label;
+        const is_preselect = json_rpc.isTrue(raw_preselect);
         const fallback_text = label;
         // Smart clangd signature split when label is "func(args)" and filter is "func" without labelDetails.
         const clangd_split = raw_label_details == null and filter.len > 0 and filter.len < label.len and label[filter.len] == '(' and
@@ -410,10 +385,10 @@ pub fn bestCompletions(
             if (ld.len != 0 and ld[0] == '{') {
                 const LabelDetails = struct { detail: ?[]const u8 = null, description: ?[]const u8 = null };
                 const ld_fields = json_rpc.objectFields(tmp, ld, LabelDetails) catch LabelDetails{};
-                if (fastJsonString(tmp, ld_fields.detail, 96)) |d| {
+                if (json_rpc.optionalString(tmp, ld_fields.detail, 96)) |d| {
                     label_detail = cleanDetail(d);
                 }
-                if (fastJsonString(tmp, ld_fields.description, 120)) |d| {
+                if (json_rpc.optionalString(tmp, ld_fields.description, 120)) |d| {
                     detail = cleanDetail(d);
                 }
                 if (label_detail.len == 0 and filter.len > 0 and filter.len < candidate.label.len and candidate.label[filter.len] == '(' and
@@ -426,7 +401,7 @@ pub fn bestCompletions(
                 }
             }
         }
-        if (fastJsonString(tmp, raw_detail, 160)) |d| {
+        if (json_rpc.optionalString(tmp, raw_detail, 160)) |d| {
             const cleaned = cleanDetail(d);
             if (cleaned.len != 0) detail = cleaned;
         }
@@ -438,12 +413,12 @@ pub fn bestCompletions(
         candidate.edit_set.edits[0] = .{
             .start = range.start,
             .end = range.end,
-            .text = if (raw_text) |value| fastJsonString(tmp, value, types.max_edit_text) orelse continue else fallback_text,
+            .text = if (raw_text) |value| json_rpc.jsonString(tmp, value, types.max_edit_text) orelse continue else fallback_text,
         };
         if (raw_additional_edits) |extra| {
             if (!try addEdits(tmp, &positions, extra, &candidate.edit_set)) continue;
         }
-        candidate.deprecated = (raw_deprecated != null and std.mem.eql(u8, raw_deprecated.?, "true")) or hasDeprecatedTag(tmp, raw_tags);
+        candidate.deprecated = json_rpc.isTrue(raw_deprecated) or hasDeprecatedTag(tmp, raw_tags);
         ranked.put(rank, &candidate);
     }
 }
@@ -473,11 +448,58 @@ fn scanJsonStringEnd(s: []const u8, start: usize) ?usize {
     return null;
 }
 
+const ObjectScanner = struct {
+    s: []const u8,
+    cur: usize,
+    first: bool = true,
+    done: bool = false,
+
+    const Field = struct { key: []const u8, val: []const u8 };
+
+    fn init(s: []const u8, start: usize) ?ObjectScanner {
+        const cur = skipWs(s, start);
+        if (cur >= s.len or s[cur] != '{') return null;
+        return .{ .s = s, .cur = cur + 1 };
+    }
+
+    fn next(self: *ObjectScanner) error{InvalidJson}!?Field {
+        if (self.done) return null;
+        var cur = skipWs(self.s, self.cur);
+        if (cur >= self.s.len) return error.InvalidJson;
+        if (self.s[cur] == '}') {
+            self.cur = cur + 1;
+            self.done = true;
+            return null;
+        }
+        if (!self.first) {
+            if (self.s[cur] != ',') return error.InvalidJson;
+            cur = skipWs(self.s, cur + 1);
+            if (cur >= self.s.len) return error.InvalidJson;
+            if (self.s[cur] == '}') {
+                self.cur = cur + 1;
+                self.done = true;
+                return null;
+            }
+        }
+        self.first = false;
+        const ke = scanJsonStringEnd(self.s, cur) orelse return error.InvalidJson;
+        const key = self.s[cur + 1 .. ke - 1];
+        cur = skipWs(self.s, ke);
+        if (cur >= self.s.len or self.s[cur] != ':') return error.InvalidJson;
+        cur = skipWs(self.s, cur + 1);
+        const ve = skipJsonValue(self.s, cur) orelse return error.InvalidJson;
+        self.cur = ve;
+        return .{ .key = key, .val = self.s[cur..ve] };
+    }
+};
+
 fn skipJsonValue(s: []const u8, start: usize) ?usize {
     if (start >= s.len) return null;
     switch (s[start]) {
         '"' => return scanJsonStringEnd(s, start),
         '{', '[' => {
+            var stack: [256]u8 = undefined;
+            stack[0] = if (s[start] == '{') '}' else ']';
             var depth: usize = 1;
             var i = start + 1;
             while (i < s.len) : (i += 1) {
@@ -485,8 +507,11 @@ fn skipJsonValue(s: []const u8, start: usize) ?usize {
                 if (b == '"') {
                     i = (scanJsonStringEnd(s, i) orelse return null) - 1;
                 } else if (b == '{' or b == '[') {
+                    if (depth >= stack.len) return null;
+                    stack[depth] = if (b == '{') '}' else ']';
                     depth += 1;
                 } else if (b == '}' or b == ']') {
+                    if (stack[depth - 1] != b) return null;
                     depth -= 1;
                     if (depth == 0) return i + 1;
                 }
@@ -506,131 +531,36 @@ fn skipJsonValue(s: []const u8, start: usize) ?usize {
     }
 }
 
-fn fastJsonString(tmp: Allocator, raw_opt: ?[]const u8, max_len: usize) ?[]const u8 {
-    const raw = raw_opt orelse return null;
-    if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') return null;
-    const inner = raw[1 .. raw.len - 1];
-    if (std.mem.indexOfScalar(u8, inner, '\\') == null) {
-        return if (inner.len <= max_len) inner else null;
-    }
-    return json_rpc.jsonString(tmp, raw, max_len);
-}
-
-fn fastOptionalUInt(raw_opt: ?[]const u8) ?usize {
-    const raw = raw_opt orelse return null;
-    if (raw.len == 0 or raw[0] < '0' or raw[0] > '9') return null;
-    var val: usize = 0;
-    for (raw) |b| {
-        if (b < '0' or b > '9') return null;
-        val = std.math.mul(usize, val, 10) catch return null;
-        val = std.math.add(usize, val, b - '0') catch return null;
-    }
-    return val;
-}
-
 fn parsePositionFast(raw: []const u8) ?types.Position {
-    if (raw.len < 2 or raw[0] != '{') return null;
+    var obj = ObjectScanner.init(raw, 0) orelse return null;
     var line: ?usize = null;
     var character: ?usize = null;
-    var cur: usize = 1;
-    var first = true;
-    while (true) {
-        cur = skipWs(raw, cur);
-        if (cur >= raw.len) return null;
-        if (raw[cur] == '}') break;
-        if (!first) {
-            if (raw[cur] != ',') return null;
-            cur = skipWs(raw, cur + 1);
-            if (cur >= raw.len) return null;
-            if (raw[cur] == '}') break;
-        }
-        first = false;
-        const ke = scanJsonStringEnd(raw, cur) orelse return null;
-        const k = raw[cur + 1 .. ke - 1];
-        cur = skipWs(raw, ke);
-        if (cur >= raw.len or raw[cur] != ':') return null;
-        cur = skipWs(raw, cur + 1);
-        const ve = skipJsonValue(raw, cur) orelse return null;
-        const v = raw[cur..ve];
-        cur = ve;
-        if (std.mem.eql(u8, k, "line")) line = fastOptionalUInt(v) else if (std.mem.eql(u8, k, "character")) character = fastOptionalUInt(v);
+    while (obj.next() catch return null) |f| {
+        if (std.mem.eql(u8, f.key, "line")) line = json_rpc.jsonUInt(f.val) else if (std.mem.eql(u8, f.key, "character")) character = json_rpc.jsonUInt(f.val);
     }
+    if (skipWs(raw, obj.cur) != raw.len) return null;
     return .{ .line = line orelse return null, .character = character orelse return null };
 }
 
 fn parseRangeFast(raw: []const u8) ?types.Range {
-    if (raw.len < 2 or raw[0] != '{') return null;
+    var obj = ObjectScanner.init(raw, 0) orelse return null;
     var start: ?types.Position = null;
     var end: ?types.Position = null;
-    var cur: usize = 1;
-    var first = true;
-    while (true) {
-        cur = skipWs(raw, cur);
-        if (cur >= raw.len) return null;
-        if (raw[cur] == '}') break;
-        if (!first) {
-            if (raw[cur] != ',') return null;
-            cur = skipWs(raw, cur + 1);
-            if (cur >= raw.len) return null;
-            if (raw[cur] == '}') break;
-        }
-        first = false;
-        const ke = scanJsonStringEnd(raw, cur) orelse return null;
-        const k = raw[cur + 1 .. ke - 1];
-        cur = skipWs(raw, ke);
-        if (cur >= raw.len or raw[cur] != ':') return null;
-        cur = skipWs(raw, cur + 1);
-        const ve = skipJsonValue(raw, cur) orelse return null;
-        const v = raw[cur..ve];
-        cur = ve;
-        if (std.mem.eql(u8, k, "start")) start = parsePositionFast(v) else if (std.mem.eql(u8, k, "end")) end = parsePositionFast(v);
+    while (obj.next() catch return null) |f| {
+        if (std.mem.eql(u8, f.key, "start")) start = parsePositionFast(f.val) else if (std.mem.eql(u8, f.key, "end")) end = parsePositionFast(f.val);
     }
+    if (skipWs(raw, obj.cur) != raw.len) return null;
     return .{ .start = start orelse return null, .end = end orelse return null };
 }
 
 fn parseWireEditFast(raw: []const u8) ?WireEdit {
-    if (raw.len < 2 or raw[0] != '{') return null;
+    var obj = ObjectScanner.init(raw, 0) orelse return null;
     var out: WireEdit = .{};
-    var cur: usize = 1;
-    var first = true;
-    while (true) {
-        cur = skipWs(raw, cur);
-        if (cur >= raw.len) return null;
-        if (raw[cur] == '}') break;
-        if (!first) {
-            if (raw[cur] != ',') return null;
-            cur = skipWs(raw, cur + 1);
-            if (cur >= raw.len) return null;
-            if (raw[cur] == '}') break;
-        }
-        first = false;
-        const ke = scanJsonStringEnd(raw, cur) orelse return null;
-        const k = raw[cur + 1 .. ke - 1];
-        cur = skipWs(raw, ke);
-        if (cur >= raw.len or raw[cur] != ':') return null;
-        cur = skipWs(raw, cur + 1);
-        const ve = skipJsonValue(raw, cur) orelse return null;
-        const v = raw[cur..ve];
-        cur = ve;
-        if (std.mem.eql(u8, k, "range")) out.range = v else if (std.mem.eql(u8, k, "insert")) out.insert = v else if (std.mem.eql(u8, k, "replace")) out.replace = v else if (std.mem.eql(u8, k, "newText")) out.newText = v;
+    while (obj.next() catch return null) |f| {
+        if (std.mem.eql(u8, f.key, "range")) out.range = f.val else if (std.mem.eql(u8, f.key, "insert")) out.insert = f.val else if (std.mem.eql(u8, f.key, "replace")) out.replace = f.val else if (std.mem.eql(u8, f.key, "newText")) out.newText = f.val;
     }
+    if (skipWs(raw, obj.cur) != raw.len) return null;
     return out;
-}
-
-fn primaryRangeFast(positions: *PositionCache, edit: WireEdit, caret_line: usize, caret: usize) ?ByteRange {
-    const raw = edit.range orelse edit.replace orelse return null;
-    const replace = parseRangeFast(raw) orelse return null;
-    if (replace.start.line != caret_line or replace.end.line != caret_line) return null;
-    const range = positions.range(replace) orelse return null;
-    if (range.start > caret or range.end < caret) return null;
-    if (edit.range == null) {
-        const insert = parseRangeFast(edit.insert orelse return null) orelse return null;
-        if (insert.start.line != caret_line or insert.end.line != caret_line or
-            insert.start.character != replace.start.character or insert.end.character > replace.end.character) return null;
-        const insertion = positions.range(insert) orelse return null;
-        if (insertion.end < caret) return null;
-    }
-    return range;
 }
 
 fn hasDeprecatedTag(tmp: Allocator, raw_opt: ?[]const u8) bool {
@@ -666,14 +596,14 @@ pub fn rankFilter(before_caret: []const u8, filter: []const u8, units: usize, ou
     return true;
 }
 
-fn primaryRange(tmp: Allocator, positions: *PositionCache, edit: WireEdit, caret_line: usize, caret: usize) !?ByteRange {
+fn primaryRange(positions: *PositionCache, edit: WireEdit, caret_line: usize, caret: usize) ?ByteRange {
     const raw = edit.range orelse edit.replace orelse return null;
-    const replace = try json_rpc.parseRange(tmp, raw) orelse return null;
+    const replace = parseRangeFast(raw) orelse return null;
     if (replace.start.line != caret_line or replace.end.line != caret_line) return null;
     const range = positions.range(replace) orelse return null;
     if (range.start > caret or range.end < caret) return null;
     if (edit.range == null) {
-        const insert = try json_rpc.parseRange(tmp, edit.insert orelse return null) orelse return null;
+        const insert = parseRangeFast(edit.insert orelse return null) orelse return null;
         if (insert.start.line != caret_line or insert.end.line != caret_line or
             insert.start.character != replace.start.character or insert.end.character > replace.end.character) return null;
         const insertion = positions.range(insert) orelse return null;

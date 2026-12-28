@@ -551,7 +551,7 @@ test "advanceLineState matches tokenizeLine across languages and multiline const
             "const a = 1; // /* not block",
             "/* block start",
             "still block */ const t = `hello ${foo({",
-            "  x: \"}\" + 1",
+            "  x: \"}\" + 1 // keep template expr depth",
             "})} done`;",
             "const s = \"escaped \\\" quote\"; /* open",
             "closed */",
@@ -581,6 +581,7 @@ test "advanceLineState matches tokenizeLine across languages and multiline const
         } },
         .{ .lang = .c_cpp, .lines = &.{
             "const char* s = \"hi \\\" // /*\";",
+            "const char* m = FOO_BAR\"hello \\\" /* not block\";",
             "/* start",
             "end */ auto t = $\"val={x}\";",
         } },

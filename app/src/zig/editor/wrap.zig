@@ -165,15 +165,21 @@ const Cache = struct {
                 _ = table.copyRange(range.start, range.end, scratch.bytes.items);
                 break :blk scratch.bytes.items;
             };
-            const lead_cols = leadingIndentCols(bytes, key.tab_size);
-            const max_indent = if (key.cols > 12) @min(key.cols / 2, key.cols - 8) else @min(continuation_indent, key.cols -| 1);
-            const wrap_indent: u16 = @intCast(@min(lead_cols + continuation_indent, max_indent));
-            const first_non_ws = blk: {
-                for (bytes, 0..) |b, i| {
-                    if (b != ' ' and b != '\t') break :blk i;
+            var lead_cols: usize = 0;
+            var first_non_ws: usize = bytes.len;
+            for (bytes, 0..) |b, i| {
+                if (b == ' ') {
+                    lead_cols += 1;
+                } else if (b == '\t') {
+                    const tab = @max(key.tab_size, 1);
+                    lead_cols += tab - (lead_cols % tab);
+                } else {
+                    first_non_ws = i;
+                    break;
                 }
-                break :blk bytes.len;
-            };
+            }
+            const max_indent = if (key.cols > 12) @min(key.cols / 2, key.cols - 8) else @min(continuation_indent, key.cols -| 1);
+            const wrap_indent: u16 = if (first_non_ws == bytes.len) 0 else @intCast(@min(lead_cols + continuation_indent, max_indent));
             const first_new = scratch.breaks.items.len;
             var pos: usize = 0;
             var cols = key.cols;
@@ -464,6 +470,7 @@ test "smart wrap handles whitespace-only lines, narrow widths, and Polish UTF-8"
     for ([_]u16{ 3, 4, 12, 13 }) |cols| {
         const view = CacheSet.prepare(&ws_table, gpa, cols, 4);
         try std.testing.expect(view.count() >= 2);
+        try std.testing.expectEqual(@as(usize, 0), view.rowAt(1).indent());
         try std.testing.expectEqual(spaces.len, view.rowAt(view.count() - 1).end);
     }
 

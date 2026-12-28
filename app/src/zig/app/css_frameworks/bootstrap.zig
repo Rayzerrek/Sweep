@@ -261,6 +261,7 @@ pub fn collect(token: []const u8, collector: anytype) void {
     var label_buf: [64]u8 = undefined;
     var css_buf: [96]u8 = undefined;
 
+    const matchesSubseqCI = @TypeOf(collector.*).matchesSubseqCI;
     for (bs_spacing_prefixes) |sp| {
         if (token.len > 0 and !std.ascii.startsWithIgnoreCase(sp.prefix, token) and !std.ascii.startsWithIgnoreCase(token, sp.prefix)) continue;
         for (bs_spacing_steps) |step| {
@@ -283,17 +284,4 @@ pub fn collect(token: []const u8, collector: anytype) void {
             }
         }
     }
-}
-
-fn matchesSubseqCI(query: []const u8, candidate: []const u8) bool {
-    if (query.len == 0) return true;
-    if (query.len > candidate.len) return false;
-    var qi: usize = 0;
-    for (candidate) |c| {
-        if (std.ascii.toLower(c) == std.ascii.toLower(query[qi])) {
-            qi += 1;
-            if (qi == query.len) return true;
-        }
-    }
-    return false;
 }

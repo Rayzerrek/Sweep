@@ -382,8 +382,9 @@ void applyDwmWindowFrame(HWND hwnd) {
     DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
     COLORREF border = RGB((gPalette.border >> 16) & 255u, (gPalette.border >> 8) & 255u, gPalette.border & 255u);
     DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border, sizeof(border));
+    const bool canCompose = !gSmokeTestMode && gRenderer.compositionVisible();
     uint32_t activeMode = SWEEP_BACKDROP_OFF;
-    if (!gSmokeTestMode && gRequestedBackdropMode != SWEEP_BACKDROP_OFF) {
+    if (canCompose && gRequestedBackdropMode != SWEEP_BACKDROP_OFF) {
         DWORD backdrop = DWMSBT_MAINWINDOW;
         if (gRequestedBackdropMode == SWEEP_BACKDROP_ACRYLIC) {
             backdrop = DWMSBT_TRANSIENTWINDOW;
@@ -409,9 +410,7 @@ void applyDwmWindowFrame(HWND hwnd) {
         DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &noneBackdrop, sizeof(noneBackdrop));
     }
     const uint32_t prevActiveMode = gActiveBackdropMode;
-    gActiveBackdropMode = (activeMode != SWEEP_BACKDROP_OFF && gRenderer.compositionVisible())
-        ? activeMode
-        : SWEEP_BACKDROP_OFF;
+    gActiveBackdropMode = activeMode;
     gBackdropActive = gActiveBackdropMode != SWEEP_BACKDROP_OFF;
     if (gBackdropActive) {
         clearWindowRedirectionBitmap(hwnd);
@@ -1300,8 +1299,9 @@ extern "C" void sweep_window_set_fonts(const uint8_t* family_utf8, size_t len, f
     gConfiguredTermSize = terminal_size;
     if (!gRenderer.ready()) return;
 
-    gRenderer.ui.clearGlyphCache();
-    gRenderer.fonts.setCodeFonts(wfam, editor_size, terminal_size, gEditorCellW, gEditorCellH, gTermCellW, gTermCellH);
+    bool fontsChanged = false;
+    gRenderer.fonts.setCodeFonts(wfam, editor_size, terminal_size, gEditorCellW, gEditorCellH, gTermCellW, gTermCellH, &fontsChanged);
+    if (fontsChanged) gRenderer.ui.clearGlyphCache();
     if (out_ed_w) *out_ed_w = gEditorCellW;
     if (out_ed_h) *out_ed_h = gEditorCellH;
     if (out_term_w) *out_term_w = gTermCellW;

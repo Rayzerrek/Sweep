@@ -443,6 +443,19 @@ const Collector = struct {
     len: usize = 0,
     seq: u32 = 0,
 
+    pub fn matchesSubseqCI(query: []const u8, candidate: []const u8) bool {
+        if (query.len == 0) return true;
+        if (query.len > candidate.len) return false;
+        var qi: usize = 0;
+        for (candidate) |c| {
+            if (std.ascii.toLower(c) == std.ascii.toLower(query[qi])) {
+                qi += 1;
+                if (qi == query.len) return true;
+            }
+        }
+        return false;
+    }
+
     pub fn offer(self: *Collector, fw: []const u8, lbl: []const u8, css: []const u8, kind: u8) void {
         if (lbl.len == 0 or lbl.len > 96) return;
         const score = scoreCandidate(self.query, lbl, self.seq) orelse return;

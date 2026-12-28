@@ -16,6 +16,12 @@ const render_terminal = @import("terminal.zig");
 const App = app_mod.App;
 const Rect = pane_tree.Rect;
 const Seam = struct { left: f32, right: f32 };
+const TabPaneSeam = struct {
+    pane_id: u32,
+    flush_left: bool,
+    seam: Seam,
+    tab_seam: tab_bar_mod.PaneSeam,
+};
 
 pub fn paneBgAlpha(cp: theme.ChromePalette, backdrop_mode: u32) u8 {
     return if (backdrop_mode == platform.c.SWEEP_BACKDROP_ACRYLIC)
@@ -51,22 +57,42 @@ pub fn render(app: *App) void {
     // Layout tabs before painting panes so the connected pane knows the active tab's seam.
     ui_layout.updateTabLayout(app);
     const active_span = app.tab_bar.activeSpan();
-    const connected_pane: ?Rect = if (!show_editor_header) blk: {
+    const tab_pane_seam: ?TabPaneSeam = if (!show_editor_header) blk: {
         const leaf = app.panes.focusedLeaf() orelse break :blk null;
-        if (leaf.kind == .editor and leaf.bounds.y <= m.titlebar_height + 1.0) break :blk leaf.bounds;
-        break :blk null;
-    } else null;
-    const title_seam: ?Seam = if (connected_pane) |p| blk: {
+        if (leaf.kind != .editor or leaf.bounds.y > m.titlebar_height + 1.0) break :blk null;
         const s = active_span orelse break :blk null;
+        const p = leaf.bounds;
         if (s.left < p.x - 0.5 or s.right > p.x + p.width + 0.5) break :blk null;
-        const flush_tl = s.left <= p.x + 1.5;
+        const flush_left = s.left <= p.x + 1.5;
+        const has_left_fillet = !flush_left and (s.left - tab_bar_mod.fillet_radius >= p.x - 0.5);
+        const has_right_fillet = s.right + tab_bar_mod.fillet_radius <= p.x + p.width + 0.5;
+        const border_col: u32 = if (backdrop_mode == platform.c.SWEEP_BACKDROP_ACRYLIC)
+            (if (cp.is_dark) 0xFFFFFF else 0x000000)
+        else
+            cp.border;
+        const border_alpha: u8 = if (backdrop_mode == platform.c.SWEEP_BACKDROP_ACRYLIC)
+            (if (window_active) (if (cp.is_dark) 36 else 28) else 18)
+        else if (window_active)
+            115
+        else
+            75;
         break :blk .{
-            .left = if (flush_tl) p.x else @max(p.x, s.left - tab_bar_mod.fillet_radius),
-            .right = @min(p.x + p.width, s.right + tab_bar_mod.fillet_radius),
+            .pane_id = leaf.id,
+            .flush_left = flush_left,
+            .seam = .{
+                .left = if (has_left_fillet) s.left - tab_bar_mod.fillet_radius else s.left,
+                .right = if (has_right_fillet) s.right + tab_bar_mod.fillet_radius else s.right,
+            },
+            .tab_seam = .{
+                .has_left_fillet = has_left_fillet,
+                .has_right_fillet = has_right_fillet,
+                .border_col = border_col,
+                .border_alpha = border_alpha,
+            },
         };
     } else null;
 
-    renderTitlebarBg(app, cp, m, backdrop_mode, title_seam);
+    renderTitlebarBg(app, cp, m, backdrop_mode, if (tab_pane_seam) |s| s.seam else null);
 
     if (sb_w > 0.5) {
         render_sidebar.render(app, cp, sp);
@@ -81,14 +107,11 @@ pub fn render(app: *App) void {
             if (leaf.id != zid) continue;
         }
         const focused = leaf.id == app.panes.focused_pane_id;
-        const is_connected = if (connected_pane) |p|
-            (leaf.kind == .editor and leaf.bounds.x == p.x and leaf.bounds.y == p.y and leaf.bounds.width == p.width and leaf.bounds.height == p.height)
+        const connected_seam: ?TabPaneSeam = if (tab_pane_seam) |s|
+            (if (leaf.id == s.pane_id) s else null)
         else
-            false;
-        const flush_top_left = is_connected and if (active_span) |s|
-            (s.left <= leaf.bounds.x + 1.5 and s.right <= leaf.bounds.x + leaf.bounds.width + 0.5)
-        else
-            false;
+            null;
+        const flush_top_left = if (connected_seam) |s| s.flush_left else false;
         if (focused) ui_lsp.observeLspFocus(app, leaf.active_doc_id, leaf.kind == .editor);
         if (leaf.kind == .editor) {
             if (focused) {
@@ -105,19 +128,8 @@ pub fn render(app: *App) void {
             platform.drawRoundedRect(leaf.bounds.x, leaf.bounds.y, leaf.bounds.width, leaf.bounds.height, pane_rad, 0, cp.pane_bg, dim_alpha);
         }
         const active_border = focused and !app.sidebar_focused;
-        if (is_connected and title_seam != null) {
-            const seam = title_seam.?;
-            const border_col: u32 = if (backdrop_mode == platform.c.SWEEP_BACKDROP_ACRYLIC)
-                (if (cp.is_dark) 0xFFFFFF else 0x000000)
-            else
-                cp.border;
-            const border_alpha: u8 = if (backdrop_mode == platform.c.SWEEP_BACKDROP_ACRYLIC)
-                (if (window_active) (if (cp.is_dark) 36 else 28) else 18)
-            else if (window_active)
-                115
-            else
-                75;
-            drawConnectedPaneBorder(leaf.bounds, pane_rad, flush_top_left, seam.left, seam.right, border_col, border_alpha);
+        if (connected_seam) |cs| {
+            drawConnectedPaneBorder(leaf.bounds, pane_rad, cs.flush_left, cs.seam.left, cs.seam.right, cs.tab_seam.border_col, cs.tab_seam.border_alpha);
         } else if (backdrop_mode == platform.c.SWEEP_BACKDROP_ACRYLIC) {
             const border_col: u32 = if (cp.is_dark) 0xFFFFFF else 0x000000;
             const border_alpha: u8 = if (active_border)
@@ -135,7 +147,7 @@ pub fn render(app: *App) void {
     }
 
     // Draw the tab bar after panes so its concave fillets meet the gapped top border tangentially.
-    app.tab_bar.render(app.docs.items, cp, backdrop_mode, window_active, pane_alpha, connected_pane);
+    app.tab_bar.render(app.docs.items, cp, backdrop_mode, window_active, pane_alpha, if (tab_pane_seam) |s| s.tab_seam else null);
     platform.c.sweep_window_set_caption_drag_region(ui_layout.sidebarCaptionDragEndX(app), app.tab_bar.captionStart(), 138.0, m.titlebar_height);
 
     renderIntelliSenseOverlays(app, focused_vp, cp, sp);
