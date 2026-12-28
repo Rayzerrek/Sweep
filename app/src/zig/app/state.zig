@@ -13,6 +13,7 @@ const custom_shell = @import("../terminal/custom_shell.zig");
 const shell_settings = @import("shell_settings.zig");
 const scrollbar_mod = @import("scrollbar.zig");
 const tab_bar_mod = @import("tab_bar.zig");
+const tooltip_mod = @import("tooltip.zig");
 const context_menu_mod = @import("context_menu.zig");
 const motion = @import("motion.zig");
 const lsp_mod = @import("lsp.zig");
@@ -256,6 +257,7 @@ pub const App = struct {
 
     scrollbars: scrollbar_mod.ScrollbarManager = .{},
     tab_bar: tab_bar_mod.TabBarState = .{},
+    tooltip: tooltip_mod.TooltipState = .{},
     context_menu: context_menu_mod.ContextMenu = .{},
     lsp: lsp_mod.Manager = .{},
     css_frameworks: css_frameworks_mod.Cache = .{},

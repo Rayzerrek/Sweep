@@ -7,10 +7,13 @@ const theme = @import("../../workspace/theme.zig");
 const pane_tree = @import("../../workspace/pane_tree.zig");
 const term_sess = @import("../../terminal/terminal_session.zig");
 const scrollbar_mod = @import("../scrollbar.zig");
+const tooltip_mod = @import("../tooltip.zig");
 const motion = @import("../motion.zig");
 const app_mod = @import("../state.zig");
 const lifecycle_startup = @import("../lifecycle/startup.zig");
 const lifecycle_workspace = @import("../lifecycle/workspace.zig");
+const ui_lsp = @import("lsp_bridge.zig");
+const render_sidebar = @import("../render/sidebar.zig");
 
 const App = app_mod.App;
 const Document = doc_mod.Document;
@@ -585,6 +588,156 @@ pub fn editorHeaderHeight(app: *const App) f32 {
 
 pub fn dismissTabPath(app: *App) void {
     if (app.tab_bar.dismissPath()) platform.c.sweep_window_invalidate();
+}
+
+pub fn dismissPointerTooltip(app: *App) void {
+    if (app.tooltip.dismiss()) platform.c.sweep_window_invalidate();
+}
+
+fn resolvePointerTooltip(app: *const App) ?tooltip_mod.Spec {
+    if (app.context_menu.is_open or app.active_dialog != .none or !platform.c.sweep_window_is_active()) return null;
+    const m = app.settings.metrics();
+
+    if (app.terminal_link_hover) |hit| {
+        const term = app.findTerminal(hit.terminal_id) orelse return null;
+        if (app.terminal_link_press != null or hit.viewport_revision != term.viewport_revision or term.snapshot_cols == 0) return null;
+        if (app.panes.zoomed_pane_id) |zoomed| {
+            if (zoomed != hit.pane_id) return null;
+        }
+        const pane = app.panes.findLeaf(hit.pane_id) orelse return null;
+        const col = hit.link.cells.start % term.snapshot_cols;
+        const row = hit.link.cells.start / term.snapshot_cols;
+        const uri = app.terminal_link_uri[0..hit.link.uri_len];
+        const key_hash = std.hash.Wyhash.hash(0, uri);
+        return .{
+            .key = (@as(u64, 1) << 40) | (key_hash & 0xFFFF_FFFF),
+            .anchor = .{
+                .x = pane.bounds.x + app_mod.terminal_pad_x + @as(f32, @floatFromInt(col)) * app.term_cell_w,
+                .y = pane.bounds.y + app_mod.terminal_pad_y + @as(f32, @floatFromInt(row)) * app.term_cell_h,
+                .width = app.term_cell_w,
+                .height = app.term_cell_h,
+            },
+            .label = uri,
+            .shortcut = "Click to open",
+            .dwell_ms = tooltip_mod.link_dwell_ms,
+            .prefer_above = true,
+        };
+    }
+
+    if (app.terminal_hover) |hit| {
+        if (app.terminal_press != null) return null;
+        const pane = app.panes.findLeaf(hit.pane_id) orelse return null;
+        if (pane.kind != .terminal) return null;
+        const btn = hit.button.bounds(pane.bounds) orelse return null;
+        const info = hit.button.tooltip();
+        return .{
+            .key = (@as(u64, 2) << 40) | (@as(u64, hit.pane_id) << 8) | @as(u64, @backingInt(hit.button)),
+            .anchor = btn,
+            .label = info.label,
+            .shortcut = info.shortcut,
+            .prefer_above = true,
+        };
+    }
+
+    if (app.hovered_sidebar_action) |kind| {
+        if (app.pressed_sidebar_btn != null) return null;
+        const sidebar = sidebarRect(app);
+        switch (kind) {
+            .header_new_file, .header_new_folder, .header_refresh, .header_close_folder => {
+                const label = switch (kind) {
+                    .header_new_file => "New File",
+                    .header_new_folder => "New Folder",
+                    .header_refresh => "Refresh File Tree",
+                    .header_close_folder => "Close Folder",
+                    else => unreachable,
+                };
+                const i = std.mem.indexOfScalar(app_mod.SidebarActionKind, &app_mod.sidebar_header_actions, kind) orelse return null;
+                const act_y = sidebar.y + (m.titlebar_height - 20.0) * 0.5;
+                return .{
+                    .key = (@as(u64, 3) << 40) | @as(u64, @backingInt(kind)),
+                    .anchor = .{ .x = render_sidebar.headerActionX(sidebar.width, @intCast(i)), .y = act_y, .width = 20, .height = 20 },
+                    .label = label,
+                    .prefer_above = false,
+                };
+            },
+            .row_new_file, .row_rename, .row_delete => {
+                const vis_i = app.hovered_sidebar_row orelse return null;
+                const inserting = app.sidebar_inline_kind == .new_file or app.sidebar_inline_kind == .new_folder;
+                const shift_row: usize = if (inserting and vis_i >= app.sidebar_inline_insert_vis_idx) vis_i + 1 else vis_i;
+                const full_w = @max(app.settings.sidebar_width, 140.0);
+                const slide_x = sidebar.width - full_w;
+                const ry = sidebar.y + m.titlebar_height + @as(f32, @floatFromInt(shift_row)) * 24.0 - app.sidebar_scroll;
+                const label: []const u8 = switch (kind) {
+                    .row_new_file => "New File",
+                    .row_rename => "Rename",
+                    .row_delete => "Delete",
+                    else => unreachable,
+                };
+                const shortcut: []const u8 = switch (kind) {
+                    .row_rename => "F2",
+                    .row_delete => "Del",
+                    else => "",
+                };
+                return .{
+                    .key = (@as(u64, 4) << 40) | (@as(u64, vis_i) << 8) | @as(u64, @backingInt(kind)),
+                    .anchor = .{ .x = render_sidebar.rowActionX(slide_x, full_w, kind), .y = ry + 3.0, .width = 18, .height = 18 },
+                    .label = label,
+                    .shortcut = shortcut,
+                    .prefer_above = true,
+                };
+            },
+            else => {},
+        }
+    }
+
+    if (app.tab_bar.hovered == .new_tab and app.tab_bar.pressed == .none and app.tab_bar.drag_x == null) {
+        return .{
+            .key = @as(u64, 5) << 40,
+            .anchor = .{ .x = app.tab_bar.newTabX(), .y = app.tab_bar.height * 0.5 - 13.0, .width = 28.0, .height = 26.0 },
+            .label = "New Tab",
+            .shortcut = "Ctrl+N",
+            .prefer_above = false,
+        };
+    }
+
+    if (app.tab_bar.hovered == .close and app.tab_bar.pressed == .none and app.tab_bar.drag_x == null) {
+        const idx = app.tab_bar.hovered.close;
+        if (app.tab_bar.closeButtonRect(idx)) |rect| {
+            return .{
+                .key = (@as(u64, 6) << 40) | @as(u64, idx),
+                .anchor = rect,
+                .label = "Close Tab",
+                .shortcut = "Ctrl+W",
+                .prefer_above = false,
+            };
+        }
+    }
+
+    if (app.tab_bar.pathTooltip(app.docs.items)) |tip| {
+        const doc_id: u64 = if (app.tab_bar.path_visible) |pv| pv.doc_id else 0;
+        return .{
+            .key = (@as(u64, 7) << 40) | doc_id,
+            .anchor = .{ .x = tip.x, .y = 0, .width = app.tab_bar.width, .height = app.tab_bar.height },
+            .label = tip.path,
+            .width_limit = app.client_w,
+            .dwell_ms = 0,
+            .prefer_above = false,
+        };
+    }
+
+    return null;
+}
+
+pub fn syncPointerTooltip(app: *App) void {
+    const spec = resolvePointerTooltip(app);
+    const anim_on = platform.c.sweep_animations_enabled();
+    if (app.tooltip.setTarget(spec, platform.tickMs(), anim_on)) {
+        if (anim_on) platform.c.sweep_window_request_animation_frame();
+        platform.c.sweep_window_invalidate();
+    }
+    if (app.tooltip.nextWakeMs() != null) {
+        ui_lsp.rescheduleLspWake(app);
+    }
 }
 
 pub fn rememberCursor(app: *App, doc: *Document) void {

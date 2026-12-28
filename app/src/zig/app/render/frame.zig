@@ -15,7 +15,6 @@ const render_terminal = @import("terminal.zig");
 
 const App = app_mod.App;
 const Rect = pane_tree.Rect;
-const SidebarActionKind = app_mod.SidebarActionKind;
 const Seam = struct { left: f32, right: f32 };
 
 pub fn paneBgAlpha(cp: theme.ChromePalette, backdrop_mode: u32) u8 {
@@ -142,7 +141,9 @@ pub fn render(app: *App) void {
     renderIntelliSenseOverlays(app, focused_vp, cp, sp);
 
     // Paint tooltips and popup last, above the workspace.
-    renderPointerTooltip(app, cp);
+    if (!app.context_menu.is_open and app.active_dialog == .none) {
+        app.tooltip.render(app.client_w, app.client_h, m.titlebar_height, cp);
+    }
     app.context_menu.render(cp, platform.timeMs(), platform.c.sweep_animations_enabled());
 }
 
@@ -251,75 +252,5 @@ fn renderIntelliSenseOverlays(
                 cp,
             );
         }
-    }
-}
-
-fn renderPointerTooltip(app: *const App, cp: theme.ChromePalette) void {
-    if (app.context_menu.is_open or app.active_dialog != .none) return;
-    if (app.terminal_link_hover) |hit| {
-        const term = app.findTerminal(hit.terminal_id) orelse return;
-        if (app.terminal_link_press != null or hit.viewport_revision != term.viewport_revision) return;
-        if (app.panes.zoomed_pane_id) |zoomed| {
-            if (zoomed != hit.pane_id) return;
-        }
-        const pane = app.panes.findLeaf(hit.pane_id) orelse return;
-        const col = hit.link.cells.start % term.snapshot_cols;
-        const row = hit.link.cells.start / term.snapshot_cols;
-        drawPointerTooltip(app, .{
-            .x = pane.bounds.x + app_mod.terminal_pad_x + @as(f32, @floatFromInt(col)) * app.term_cell_w,
-            .y = pane.bounds.y + app_mod.terminal_pad_y + @as(f32, @floatFromInt(row)) * app.term_cell_h,
-            .width = app.term_cell_w,
-            .height = app.term_cell_h,
-        }, app.terminal_link_uri[0..hit.link.uri_len], "", cp, 520);
-    } else if (app.terminal_hover) |hit| {
-        if (app.terminal_press != null) return;
-        const pane = app.panes.findLeaf(hit.pane_id) orelse return;
-        if (pane.kind != .terminal) return;
-        const btn = hit.button.bounds(pane.bounds) orelse return;
-        const info = hit.button.tooltip();
-        drawPointerTooltip(app, btn, info.label, info.shortcut, cp, 520);
-    } else if (app.hovered_sidebar_action) |kind| {
-        if (app.pressed_sidebar_btn != null) return;
-        const label = switch (kind) {
-            .header_refresh => "Refresh File Tree",
-            .header_close_folder => "Close Folder",
-            else => return,
-        };
-        const sidebar = ui_layout.sidebarRect(app);
-        const i = std.mem.indexOfScalar(SidebarActionKind, &app_mod.sidebar_header_actions, kind).?;
-        const act_y = sidebar.y + (app.settings.metrics().titlebar_height - 20.0) * 0.5;
-        drawPointerTooltip(app, .{ .x = render_sidebar.headerActionX(sidebar.width, @intCast(i)), .y = act_y, .width = 20, .height = 20 }, label, "", cp, 520);
-    } else if (app.tab_bar.hovered == .new_tab and app.tab_bar.pressed == .none) {
-        drawPointerTooltip(app, .{ .x = app.tab_bar.newTabX(), .y = app.tab_bar.height * 0.5 - 13, .width = 28, .height = 26 }, "New Tab", "Ctrl+N", cp, 520);
-    } else if (platform.c.sweep_window_is_active()) {
-        if (app.tab_bar.pathTooltip(app.docs.items)) |tip| {
-            drawPointerTooltip(app, .{ .x = tip.x, .y = 0, .width = app.tab_bar.width, .height = app.tab_bar.height }, tip.path, "", cp, app.client_w);
-        }
-    }
-}
-
-fn drawPointerTooltip(app: *const App, btn: Rect, label: []const u8, shortcut: []const u8, cp: theme.ChromePalette, width_limit: f32) void {
-    const sc_w: f32 = if (shortcut.len > 0) platform.measureTextUi(shortcut, 4) + 10.0 else 0.0;
-    const gap: f32 = if (sc_w > 0) 8.0 else 0.0;
-    const max_label_w = @max(0, @min(width_limit, app.client_w - 24 - sc_w - gap));
-    const label_w = @min(max_label_w, platform.measureTextUi(label, 4));
-    const w = label_w + gap + sc_w + 16.0;
-    const h: f32 = 24.0;
-    const m = app.settings.metrics();
-    const x = std.math.clamp(btn.x + btn.width * 0.5 - w * 0.5, 4.0, @max(4.0, app.client_w - w - 4.0));
-    const above_y = btn.y - h - 5.0;
-    const y = if (above_y >= m.titlebar_height + 2.0) above_y else btn.y + btn.height + 5.0;
-
-    const bg = theme.mix(cp.pane_bg, cp.text_primary, 0.05);
-    const border = theme.mix(bg, cp.text_primary, 0.18);
-    platform.drawRoundedRect(x - 2.0, y - 1.0, w + 4.0, h + 4.0, 7.0, 0, 0x000000, 38);
-    platform.drawRoundedRect(x, y, w, h, 5.0, 0, bg, 255);
-    platform.drawRoundedRect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 4.5, 1.0, border, 255);
-
-    platform.drawTextUi(x + 8.0, y + 4.0, label_w + 2.0, 16.0, label, 4, cp.text_primary, 245);
-    if (sc_w > 0) {
-        const sx = x + 8.0 + label_w + gap;
-        platform.drawRoundedRect(sx, y + 4.0, sc_w, 16.0, 3.5, 0, theme.mix(bg, cp.text_primary, 0.10), 255);
-        platform.drawTextUi(sx + 5.0, y + 4.0, sc_w - 8.0, 16.0, shortcut, 4, cp.text_muted, 240);
     }
 }

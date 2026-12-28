@@ -389,6 +389,7 @@ fn onTick(ctx: ?*anyopaque) callconv(.c) void {
 
     if (app.tab_bar.tick(dt_s, anim_on)) any_anim = true;
     if (app.tab_bar.tickPath(dt_ms, anim_on)) any_anim = true;
+    if (app.tooltip.tick(dt_ms, anim_on)) any_anim = true;
     if (app.scrollbars.tick(now)) any_anim = true;
     if (app.context_menu.isAnimating(now_ms, anim_on)) any_anim = true;
 

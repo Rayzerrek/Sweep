@@ -193,6 +193,15 @@ pub const TabBarState = struct {
         return @max(self.width - 3 - close_w - 13, 1);
     }
 
+    pub fn closeButtonRect(self: *const TabBarState, idx: usize) ?pane_tree.Rect {
+        if (self.width < 4 or idx < self.first or idx >= self.first + self.count) return null;
+        const tab_y: f32 = 6;
+        const tab_h = @max(self.height - 6, 18);
+        const cy = tab_y + tab_h * 0.5;
+        const cx = self.tabX(idx) + self.width - 13;
+        return .{ .x = cx - 9, .y = cy - 9, .width = 18, .height = 18 };
+    }
+
     pub fn pathTooltip(self: *const TabBarState, docs: []const *Document) ?struct { x: f32, path: []const u8 } {
         if (!self.path_tooltip_ready) return null;
         const target = self.path_visible orelse return null;

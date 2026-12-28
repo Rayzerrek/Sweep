@@ -29,6 +29,7 @@ const TerminalLinkHit = app_mod.TerminalLinkHit;
 pub fn onScroll(ctx: ?*anyopaque, delta_y: i32, delta_x: i32, x: f32, y: f32, mods: u32) callconv(.c) void {
     const app: *App = @ptrCast(@alignCast(ctx.?));
     ui_layout.dismissTabPath(app);
+    ui_layout.dismissPointerTooltip(app);
     if (app.completion_popup) |popup| {
         if (delta_y != 0 and popup.bounds.contains(x, y)) {
             const steps: usize = @max(1, @abs(@divTrunc(delta_y, 120))) * 3;
@@ -283,6 +284,7 @@ pub fn onCancelInput(ctx: ?*anyopaque) callconv(.c) void {
     lifecycle_terminal.setTerminalPaneHover(app, null);
     lifecycle_terminal.clearTerminalLinkHover(app);
     ui_layout.dismissTabPath(app);
+    ui_layout.dismissPointerTooltip(app);
     if (app.tab_bar.setHover(.none)) platform.c.sweep_window_invalidate();
 }
 
@@ -639,7 +641,10 @@ fn handleEditorMouseDown(app: *App, leaf: *const PaneSlot, clicks: u32, x: f32, 
 pub fn onMouseButton(ctx: ?*anyopaque, btn: u32, down: bool, clicks: u32, x: f32, y: f32, mods: u32) callconv(.c) void {
     const app: *App = @ptrCast(@alignCast(ctx.?));
     defer lifecycle_workspace.resumeWorkspaceIndex(app);
-    if (down) ui_layout.dismissTabPath(app);
+    if (down) {
+        ui_layout.dismissTabPath(app);
+        ui_layout.dismissPointerTooltip(app);
+    }
     if (btn == 0 and handleCompletionMouseButton(app, down, x, y)) return;
     if (down) {
         ui_lsp.dismissCompletion(app);
@@ -1049,6 +1054,7 @@ pub fn onMouseMove(ctx: ?*anyopaque, x: f32, y: f32, mods: u32) callconv(.c) u32
         }
         if (popup.containsAny(x, y)) {
             lifecycle_terminal.clearTerminalLinkHover(app);
+            ui_layout.syncPointerTooltip(app);
             return platform.c.SWEEP_CURSOR_ARROW;
         }
     }
@@ -1056,9 +1062,13 @@ pub fn onMouseMove(ctx: ?*anyopaque, x: f32, y: f32, mods: u32) callconv(.c) u32
         lifecycle_terminal.setTerminalHover(app, null);
         lifecycle_terminal.setTerminalPaneHover(app, null);
         lifecycle_terminal.clearTerminalLinkHover(app);
+        ui_layout.dismissPointerTooltip(app);
         return platform.c.SWEEP_CURSOR_ARROW;
     }
-    if (handleActiveDrag(app, x, y, mods)) |cursor| return cursor;
+    if (handleActiveDrag(app, x, y, mods)) |cursor| {
+        ui_layout.dismissPointerTooltip(app);
+        return cursor;
+    }
 
     const sb_w = ui_layout.effectiveSidebarWidth(app);
     const sb_target = updateChromeHover(app, x, y, sb_w);
@@ -1069,6 +1079,7 @@ pub fn onMouseMove(ctx: ?*anyopaque, x: f32, y: f32, mods: u32) callconv(.c) u32
     const terminal_hit = if (pane) |leaf| lifecycle_terminal.terminalButtonAt(leaf, x, y) else null;
     lifecycle_terminal.setTerminalHover(app, terminal_hit);
     const over_link = lifecycle_terminal.updateTerminalLinkHover(app, if (!in_term_pill and app.terminal_press == null) pane else null, x, y);
+    ui_layout.syncPointerTooltip(app);
     if (in_term_pill or terminal_hit != null or app.terminal_press != null) return platform.c.SWEEP_CURSOR_ARROW;
 
     if (sb_target != .none) return platform.c.SWEEP_CURSOR_ARROW;
