@@ -358,7 +358,7 @@ static void computeDialogBounds(RECT& outRect) {
         break;
     case SWEEP_DIALOG_SETTINGS:
         state.width = 620.0f;
-        state.height = 696.0f;
+        state.height = 608.0f;
         break;
     case SWEEP_DIALOG_CONFIRM_CLOSE:
     case SWEEP_DIALOG_CONFIRM_DELETE:
@@ -645,11 +645,10 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     InvalidateRect(reinterpret_cast<HWND>(lp), nullptr, FALSE);
                     break;
                 }
-            } else if (id == idSetTheme || id == idSetFontFamily || id == idSetWordWrap || id == idShellDefault) {
+            } else if (id == idSetTheme || id == idSetFontFamily || id == idShellDefault) {
                 const HWND combo = reinterpret_cast<HWND>(lp);
                 int& savedSel = id == idSetTheme ? state.themeSelectionOnOpen
-                    : id == idSetFontFamily ? state.fontSelectionOnOpen
-                    : id == idSetWordWrap ? state.wordWrapSelectionOnOpen : state.shellSelectionOnOpen;
+                    : id == idSetFontFamily ? state.fontSelectionOnOpen : state.shellSelectionOnOpen;
                 const int selection = static_cast<int>(SendMessageW(combo, CB_GETCURSEL, 0, 0));
                 if (code == CBN_DROPDOWN) {
                     savedSel = selection;
@@ -670,12 +669,6 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             if (error) selectPreferredShell();
                             else state.preferredShell = static_cast<uint32_t>(choice);
                             showShellError(error);
-                        }
-                    } else if (id == idSetWordWrap) {
-                        // Combo rows are listed in SweepUserSettings::word_wrap order.
-                        if (state.settings.word_wrap != static_cast<uint32_t>(selection)) {
-                            state.settings.word_wrap = static_cast<uint32_t>(selection);
-                            changed = true;
                         }
                     } else if (id == idSetTheme) {
                         const uint32_t wantMode = (selection == 0) ? 2u : (selection == 1 ? 0u : 1u);
@@ -929,7 +922,6 @@ extern "C" int sweep_dialog_open(SweepDialogRequest req) {
     resetListScrollState();
     state.themeSelectionOnOpen = -1;
     state.fontSelectionOnOpen = -1;
-    state.wordWrapSelectionOnOpen = -1;
     state.shellSelectionOnOpen = -1;
     state.shellCount = 0;
     state.shellFormOpen = false;

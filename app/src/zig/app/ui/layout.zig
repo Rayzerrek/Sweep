@@ -198,12 +198,11 @@ pub fn forgetPreferredColumns(app: *App) void {
 }
 
 fn wrapColumns(app: *const App, doc: *const Document, viewport_w: f32) ?u16 {
-    if (app.settings.word_wrap == .off or !wrap.supports(&doc.table)) return null;
+    if (!app.settings.word_wrap or !wrap.supports(&doc.table)) return null;
     const available = viewport_w - gutterWidth(app, doc) - app.settings.metrics().code_padding_left - 16;
     const fit: u16 = @intFromFloat(std.math.clamp(@floor(available / app.ed_cell_w), 3, 4096));
     // Fit within the moving pane without spending a cold reflow on every frame.
-    const viewport_cols = if (app.sidebar_anim_active and fit > 8) fit - fit % 8 else fit;
-    return std.math.clamp(app.settings.word_wrap.column(doc.print_width, viewport_cols) orelse return null, 3, 4096);
+    return if (app.sidebar_anim_active and fit > 8) fit - fit % 8 else fit;
 }
 
 /// Horizontal content extent. Wrapped rows can still overflow the pane when

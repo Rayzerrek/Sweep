@@ -51,9 +51,7 @@ typedef struct {
     uint32_t terminal_font_size;
     uint32_t tab_size;
     bool insert_spaces;
-    uint32_t print_width;
-    bool show_print_width_guide;
-    uint32_t word_wrap; // 0 = off, 1 = viewport, 2 = print width, 3 = bounded
+    bool word_wrap;
     bool show_line_numbers;
     bool highlight_active_line;
     bool cursor_blink;

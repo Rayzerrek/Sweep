@@ -18,9 +18,10 @@ pub const Row = struct {
     end_with_eol: usize,
     continuation: bool = false,
     last: bool = true,
+    indent_cols: u16 = 0,
 
     pub fn indent(self: Row) usize {
-        return if (self.continuation) continuation_indent else 0;
+        return if (self.continuation) self.indent_cols else 0;
     }
 
     pub fn containsCaret(self: Row, offset: usize) bool {
@@ -91,7 +92,7 @@ fn logicalRow(table: *const PieceTable, index: usize, line: usize) Row {
     return .{ .index = index, .line = line, .start = range.start, .end = range.end, .end_with_eol = range.end_with_eol };
 }
 
-const Entry = struct { line: u32, first: u32, count: u32 };
+const Entry = struct { line: u32, first: u32, count: u32, indent: u16 = continuation_indent };
 const Dirty = struct { start: usize, old_end: usize, new_end: usize };
 const Key = struct { cols: usize, tab_size: u8 };
 
@@ -129,6 +130,7 @@ const Cache = struct {
             .end_with_eol = if (last) range.end_with_eol else end,
             .continuation = within != 0,
             .last = last,
+            .indent_cols = item.indent,
         };
     }
 
@@ -163,21 +165,33 @@ const Cache = struct {
                 _ = table.copyRange(range.start, range.end, scratch.bytes.items);
                 break :blk scratch.bytes.items;
             };
+            const lead_cols = leadingIndentCols(bytes, key.tab_size);
+            const max_indent = if (key.cols > 12) @min(key.cols / 2, key.cols - 8) else @min(continuation_indent, key.cols -| 1);
+            const wrap_indent: u16 = @intCast(@min(lead_cols + continuation_indent, max_indent));
+            const first_non_ws = blk: {
+                for (bytes, 0..) |b, i| {
+                    if (b != ' ' and b != '\t') break :blk i;
+                }
+                break :blk bytes.len;
+            };
             const first_new = scratch.breaks.items.len;
             var pos: usize = 0;
             var cols = key.cols;
             while (pos < bytes.len) {
                 const fit = visual.fittingPrefix(bytes[pos..], cols, key.tab_size);
                 if (pos + fit == bytes.len) break;
-                // Prefer a nearby word boundary, but hard-wrap identifiers/URLs.
-                var split = fit;
-                while (split > fit / 2 and bytes[pos + split - 1] != ' ' and bytes[pos + split - 1] != '\t') split -= 1;
-                pos += if (split > fit / 2) split else fit;
+                const split = chooseWrapSplit(bytes[pos..], fit, if (pos == 0) first_non_ws else 0);
+                pos += split;
                 try scratch.breaks.append(gpa, @intCast(pos));
-                cols = key.cols - continuation_indent;
+                cols = @max(1, key.cols - wrap_indent);
             }
             const n = scratch.breaks.items.len - first_new;
-            if (n != 0) try scratch.lines.append(gpa, .{ .line = @intCast(line), .first = @intCast(first + first_new), .count = @intCast(n) });
+            if (n != 0) try scratch.lines.append(gpa, .{
+                .line = @intCast(line),
+                .first = @intCast(first + first_new),
+                .count = @intCast(n),
+                .indent = wrap_indent,
+            });
         }
 
         try self.lines.ensureUnusedCapacity(gpa, scratch.lines.items.len -| (to - from));
@@ -194,6 +208,52 @@ const Cache = struct {
         self.dirty = null;
     }
 };
+
+fn leadingIndentCols(bytes: []const u8, tab_size: u8) usize {
+    var col: usize = 0;
+    const tab = @max(@as(usize, tab_size), 1);
+    for (bytes) |b| {
+        if (b == ' ') {
+            col += 1;
+        } else if (b == '\t') {
+            col += tab - (col % tab);
+        } else {
+            break;
+        }
+    }
+    return col;
+}
+
+fn isWrapDelimiter(b: u8) bool {
+    return switch (b) {
+        ',', ';', ':', '(', '[', '{', '/', '\\', '.', '=', '?', '&', '|', '+', '-', '*', '<', '>' => true,
+        else => false,
+    };
+}
+
+fn chooseWrapSplit(slice: []const u8, fit: usize, min_ws_after: usize) usize {
+    const half = fit / 2;
+    // Tier 1: whitespace in the right half, skipping leading indentation on row 0.
+    var split = fit;
+    while (split > half) : (split -= 1) {
+        const b = slice[split - 1];
+        if ((b == ' ' or b == '\t') and split - 1 > min_ws_after) return split;
+    }
+    // Tier 2: code/path delimiter in the right half.
+    split = fit;
+    while (split > half) : (split -= 1) {
+        if (isWrapDelimiter(slice[split - 1]) and split - 1 >= min_ws_after) return split;
+    }
+    // Tier 1b: earlier whitespace down to one third of the row before hard-wrapping.
+    const third = @max(@as(usize, 1), fit / 3);
+    split = half;
+    while (split > third) : (split -= 1) {
+        const b = slice[split - 1];
+        if ((b == ' ' or b == '\t') and split - 1 > min_ws_after) return split;
+    }
+    // Tier 3: hard wrap when no clean boundary is nearby.
+    return fit;
+}
 
 const Scratch = struct {
     bytes: std.ArrayList(u8) = .empty,
@@ -352,4 +412,45 @@ test "minimum wrap width makes progress across wide glyphs, tabs, and combining 
         expected_start = r.end;
     }
     try std.testing.expectEqual(text.len, expected_start);
+}
+
+test "smart wrap breaks at code and path delimiters" {
+    const gpa = std.testing.allocator;
+    const call = "foo.bar(alpha,beta,gamma)";
+    var call_table = try PieceTable.initFromBytes(gpa, call);
+    defer call_table.deinit(gpa);
+    const call_view = CacheSet.prepare(&call_table, gpa, 16, 4);
+    try std.testing.expect(call_view.count() >= 2);
+    const r0 = call_view.rowAt(0);
+    const r1 = call_view.rowAt(1);
+    try std.testing.expect(isWrapDelimiter(call[r0.end - 1]));
+    try std.testing.expectEqual(r0.end, r1.start);
+
+    const path = "C:\\Users\\dev\\projects\\sweep\\src\\main.zig";
+    var path_table = try PieceTable.initFromBytes(gpa, path);
+    defer path_table.deinit(gpa);
+    const path_view = CacheSet.prepare(&path_table, gpa, 24, 4);
+    try std.testing.expect(path_view.count() >= 2);
+    const pr0 = path_view.rowAt(0);
+    try std.testing.expectEqual(@as(u8, '\\'), path[pr0.end - 1]);
+}
+
+test "smart wrap applies hanging continuation indent and clamps deep nesting" {
+    const gpa = std.testing.allocator;
+    const indented = "    alpha beta gamma delta epsilon";
+    var table = try PieceTable.initFromBytes(gpa, indented);
+    defer table.deinit(gpa);
+    const view = CacheSet.prepare(&table, gpa, 20, 4);
+    try std.testing.expect(view.count() >= 2);
+    try std.testing.expectEqual(@as(usize, 0), view.rowAt(0).indent());
+    try std.testing.expectEqual(@as(usize, 6), view.rowAt(1).indent());
+    try std.testing.expectEqual(@as(u8, ' '), indented[view.rowAt(0).end - 1]);
+
+    const deep = "                alpha beta gamma delta";
+    var deep_table = try PieceTable.initFromBytes(gpa, deep);
+    defer deep_table.deinit(gpa);
+    const deep_view = CacheSet.prepare(&deep_table, gpa, 20, 4);
+    try std.testing.expect(deep_view.count() >= 2);
+    // Deep indentation is clamped to min(cols / 2, cols - 8) = 10.
+    try std.testing.expectEqual(@as(usize, 10), deep_view.rowAt(1).indent());
 }

@@ -146,8 +146,6 @@ pub const Document = struct {
     max_line_w: f32,
     tab_size: u8,
     insert_spaces: bool,
-    /// Column of the print-width guide; null when `.editorconfig` sets `max_line_length = off`.
-    print_width: ?u16 = 80,
     editorconfig: editorconfig_mod.Options = .{},
     auto_closing_brackets: bool,
     auto_indent: bool,

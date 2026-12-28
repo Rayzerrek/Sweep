@@ -201,7 +201,6 @@ fn readEditor(state: *State, editor: *Settings, tab_size_set: *bool) !void {
             },
             .editor_font_size => editor.editor_font_size = try readInteger(u8, state, 9, 32),
             .terminal_font_size => editor.terminal_font_size = try readInteger(u8, state, 9, 32),
-            .print_width => editor.print_width = try readInteger(u16, state, settings_mod.min_print_width, settings_mod.max_print_width),
             .tab_size => {
                 editor.tab_size = try readInteger(u8, state, 2, 8);
                 tab_size_set.* = true;
@@ -212,10 +211,17 @@ fn readEditor(state: *State, editor: *Settings, tab_size_set: *bool) !void {
                 if (!(width >= 140 and width <= 480)) return error.InvalidConfigValue;
                 editor.sidebar_width = @floatCast(width);
             },
-            // Booleans predate the VS Code modes and keep working.
+            // Legacy VS Code string modes map onto automatic wrapping.
             .word_wrap => editor.word_wrap = switch (lua.lua_type(state, -1)) {
-                lua.LUA_TBOOLEAN => if (lua.lua_toboolean(state, -1) != 0) .on else .off,
-                lua.LUA_TSTRING => settings_mod.WordWrap.parse(readString(state, -1)) orelse return error.InvalidConfigValue,
+                lua.LUA_TBOOLEAN => lua.lua_toboolean(state, -1) != 0,
+                lua.LUA_TSTRING => blk: {
+                    const name = readString(state, -1);
+                    if (std.mem.eql(u8, name, "off")) break :blk false;
+                    if (std.mem.eql(u8, name, "on") or
+                        std.mem.eql(u8, name, "wordWrapColumn") or
+                        std.mem.eql(u8, name, "bounded")) break :blk true;
+                    return error.InvalidConfigValue;
+                },
                 else => return error.InvalidConfigValue,
             },
             inline else => |field| @field(editor, @tagName(field)) = try readBool(state),
@@ -252,7 +258,7 @@ test "Lua overrides application settings and preserves omitted defaults" {
         \\    font_family = 'JetBrains Mono', editor_font_size = base_size + 1,
         \\    terminal_font_size = 12, tab_size = 4, sidebar_width = 240.5,
         \\    show_line_numbers = false, cursor_blink = false, word_wrap = false,
-        \\    format_on_save = false, print_width = 120, show_print_width_guide = false,
+        \\    format_on_save = false,
         \\  },
         \\  ignored = true, [1] = false,
         \\}
@@ -266,19 +272,17 @@ test "Lua overrides application settings and preserves omitted defaults" {
     try std.testing.expectEqual(@as(u8, 4), config.editor.tab_size);
     try std.testing.expect(config.tab_size_set);
     try std.testing.expectEqual(@as(f32, 240.5), config.editor.sidebar_width);
-    try std.testing.expect(!config.editor.show_line_numbers and !config.editor.cursor_blink and config.editor.word_wrap == .off);
+    try std.testing.expect(!config.editor.show_line_numbers and !config.editor.cursor_blink and !config.editor.word_wrap);
     try std.testing.expect(!config.editor.format_on_save);
-    try std.testing.expectEqual(@as(u16, 120), config.editor.print_width);
-    try std.testing.expect(!config.editor.show_print_width_guide);
     try std.testing.expect(config.editor.insert_spaces and config.editor.highlight_active_line and config.editor.show_sidebar);
 }
 
-test "Lua word_wrap accepts VS Code modes and legacy booleans" {
-    const Mode = settings_mod.WordWrap;
-    try std.testing.expectEqual(Mode.on, (try evaluate("return { editor = { word_wrap = true } }")).editor.word_wrap);
-    try std.testing.expectEqual(Mode.off, (try evaluate("return { editor = { word_wrap = 'off' } }")).editor.word_wrap);
-    try std.testing.expectEqual(Mode.word_wrap_column, (try evaluate("return { editor = { word_wrap = 'wordWrapColumn' } }")).editor.word_wrap);
-    try std.testing.expectEqual(Mode.bounded, (try evaluate("return { editor = { word_wrap = 'bounded' } }")).editor.word_wrap);
+test "Lua word_wrap accepts booleans and legacy VS Code mode strings" {
+    try std.testing.expect((try evaluate("return { editor = { word_wrap = true } }")).editor.word_wrap);
+    try std.testing.expect(!(try evaluate("return { editor = { word_wrap = 'off' } }")).editor.word_wrap);
+    try std.testing.expect((try evaluate("return { editor = { word_wrap = 'on' } }")).editor.word_wrap);
+    try std.testing.expect((try evaluate("return { editor = { word_wrap = 'wordWrapColumn' } }")).editor.word_wrap);
+    try std.testing.expect((try evaluate("return { editor = { word_wrap = 'bounded' } }")).editor.word_wrap);
 }
 
 test "Lua selects a light appearance and can disable syntax highlighting" {
@@ -319,8 +323,6 @@ test "Lua rejects malformed configuration and cannot access standard libraries" 
     try std.testing.expectError(error.InvalidConfigValue, evaluate("return { editor = { word_wrap = 1 } }"));
     try std.testing.expectError(error.InvalidConfigValue, evaluate("return { editor = { tab_size = '2' } }"));
     try std.testing.expectError(error.InvalidConfigValue, evaluate("return { editor = { tab_size = 0 } }"));
-    try std.testing.expectError(error.InvalidConfigValue, evaluate("return { editor = { print_width = 39 } }"));
-    try std.testing.expectError(error.InvalidConfigValue, evaluate("return { editor = { print_width = 241 } }"));
     try std.testing.expectError(error.ConfigRuntimeError, evaluate("return io.open('other.lua')"));
     try std.testing.expectError(error.ConfigSyntaxError, evaluate("\x1bLua"));
 }
