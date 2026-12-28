@@ -94,7 +94,7 @@ pub fn syncPlatformThemeAndMetrics(app: *const App) void {
     }
     const sb_w = effectiveSidebarWidth(app);
     const drag_start = if (app.tab_bar.width > 0) app.tab_bar.captionStart() else sb_w + 180.0;
-    platform.c.sweep_window_set_caption_drag_region(sb_w, drag_start, 138.0, app.settings.metrics().titlebar_height);
+    platform.c.sweep_window_set_caption_drag_region(sidebarCaptionDragEndX(app), drag_start, 138.0, app.settings.metrics().titlebar_height);
     for (app.terminals.items) |term| {
         term.applyTheme(t);
     }
@@ -161,13 +161,22 @@ pub fn workspaceRect(app: *const App) Rect {
     return .{ .x = x, .y = y, .width = w, .height = h };
 }
 
+pub fn sidebarHeaderActionX(width: f32, action: u8) f32 {
+    return width - 96.0 + 22.0 * @as(f32, @floatFromInt(action));
+}
+
+pub fn sidebarCaptionDragEndX(app: *const App) f32 {
+    const sb_w = effectiveSidebarWidth(app);
+    if (sb_w <= 10.0 or app.tree.root_path == null) return 0.0;
+    return @max(0.0, sidebarHeaderActionX(sb_w, 0) - 4.0);
+}
+
 pub fn sidebarRect(app: *const App) Rect {
-    const m = app.settings.metrics();
     return .{
         .x = 0,
-        .y = m.titlebar_height,
+        .y = 0,
         .width = effectiveSidebarWidth(app),
-        .height = @max(app.client_h - m.titlebar_height, 0),
+        .height = @max(app.client_h, 0),
     };
 }
 
@@ -200,7 +209,7 @@ pub fn forgetPreferredColumns(app: *App) void {
 }
 
 fn wrapColumns(app: *const App, doc: *const Document, viewport_w: f32) ?u16 {
-    if (!app.settings.word_wrap or !wrap.supports(&doc.table)) return null;
+    if (!app.settings.word_wrap or app.ed_cell_w <= 0 or !wrap.supports(&doc.table)) return null;
     const available = viewport_w - gutterWidth(app, doc) - app.settings.metrics().code_padding_left - 16;
     const fit: u16 = @intFromFloat(std.math.clamp(@floor(available / app.ed_cell_w), 3, 4096));
     // Fit within the moving pane without spending a cold reflow on every frame.
@@ -307,9 +316,10 @@ pub fn editorHMetrics(app: *const App, leaf: *const PaneSlot, doc: *Document, ho
 
 pub fn sidebarScrollMetrics(app: *const App, hover_t: f32) scrollbar_mod.Metrics {
     const sr = sidebarRect(app);
+    const header_h = app.settings.metrics().titlebar_height;
     const extra: usize = if (app.sidebar_inline_kind == .new_file or app.sidebar_inline_kind == .new_folder) 1 else 0;
     const rows: f32 = @floatFromInt(app.tree.visible_indices.items.len + extra);
-    const vp = Rect{ .x = sr.x, .y = sr.y + 34.0, .width = @max(sr.width - 4.0, 0.0), .height = @max(sr.height - 34.0, 0.0) };
+    const vp = Rect{ .x = sr.x, .y = sr.y + header_h, .width = @max(sr.width - 4.0, 0.0), .height = @max(sr.height - header_h, 0.0) };
     return scrollbar_mod.computeVertical(vp, rows * 24.0 + 8.0, app.sidebar_scroll, hover_t, false);
 }
 

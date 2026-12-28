@@ -103,10 +103,13 @@ pub const TabBarState = struct {
     }
 
     pub fn hitTest(self: *const TabBarState, x: f32, y: f32) Hit {
+        if (self.count == 0 or self.width <= 0 or y < 6 or y >= self.height) return .none;
         const nx = self.newTabX();
-        if (y >= 6 and y < self.height - 6 and x >= nx and x < nx + new_tab_w) return .new_tab;
-        if (y < 6 or y >= self.height or x < self.start_x or x >= self.tabsEnd() or self.width <= 0) return .none;
-        const idx = self.first + @as(usize, @intFromFloat(@floor((x - self.start_x) / self.width)));
+        if (y < self.height - 6 and x >= nx and x < nx + new_tab_w) return .new_tab;
+        if (x < self.start_x or x >= self.tabsEnd()) return .none;
+        const slot: usize = @intFromFloat(@floor((x - self.start_x) / self.width));
+        if (slot >= self.count) return .none;
+        const idx = self.first + slot;
         const tx = self.tabX(idx);
         if (x >= tx + self.width - close_w) return .{ .close = idx };
         return .{ .tab = idx };
@@ -192,13 +195,22 @@ pub const TabBarState = struct {
     }
 
     pub fn dragMove(self: *TabBarState, docs: []*Document, x: f32, anim_enabled: bool) bool {
-        const id = self.drag_id orelse return false;
-        const idx = self.active orelse return false;
-        if (idx >= docs.len or docs[idx].id != id) return false;
-        if (self.drag_x == null and @abs(x - self.drag_start) < 6) return false;
+        const result = self.dragMoveStep(docs, x, anim_enabled);
+        if (result.animate) platform.c.sweep_window_request_animation_frame();
+        return result.changed;
+    }
+
+    fn dragMoveStep(self: *TabBarState, docs: []*Document, x: f32, anim_enabled: bool) struct { changed: bool, animate: bool } {
+        if (self.count == 0 or self.width <= 0 or docs.len == 0) return .{ .changed = false, .animate = false };
+        const id = self.drag_id orelse return .{ .changed = false, .animate = false };
+        const idx = self.active orelse return .{ .changed = false, .animate = false };
+        if (idx >= docs.len or docs[idx].id != id) return .{ .changed = false, .animate = false };
+        if (self.drag_x == null and @abs(x - self.drag_start) < 6) return .{ .changed = false, .animate = false };
         const left = std.math.clamp(x - self.drag_grab, self.start_x, self.tabsEnd() - self.width);
-        const next = self.first + @as(usize, @intFromFloat(@round((left - self.start_x) / self.width)));
+        const max_idx = @min(self.first + self.count - 1, docs.len - 1);
+        const next = @min(self.first + @as(usize, @intFromFloat(@round((left - self.start_x) / self.width))), max_idx);
         const changed = self.drag_x != left or next != idx;
+        var animate = false;
         self.drag_x = left;
         if (idx != next) {
             const doc = docs[idx];
@@ -209,7 +221,7 @@ pub const TabBarState = struct {
                         const slot = k - self.first;
                         if (slot < self.slot_offsets.len) self.slot_offsets[slot].pos += self.width;
                     }
-                    platform.c.sweep_window_request_animation_frame();
+                    animate = true;
                 }
             } else {
                 std.mem.copyBackwards(*Document, docs[next + 1 .. idx + 1], docs[next..idx]);
@@ -218,13 +230,13 @@ pub const TabBarState = struct {
                         const slot = k - self.first;
                         if (slot < self.slot_offsets.len) self.slot_offsets[slot].pos -= self.width;
                     }
-                    platform.c.sweep_window_request_animation_frame();
+                    animate = true;
                 }
             }
             docs[next] = doc;
             self.active = next;
         }
-        return changed;
+        return .{ .changed = changed, .animate = animate };
     }
 
     pub fn clearPress(self: *TabBarState) bool {
@@ -267,10 +279,12 @@ pub const TabBarState = struct {
         pane_alpha: u8,
         connected_to_pane: bool,
     ) void {
+        if (self.width < 4) return;
         const has_backdrop = backdrop_mode != platform.c.SWEEP_BACKDROP_OFF;
         const is_acrylic = backdrop_mode == platform.c.SWEEP_BACKDROP_ACRYLIC;
         const cy = self.height * 0.5;
-        for (self.first..self.first + self.count) |idx| {
+        const visible_end = @min(self.first + self.count, docs.len);
+        for (self.first..visible_end) |idx| {
             if (self.drag_x != null and self.active == idx) continue;
             const slot = idx - self.first;
             const offset = if (slot < self.slot_offsets.len) self.slot_offsets[slot].pos else 0;
@@ -296,8 +310,12 @@ pub const TabBarState = struct {
             self.drawTab(docs[idx], idx, tx, cp, backdrop_mode, window_active, pane_alpha, connected_to_pane);
         }
         if (self.drag_x) |x| {
-            if (self.active) |idx| self.drawTab(docs[idx], idx, x, cp, backdrop_mode, window_active, pane_alpha, connected_to_pane);
+            if (self.active) |idx| {
+                if (idx < docs.len) self.drawTab(docs[idx], idx, x, cp, backdrop_mode, window_active, pane_alpha, connected_to_pane);
+            }
         }
+
+        if (self.count == 0 or self.width <= 0) return;
 
         // New-tab button sits immediately to the right of the last visible tab.
         const nx = self.newTabX();
@@ -337,6 +355,7 @@ pub const TabBarState = struct {
         pane_alpha: u8,
         connected_to_pane: bool,
     ) void {
+        if (self.width < 4) return;
         const has_backdrop = backdrop_mode != platform.c.SWEEP_BACKDROP_OFF;
         const is_acrylic = backdrop_mode == platform.c.SWEEP_BACKDROP_ACRYLIC;
         const active = self.active == idx;
@@ -426,6 +445,29 @@ test "tab bar offsets from sidebar edge and hit-tests new tab button" {
     try std.testing.expectEqual(Hit.new_tab, tabs.hitTest(nx + 4, 20));
     try std.testing.expect(tabs.captionStart() > nx + new_tab_w);
     try std.testing.expectEqual(Hit.none, tabs.hitTest(tabs.captionStart() + 10, 20));
+}
+
+test "tab bar guards fractional boundary rounding and zero-width layouts" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.initFromFileBytes(gpa, 1, "C:\\proj\\main.zig", "");
+    defer doc.deinit(gpa);
+    const docs = &.{&doc};
+    var tabs: TabBarState = .{};
+    tabs.layout(docs, 1, 238.33333, 1280, 42, 138);
+    const end = tabs.tabsEnd();
+    try std.testing.expectEqual(Hit.none, tabs.hitTest(end, 20));
+    const just_below = std.math.nextAfter(f32, end, -std.math.inf(f32));
+    switch (tabs.hitTest(just_below, 20)) {
+        .tab, .close => |idx| try std.testing.expect(idx < docs.len),
+        .none, .new_tab => {},
+    }
+
+    tabs.layout(docs, 1, 238, 200, 42, 138);
+    try std.testing.expectEqual(@as(f32, 0), tabs.width);
+    try std.testing.expectEqual(Hit.none, tabs.hitTest(250, 20));
+    tabs.beginDrag(1, 0, 250);
+    var mutable_docs = [_]*Document{&doc};
+    try std.testing.expect(!tabs.dragMoveStep(&mutable_docs, 280, false).changed);
 }
 
 test "tab path fades in after dwell and reverses without restarting" {

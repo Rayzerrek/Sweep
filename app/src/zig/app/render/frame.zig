@@ -99,7 +99,7 @@ pub fn render(app: *App) void {
     } else false;
     ui_layout.updateTabLayout(app);
     app.tab_bar.render(app.docs.items, cp, backdrop_mode, platform.c.sweep_window_is_active(), pane_alpha, connected_to_pane);
-    platform.c.sweep_window_set_caption_drag_region(sb_w, app.tab_bar.captionStart(), 138.0, m.titlebar_height);
+    platform.c.sweep_window_set_caption_drag_region(ui_layout.sidebarCaptionDragEndX(app), app.tab_bar.captionStart(), 138.0, m.titlebar_height);
 
     renderIntelliSenseOverlays(app, focused_vp, cp, sp);
 
@@ -225,7 +225,8 @@ fn renderPointerTooltip(app: *const App, cp: theme.ChromePalette) void {
         };
         const sidebar = ui_layout.sidebarRect(app);
         const i = std.mem.indexOfScalar(SidebarActionKind, &app_mod.sidebar_header_actions, kind).?;
-        drawPointerTooltip(app, .{ .x = render_sidebar.headerActionX(sidebar.width, @intCast(i)), .y = sidebar.y + 6, .width = 20, .height = 20 }, label, "", cp, 520);
+        const act_y = sidebar.y + (app.settings.metrics().titlebar_height - 20.0) * 0.5;
+        drawPointerTooltip(app, .{ .x = render_sidebar.headerActionX(sidebar.width, @intCast(i)), .y = act_y, .width = 20, .height = 20 }, label, "", cp, 520);
     } else if (app.tab_bar.hovered == .new_tab and app.tab_bar.pressed == .none) {
         drawPointerTooltip(app, .{ .x = app.tab_bar.newTabX(), .y = app.tab_bar.height * 0.5 - 13, .width = 28, .height = 26 }, "New Tab", "Ctrl+N", cp, 520);
     } else if (platform.c.sweep_window_is_active()) {

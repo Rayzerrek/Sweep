@@ -179,7 +179,7 @@ const Cache = struct {
             var cols = key.cols;
             while (pos < bytes.len) {
                 const fit = visual.fittingPrefix(bytes[pos..], cols, key.tab_size);
-                if (pos + fit == bytes.len) break;
+                if (fit == 0 or pos + fit == bytes.len) break;
                 const split = chooseWrapSplit(bytes[pos..], fit, if (pos == 0) first_non_ws else 0);
                 pos += split;
                 try scratch.breaks.append(gpa, @intCast(pos));
@@ -232,6 +232,7 @@ fn isWrapDelimiter(b: u8) bool {
 }
 
 fn chooseWrapSplit(slice: []const u8, fit: usize, min_ws_after: usize) usize {
+    if (fit <= 1) return fit;
     const half = fit / 2;
     // Tier 1: whitespace in the right half, skipping leading indentation on row 0.
     var split = fit;
@@ -453,4 +454,31 @@ test "smart wrap applies hanging continuation indent and clamps deep nesting" {
     try std.testing.expect(deep_view.count() >= 2);
     // Deep indentation is clamped to min(cols / 2, cols - 8) = 10.
     try std.testing.expectEqual(@as(usize, 10), deep_view.rowAt(1).indent());
+}
+
+test "smart wrap handles whitespace-only lines, narrow widths, and Polish UTF-8" {
+    const gpa = std.testing.allocator;
+    const spaces: [64]u8 = @splat(' ');
+    var ws_table = try PieceTable.initFromBytes(gpa, &spaces);
+    defer ws_table.deinit(gpa);
+    for ([_]u16{ 3, 4, 12, 13 }) |cols| {
+        const view = CacheSet.prepare(&ws_table, gpa, cols, 4);
+        try std.testing.expect(view.count() >= 2);
+        try std.testing.expectEqual(spaces.len, view.rowAt(view.count() - 1).end);
+    }
+
+    const polish = "    zażółć gęślą jaźń,śćiągnij/ścieżka\\plik.zig";
+    var pl_table = try PieceTable.initFromBytes(gpa, polish);
+    defer pl_table.deinit(gpa);
+    for ([_]u16{ 3, 4, 12, 13 }) |cols| {
+        const view = CacheSet.prepare(&pl_table, gpa, cols, 4);
+        var pos: usize = 0;
+        for (0..view.count()) |i| {
+            const r = view.rowAt(i);
+            try std.testing.expectEqual(pos, r.start);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(polish[r.start..r.end]));
+            pos = r.end;
+        }
+        try std.testing.expectEqual(polish.len, pos);
+    }
 }
