@@ -3,7 +3,7 @@ authors = ["kacper"]
 channels = ["conda-forge"]
 name = "Sweep"
 platforms = ["win-64"]
-version = "0.3.0-preview1"
+version = "0.3.0-preview2"
 
 [tasks]
 fmt = { cmd = "zig fmt build.zig build.zig.zon src tools", cwd = "app" }
