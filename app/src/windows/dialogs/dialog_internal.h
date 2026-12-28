@@ -34,7 +34,8 @@ constexpr int idSetInsertSpaces = 143;
 constexpr int idSetLineNumbers = 144;
 constexpr int idSetActiveLine = 145;
 constexpr int idSetCursorBlink = 146;
-constexpr int idSetTransparentBg = 147;
+constexpr int idSetBackdrop = 147;
+constexpr int settingsBackdropRow = 9;
 constexpr int idSetWordWrap = 150;
 
 struct SettingsCheckBox {
@@ -50,7 +51,6 @@ constexpr SettingsCheckBox settingsCheckBoxes[] = {
     { idSetLineNumbers, 6, L"Line Numbers", &SweepUserSettings::show_line_numbers },
     { idSetActiveLine, 7, L"Active Line Highlight", &SweepUserSettings::highlight_active_line },
     { idSetCursorBlink, 8, L"Cursor Blink", &SweepUserSettings::cursor_blink },
-    { idSetTransparentBg, 9, L"Mica Backdrop", &SweepUserSettings::transparent_background },
 };
 
 constexpr int idSetTermFontSize = 151;
@@ -71,7 +71,7 @@ constexpr int idShellEmpty = 171;
 constexpr int idShellOptionFirst = 172;
 
 // Every owner-drawn combo box in the Settings dialog.
-constexpr int settingsComboIds[] = { idSetTheme, idSetFontFamily, idShellDefault };
+constexpr int settingsComboIds[] = { idSetTheme, idSetFontFamily, idSetBackdrop, idShellDefault };
 
 struct ShellOption {
     wchar_t label[256] = {};
@@ -97,7 +97,7 @@ inline int numericDigits(const NumericSetting& setting) {
 }
 
 constexpr int settingsEditorLastRow = [] {
-    int last = 0;
+    int last = settingsBackdropRow;
     for (const auto& check : settingsCheckBoxes) last = check.row > last ? check.row : last;
     for (const auto& setting : numericSettings) {
         if (setting.page == 0) last = setting.row > last ? setting.row : last;
@@ -177,6 +177,7 @@ struct DialogState {
     int settingsPage = 0; // 0=Editor, 1=Terminal
     int themeSelectionOnOpen = -1;
     int fontSelectionOnOpen = -1;
+    int backdropSelectionOnOpen = -1;
     int shellSelectionOnOpen = -1;
     ShellOption shells[SWEEP_SETTINGS_SHELL_COUNT] = {};
     size_t shellCount = 0;

@@ -38,7 +38,7 @@ pub fn makeUserSettingsStruct(app: *const App) platform.UserSettings {
     us.highlight_active_line = app.settings.highlight_active_line;
     us.cursor_blink = app.settings.cursor_blink;
     us.theme_mode = @backingInt(app.settings.theme);
-    us.transparent_background = app.settings.transparent_background;
+    us.backdrop_mode = @backingInt(app.settings.backdrop);
     @memcpy(&us.font_family, &app.settings.font_family);
     return us;
 }
@@ -346,9 +346,10 @@ pub fn onDialogEvent(
             app.settings.show_line_numbers = us.show_line_numbers;
             app.settings.highlight_active_line = us.highlight_active_line;
             app.settings.cursor_blink = us.cursor_blink;
-            if (app.settings.transparent_background != us.transparent_background) {
-                app.settings.transparent_background = us.transparent_background;
-                platform.c.sweep_window_set_transparent_background(us.transparent_background);
+            const new_backdrop = std.enums.fromInt(settings_mod.Backdrop, us.backdrop_mode) orelse app.settings.backdrop;
+            if (app.settings.backdrop != new_backdrop) {
+                app.settings.backdrop = new_backdrop;
+                platform.c.sweep_window_set_backdrop_mode(@backingInt(new_backdrop));
             }
             app.settings.setFontFamily(new_fam);
             const new_theme: theme.Choice = std.enums.fromInt(theme.Choice, us.theme_mode) orelse .auto;

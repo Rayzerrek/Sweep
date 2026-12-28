@@ -645,10 +645,11 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     InvalidateRect(reinterpret_cast<HWND>(lp), nullptr, FALSE);
                     break;
                 }
-            } else if (id == idSetTheme || id == idSetFontFamily || id == idShellDefault) {
+            } else if (id == idSetTheme || id == idSetFontFamily || id == idSetBackdrop || id == idShellDefault) {
                 const HWND combo = reinterpret_cast<HWND>(lp);
                 int& savedSel = id == idSetTheme ? state.themeSelectionOnOpen
-                    : id == idSetFontFamily ? state.fontSelectionOnOpen : state.shellSelectionOnOpen;
+                    : id == idSetFontFamily ? state.fontSelectionOnOpen
+                    : id == idSetBackdrop ? state.backdropSelectionOnOpen : state.shellSelectionOnOpen;
                 const int selection = static_cast<int>(SendMessageW(combo, CB_GETCURSEL, 0, 0));
                 if (code == CBN_DROPDOWN) {
                     savedSel = selection;
@@ -669,6 +670,12 @@ static LRESULT CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             if (error) selectPreferredShell();
                             else state.preferredShell = static_cast<uint32_t>(choice);
                             showShellError(error);
+                        }
+                    } else if (id == idSetBackdrop) {
+                        // Combo rows are listed in SweepBackdropMode order.
+                        if (state.settings.backdrop_mode != static_cast<uint32_t>(selection)) {
+                            state.settings.backdrop_mode = static_cast<uint32_t>(selection);
+                            changed = true;
                         }
                     } else if (id == idSetTheme) {
                         const uint32_t wantMode = (selection == 0) ? 2u : (selection == 1 ? 0u : 1u);
@@ -922,6 +929,7 @@ extern "C" int sweep_dialog_open(SweepDialogRequest req) {
     resetListScrollState();
     state.themeSelectionOnOpen = -1;
     state.fontSelectionOnOpen = -1;
+    state.backdropSelectionOnOpen = -1;
     state.shellSelectionOnOpen = -1;
     state.shellCount = 0;
     state.shellFormOpen = false;

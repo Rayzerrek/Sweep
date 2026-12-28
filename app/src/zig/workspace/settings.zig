@@ -23,9 +23,30 @@ pub const UiMetrics = struct {
     }
 };
 
+/// Windows 11 backdrop material; backing values match `SweepBackdropMode`.
+pub const Backdrop = enum(u8) {
+    off = 0,
+    mica = 1,
+    mica_alt = 2,
+    acrylic = 3,
+
+    pub fn parse(name: []const u8) ?Backdrop {
+        return names.get(name);
+    }
+
+    const names = std.StaticStringMap(Backdrop).initComptime(.{
+        .{ "off", .off },
+        .{ "none", .off },
+        .{ "mica", .mica },
+        .{ "mica_alt", .mica_alt },
+        .{ "micaAlt", .mica_alt },
+        .{ "acrylic", .acrylic },
+    });
+};
+
 pub const Settings = struct {
     theme: theme.Choice = .auto,
-    transparent_background: bool = true,
+    backdrop: Backdrop = .mica_alt,
     inactive_pane_dim: bool = true,
     mouse_hide_while_typing: bool = true,
     syntax_highlighting: bool = true,
@@ -75,4 +96,15 @@ test "settings defaults and metrics" {
     try std.testing.expectEqual(@as(f32, 232), s.metrics().sidebar_width);
     s.show_sidebar = false;
     try std.testing.expectEqual(@as(f32, 0), s.metrics().sidebar_width);
+    try std.testing.expectEqual(Backdrop.mica_alt, s.backdrop);
+}
+
+test "backdrop names parse into SweepBackdropMode values" {
+    try std.testing.expectEqual(Backdrop.off, Backdrop.parse("off").?);
+    try std.testing.expectEqual(Backdrop.off, Backdrop.parse("none").?);
+    try std.testing.expectEqual(Backdrop.mica, Backdrop.parse("mica").?);
+    try std.testing.expectEqual(Backdrop.mica_alt, Backdrop.parse("mica_alt").?);
+    try std.testing.expectEqual(Backdrop.mica_alt, Backdrop.parse("micaAlt").?);
+    try std.testing.expectEqual(Backdrop.acrylic, Backdrop.parse("acrylic").?);
+    try std.testing.expectEqual(@as(?Backdrop, null), Backdrop.parse("glass"));
 }

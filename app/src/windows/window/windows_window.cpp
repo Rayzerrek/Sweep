@@ -34,6 +34,9 @@
 #ifndef DWMSBT_MAINWINDOW
 #define DWMSBT_MAINWINDOW 2
 #endif
+#ifndef DWMSBT_TRANSIENTWINDOW
+#define DWMSBT_TRANSIENTWINDOW 3
+#endif
 #ifndef DWMSBT_TABBEDWINDOW
 #define DWMSBT_TABBEDWINDOW 4
 #endif
@@ -84,7 +87,8 @@ float gTermCellW = 8.0f, gTermCellH = 18.0f;
 float gTitlebarHeight = 42.0f;
 float gCaptionReserved = 138.0f;
 float gCaptionDragStartX = 280.0f;
-bool gTransparentBackground = true;
+uint32_t gRequestedBackdropMode = SWEEP_BACKDROP_MICA_ALT;
+uint32_t gActiveBackdropMode = SWEEP_BACKDROP_OFF;
 bool gBackdropActive = false;
 bool gAnimScheduled = false;
 bool gAnimTimerArmed = false;
@@ -377,20 +381,37 @@ void applyDwmWindowFrame(HWND hwnd) {
     DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
     COLORREF border = RGB((gPalette.border >> 16) & 255u, (gPalette.border >> 8) & 255u, gPalette.border & 255u);
     DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border, sizeof(border));
-    bool backdropOk = false;
-    if (!gSmokeTestMode && gTransparentBackground) {
-        DWORD backdrop = DWMSBT_TABBEDWINDOW;
-        backdropOk = SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop)));
-        if (!backdropOk) {
+    uint32_t activeMode = SWEEP_BACKDROP_OFF;
+    if (!gSmokeTestMode && gRequestedBackdropMode != SWEEP_BACKDROP_OFF) {
+        DWORD backdrop = DWMSBT_MAINWINDOW;
+        if (gRequestedBackdropMode == SWEEP_BACKDROP_ACRYLIC) {
+            backdrop = DWMSBT_TRANSIENTWINDOW;
+            if (SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop)))) {
+                activeMode = SWEEP_BACKDROP_ACRYLIC;
+            }
+        }
+        if (activeMode == SWEEP_BACKDROP_OFF &&
+            (gRequestedBackdropMode == SWEEP_BACKDROP_MICA_ALT || gRequestedBackdropMode == SWEEP_BACKDROP_ACRYLIC)) {
+            backdrop = DWMSBT_TABBEDWINDOW;
+            if (SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop)))) {
+                activeMode = SWEEP_BACKDROP_MICA_ALT;
+            }
+        }
+        if (activeMode == SWEEP_BACKDROP_OFF) {
             backdrop = DWMSBT_MAINWINDOW;
-            backdropOk = SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop)));
+            if (SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop)))) {
+                activeMode = SWEEP_BACKDROP_MICA;
+            }
         }
     } else if (!gSmokeTestMode) {
         DWORD noneBackdrop = DWMSBT_NONE;
         DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &noneBackdrop, sizeof(noneBackdrop));
     }
-    const bool prevBackdrop = gBackdropActive;
-    gBackdropActive = backdropOk && gRenderer.compositionVisible();
+    const uint32_t prevActiveMode = gActiveBackdropMode;
+    gActiveBackdropMode = (activeMode != SWEEP_BACKDROP_OFF && gRenderer.compositionVisible())
+        ? activeMode
+        : SWEEP_BACKDROP_OFF;
+    gBackdropActive = gActiveBackdropMode != SWEEP_BACKDROP_OFF;
     if (gBackdropActive) {
         clearWindowRedirectionBitmap(hwnd);
         COLORREF none = DWMWA_COLOR_NONE;
@@ -403,7 +424,7 @@ void applyDwmWindowFrame(HWND hwnd) {
         MARGINS m = { 0, 0, 0, 1 };
         DwmExtendFrameIntoClientArea(hwnd, &m);
     }
-    if (prevBackdrop != gBackdropActive) sweep_window_invalidate();
+    if (prevActiveMode != gActiveBackdropMode) sweep_window_invalidate();
 }
 
 void updateCursorShape() {
@@ -1400,13 +1421,18 @@ extern "C" void sweep_window_set_caption_drag_region(float drag_start_x_dip, flo
     gTitlebarHeight = titlebar_height_dip;
 }
 
-extern "C" void sweep_window_set_transparent_background(bool enabled) {
-    if (gTransparentBackground == enabled) return;
-    gTransparentBackground = enabled;
+extern "C" void sweep_window_set_backdrop_mode(uint32_t mode) {
+    const uint32_t clamped = mode <= SWEEP_BACKDROP_ACRYLIC ? mode : SWEEP_BACKDROP_MICA_ALT;
+    if (gRequestedBackdropMode == clamped) return;
+    gRequestedBackdropMode = clamped;
     if (mainHwnd) {
         applyDwmWindowFrame(mainHwnd);
         sweep_window_invalidate();
     }
+}
+
+extern "C" uint32_t sweep_window_backdrop_mode(void) {
+    return gActiveBackdropMode;
 }
 
 extern "C" bool sweep_window_has_backdrop(void) {

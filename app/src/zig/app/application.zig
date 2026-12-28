@@ -171,7 +171,7 @@ pub fn run(app: *App, smoke_test: bool) !i32 {
         .smoke_test_file_changes = if (smoke_test) onSmokeTestFileChanges else null,
     };
 
-    platform.c.sweep_window_set_transparent_background(app.settings.transparent_background);
+    platform.c.sweep_window_set_backdrop_mode(@backingInt(app.settings.backdrop));
     platform.c.sweep_window_set_mouse_hide_while_typing(app.settings.mouse_hide_while_typing);
     ui_layout.syncPlatformThemeAndMetrics(app);
     ui_layout.applyFontSettings(app);

@@ -217,7 +217,7 @@ void paintDialogBackground(HDC dc, RECT client) {
             { L"Line Numbers", L"Show line numbers beside the code" },
             { L"Active Line Highlight", L"Highlight the line that contains the cursor" },
             { L"Cursor Blink", L"Blink the cursor in the active pane" },
-            { L"Mica Backdrop", L"Translucent Mica Alt backdrop on Windows 11" },
+            { L"Window Backdrop", L"Windows 11 backdrop material (Acrylic, Mica, Mica Alt)" },
         };
         const RowLabel terminalRows[] = {
             { L"Terminal Font Size", L"Integrated ConPTY grid size in DIP (9 - 32)" },

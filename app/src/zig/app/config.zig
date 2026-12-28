@@ -183,10 +183,19 @@ fn readEditor(state: *State, editor: *Settings, tab_size_set: *bool) !void {
     if (lua.lua_type(state, -1) != lua.LUA_TTABLE) return error.InvalidConfigValue;
     var fields = FieldIterator.init(state);
     while (fields.next()) |key| {
+        if (std.mem.eql(u8, key, "transparent_background")) {
+            editor.backdrop = if (try readBool(state)) .mica_alt else .off;
+            continue;
+        }
         switch (std.meta.stringToEnum(std.meta.FieldEnum(Settings), key) orelse continue) {
             .theme => {
                 if (lua.lua_type(state, -1) != lua.LUA_TSTRING) return error.InvalidConfigValue;
                 editor.theme = std.meta.stringToEnum(@TypeOf(editor.theme), readString(state, -1)) orelse
+                    return error.InvalidConfigValue;
+            },
+            .backdrop => {
+                if (lua.lua_type(state, -1) != lua.LUA_TSTRING) return error.InvalidConfigValue;
+                editor.backdrop = settings_mod.Backdrop.parse(readString(state, -1)) orelse
                     return error.InvalidConfigValue;
             },
             .font_family => {
@@ -289,15 +298,20 @@ test "Lua selects a light appearance and can disable syntax highlighting" {
     const config = try evaluate("return { editor = { theme = 'light', syntax_highlighting = false, transparent_background = false } }");
     try std.testing.expect(!config.editor.theme.appearance().chrome.is_dark);
     try std.testing.expect(!config.editor.syntax_highlighting);
-    try std.testing.expect(!config.editor.transparent_background);
+    try std.testing.expectEqual(settings_mod.Backdrop.off, config.editor.backdrop);
+    const acrylic_cfg = try evaluate("return { editor = { backdrop = 'acrylic' } }");
+    try std.testing.expectEqual(settings_mod.Backdrop.acrylic, acrylic_cfg.editor.backdrop);
+    const mica_cfg = try evaluate("return { editor = { backdrop = 'mica' } }");
+    try std.testing.expectEqual(settings_mod.Backdrop.mica, mica_cfg.editor.backdrop);
     const auto_cfg = try evaluate("return { editor = { theme = 'auto' } }");
     try std.testing.expectEqual(auto_cfg.editor.theme, .auto);
     const defaults = try evaluate("return {}");
     try std.testing.expect(defaults.editor.theme == .auto);
     try std.testing.expect(defaults.editor.theme.appearance().chrome.is_dark);
     try std.testing.expect(defaults.editor.syntax_highlighting);
-    try std.testing.expect(defaults.editor.transparent_background);
+    try std.testing.expectEqual(settings_mod.Backdrop.mica_alt, defaults.editor.backdrop);
     try std.testing.expectError(error.InvalidConfigValue, evaluate("return { editor = { theme = 'unknown' } }"));
+    try std.testing.expectError(error.InvalidConfigValue, evaluate("return { editor = { backdrop = 'glass' } }"));
 }
 
 test "Lua reads LSP search paths in array order" {
