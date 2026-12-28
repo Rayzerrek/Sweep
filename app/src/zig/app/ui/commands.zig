@@ -84,6 +84,15 @@ pub fn executeCommand(app: *App, cmd: CommandId) void {
         .next_tab => cycleTab(app, 1),
         .prev_tab => cycleTab(app, -1),
         .open_settings => ui_dialogs.openSettings(app),
+        .open_config => {
+            var buf: [4096]u8 = undefined;
+            var len: usize = 0;
+            if (!platform.c.sweep_config_path(&buf, buf.len, &len)) {
+                ui_layout.showToast(app, platform.c.SWEEP_NOTICE_WARNING, "Configuration", "Could not locate config.lua.");
+            } else {
+                lifecycle_workspace.openFile(app, buf[0..len]) catch {};
+            }
+        },
         .toggle_theme => ui_layout.setTheme(app, if (ui_layout.currentAppearance(app).chrome.is_dark) .light else .dark),
         .theme_auto => ui_layout.setTheme(app, .auto),
         .theme_dark => ui_layout.setTheme(app, .dark),

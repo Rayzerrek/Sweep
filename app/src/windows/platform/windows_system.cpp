@@ -538,6 +538,21 @@ extern "C" int sweep_read_config(uint8_t** out_bytes, size_t* out_len) {
     return readUserFile(kConfigFile, ARRAYSIZE(kConfigFile), SWEEP_CONFIG_MAX_BYTES, out_bytes, out_len);
 }
 
+extern "C" bool sweep_config_path(uint8_t* out_utf8, size_t capacity, size_t* out_len) {
+    if (!out_utf8 || !out_len) return false;
+    wchar_t path[kUserPathChars];
+    const size_t dirLen = userDirectory(path);
+    if (!dirLen) return false;
+    // The editor can only open files that exist, so first launch gets an empty config.
+    if (!CreateDirectoryW(path, nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
+    wmemcpy(path + dirLen, kConfigFile, ARRAYSIZE(kConfigFile));
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    else if (GetLastError() != ERROR_FILE_EXISTS) return false;
+    return wideToUtf8(path, out_utf8, capacity, out_len);
+}
+
 extern "C" int sweep_read_session(uint8_t** out_bytes, size_t* out_len) {
     return readUserFile(kSessionFile, ARRAYSIZE(kSessionFile), SWEEP_SESSION_MAX_BYTES, out_bytes, out_len);
 }

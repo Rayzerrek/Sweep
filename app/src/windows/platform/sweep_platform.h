@@ -280,6 +280,8 @@ int sweep_formatter_run(const char* const* argv, size_t argc, const char* cwd,
 // Per-user Lua configuration; read returns 1 (free with sweep_free_buffer), 0 if absent, or -1 on failure.
 #define SWEEP_CONFIG_MAX_BYTES (64 * 1024)
 int sweep_read_config(uint8_t** out_bytes, size_t* out_len);
+// Writes the UTF-8 config path, creating an empty file if absent.
+bool sweep_config_path(uint8_t* out_utf8, size_t capacity, size_t* out_len);
 // Per-user session storage; read returns 1 (free with sweep_free_buffer), 0 if absent, or -1 on failure.
 #define SWEEP_SESSION_MAX_BYTES (1024 * 1024)
 int sweep_read_session(uint8_t** out_bytes, size_t* out_len);
