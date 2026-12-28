@@ -5,6 +5,7 @@ const settings_mod = @import("../../workspace/settings.zig");
 const pane_tree = @import("../../workspace/pane_tree.zig");
 const intellisense_ui = @import("../intellisense_ui.zig");
 const app_mod = @import("../state.zig");
+const tab_bar_mod = @import("../tab_bar.zig");
 const lifecycle_terminal = @import("../lifecycle/terminal.zig");
 const ui_layout = @import("../ui/layout.zig");
 const ui_lsp = @import("../ui/lsp_bridge.zig");
@@ -15,6 +16,7 @@ const render_terminal = @import("terminal.zig");
 const App = app_mod.App;
 const Rect = pane_tree.Rect;
 const SidebarActionKind = app_mod.SidebarActionKind;
+const Seam = struct { left: f32, right: f32 };
 
 pub fn paneBgAlpha(cp: theme.ChromePalette, backdrop_mode: u32) u8 {
     return if (backdrop_mode == platform.c.SWEEP_BACKDROP_ACRYLIC)
@@ -43,7 +45,29 @@ pub fn render(app: *App) void {
         }
     }
 
-    renderTitlebarBg(app, cp, m, backdrop_mode, sb_w);
+    const multi = ui_layout.multiplePanesVisible(app);
+    const show_editor_header = ui_layout.multipleEditorPanesVisible(app);
+    const window_active = platform.c.sweep_window_is_active();
+
+    // Layout tabs before painting panes so the connected pane knows the active tab's seam.
+    ui_layout.updateTabLayout(app);
+    const active_span = app.tab_bar.activeSpan();
+    const connected_pane: ?Rect = if (!show_editor_header) blk: {
+        const leaf = app.panes.focusedLeaf() orelse break :blk null;
+        if (leaf.kind == .editor and leaf.bounds.y <= m.titlebar_height + 1.0) break :blk leaf.bounds;
+        break :blk null;
+    } else null;
+    const title_seam: ?Seam = if (connected_pane) |p| blk: {
+        const s = active_span orelse break :blk null;
+        if (s.left < p.x - 0.5 or s.right > p.x + p.width + 0.5) break :blk null;
+        const flush_tl = s.left <= p.x + 1.5;
+        break :blk .{
+            .left = if (flush_tl) p.x else @max(p.x, s.left - tab_bar_mod.fillet_radius),
+            .right = @min(p.x + p.width, s.right + tab_bar_mod.fillet_radius),
+        };
+    } else null;
+
+    renderTitlebarBg(app, cp, m, backdrop_mode, title_seam);
 
     if (sb_w > 0.5) {
         render_sidebar.render(app, cp, sp);
@@ -52,21 +76,27 @@ pub fn render(app: *App) void {
     app.render_leaves.clearRetainingCapacity();
     app.panes.collectLeaves(app.gpa, &app.render_leaves) catch return;
 
-    const multi = ui_layout.multiplePanesVisible(app);
-    const show_editor_header = ui_layout.multipleEditorPanesVisible(app);
     var focused_vp: ?Rect = null;
     for (app.render_leaves.items) |leaf| {
         if (app.panes.zoomed_pane_id) |zid| {
             if (leaf.id != zid) continue;
         }
         const focused = leaf.id == app.panes.focused_pane_id;
+        const is_connected = if (connected_pane) |p|
+            (leaf.kind == .editor and leaf.bounds.x == p.x and leaf.bounds.y == p.y and leaf.bounds.width == p.width and leaf.bounds.height == p.height)
+        else
+            false;
+        const flush_top_left = is_connected and if (active_span) |s|
+            (s.left <= leaf.bounds.x + 1.5 and s.right <= leaf.bounds.x + leaf.bounds.width + 0.5)
+        else
+            false;
         if (focused) ui_lsp.observeLspFocus(app, leaf.active_doc_id, leaf.kind == .editor);
         if (leaf.kind == .editor) {
             if (focused) {
                 app.session_editor_focus = leaf.id;
                 focused_vp = ui_layout.editorViewportRect(app, leaf);
             }
-            render_editor.render(app, leaf, focused, show_editor_header, cp, sp, m, pane_alpha);
+            render_editor.render(app, leaf, focused, show_editor_header, cp, sp, m, pane_alpha, flush_top_left);
         } else {
             render_terminal.render(app, leaf, focused, cp, m, pane_alpha);
         }
@@ -76,29 +106,37 @@ pub fn render(app: *App) void {
             platform.drawRoundedRect(leaf.bounds.x, leaf.bounds.y, leaf.bounds.width, leaf.bounds.height, pane_rad, 0, cp.pane_bg, dim_alpha);
         }
         const active_border = focused and !app.sidebar_focused;
-        if (backdrop_mode == platform.c.SWEEP_BACKDROP_ACRYLIC) {
+        if (is_connected and title_seam != null) {
+            const seam = title_seam.?;
+            const border_col: u32 = if (backdrop_mode == platform.c.SWEEP_BACKDROP_ACRYLIC)
+                (if (cp.is_dark) 0xFFFFFF else 0x000000)
+            else
+                cp.border;
+            const border_alpha: u8 = if (backdrop_mode == platform.c.SWEEP_BACKDROP_ACRYLIC)
+                (if (window_active) (if (cp.is_dark) 36 else 28) else 18)
+            else if (window_active)
+                115
+            else
+                75;
+            drawConnectedPaneBorder(leaf.bounds, pane_rad, flush_top_left, seam.left, seam.right, border_col, border_alpha);
+        } else if (backdrop_mode == platform.c.SWEEP_BACKDROP_ACRYLIC) {
             const border_col: u32 = if (cp.is_dark) 0xFFFFFF else 0x000000;
             const border_alpha: u8 = if (active_border)
                 (if (cp.is_dark) 46 else 36)
             else
                 (if (cp.is_dark) 26 else 20);
-            platform.drawRoundedRect(leaf.bounds.x, leaf.bounds.y, leaf.bounds.width, leaf.bounds.height, pane_rad, 1.0, border_col, border_alpha);
+            platform.drawRoundedRect(leaf.bounds.x + 0.5, leaf.bounds.y + 0.5, leaf.bounds.width - 1, leaf.bounds.height - 1, pane_rad, 1.0, border_col, border_alpha);
         } else {
             const border_alpha: u8 = if (multi and active_border)
                 @intFromFloat(@round(75.0 + 85.0 * app.pane_focus_t))
             else
                 75;
-            platform.drawRoundedRect(leaf.bounds.x, leaf.bounds.y, leaf.bounds.width, leaf.bounds.height, pane_rad, 1.0, cp.border, border_alpha);
+            platform.drawRoundedRect(leaf.bounds.x + 0.5, leaf.bounds.y + 0.5, leaf.bounds.width - 1, leaf.bounds.height - 1, pane_rad, 1.0, cp.border, border_alpha);
         }
     }
 
-    // Draw the tab bar after panes so the grounded active tab sits cleanly over the pane's top border.
-    const connected_to_pane = if (!show_editor_header) blk: {
-        const leaf = app.panes.focusedLeaf() orelse break :blk false;
-        break :blk leaf.kind == .editor and leaf.bounds.y <= m.titlebar_height + 1.0;
-    } else false;
-    ui_layout.updateTabLayout(app);
-    app.tab_bar.render(app.docs.items, cp, backdrop_mode, platform.c.sweep_window_is_active(), pane_alpha, connected_to_pane);
+    // Draw the tab bar after panes so its concave fillets meet the gapped top border tangentially.
+    app.tab_bar.render(app.docs.items, cp, backdrop_mode, window_active, pane_alpha, connected_pane);
     platform.c.sweep_window_set_caption_drag_region(ui_layout.sidebarCaptionDragEndX(app), app.tab_bar.captionStart(), 138.0, m.titlebar_height);
 
     renderIntelliSenseOverlays(app, focused_vp, cp, sp);
@@ -108,15 +146,39 @@ pub fn render(app: *App) void {
     app.context_menu.render(cp, platform.timeMs(), platform.c.sweep_animations_enabled());
 }
 
-fn renderTitlebarBg(app: *const App, cp: theme.ChromePalette, m: settings_mod.UiMetrics, backdrop_mode: u32, sb_w: f32) void {
-    if (backdrop_mode == platform.c.SWEEP_BACKDROP_ACRYLIC) {
-        const tint_a: u8 = if (cp.is_dark) 40 else 48;
-        if (app.client_w > sb_w) {
-            platform.drawRect(sb_w, 0, app.client_w - sb_w, m.titlebar_height, cp.window_bg, tint_a);
-        }
-    } else if (backdrop_mode == platform.c.SWEEP_BACKDROP_OFF) {
+fn drawConnectedPaneBorder(b: Rect, pane_rad: f32, flush_top_left: bool, seam_left: f32, seam_right: f32, col: u32, alpha: u8) void {
+    const top_h = @max(pane_rad, 1.0);
+    // Body border below the top seam, aligned to the 0.5px pixel centerline.
+    platform.pushClip(b.x, b.y + top_h, b.width, @max(b.height - top_h, 0));
+    platform.drawRoundedRect(b.x + 0.5, b.y + 0.5, b.width - 1, b.height - 1, pane_rad, 1.0, col, alpha);
+    platform.popClip();
+
+    if (flush_top_left) {
+        // Run the left edge straight up into the first tab's left border.
+        platform.drawLine(b.x + 0.5, b.y, b.x + 0.5, b.y + top_h, 1.0, false, col, alpha);
+    } else if (seam_left > b.x + 0.5) {
+        platform.pushClip(b.x, b.y, seam_left - b.x, top_h);
+        platform.drawRoundedRect(b.x + 0.5, b.y + 0.5, b.width - 1, b.height - 1, pane_rad, 1.0, col, alpha);
+        platform.popClip();
+    }
+
+    if (seam_right < b.x + b.width - 0.5) {
+        platform.pushClip(seam_right, b.y, b.x + b.width - seam_right, top_h);
+        platform.drawRoundedRect(b.x + 0.5, b.y + 0.5, b.width - 1, b.height - 1, pane_rad, 1.0, col, alpha);
+        platform.popClip();
+    }
+}
+
+fn renderTitlebarBg(app: *const App, cp: theme.ChromePalette, m: settings_mod.UiMetrics, backdrop_mode: u32, seam: ?Seam) void {
+    // Keep Acrylic titlebar untinted so the active tab and pane share the exact same backdrop color.
+    if (backdrop_mode == platform.c.SWEEP_BACKDROP_OFF) {
         platform.drawRect(0, 0, app.client_w, m.titlebar_height, cp.titlebar_bg, 255);
-        platform.drawLine(0, m.titlebar_height - 0.5, app.client_w, m.titlebar_height - 0.5, 1.0, false, cp.border, 130);
+        if (seam) |s| {
+            if (s.left > 0) platform.drawLine(0, m.titlebar_height - 0.5, s.left, m.titlebar_height - 0.5, 1.0, false, cp.border, 130);
+            if (s.right < app.client_w) platform.drawLine(s.right, m.titlebar_height - 0.5, app.client_w, m.titlebar_height - 0.5, 1.0, false, cp.border, 130);
+        } else {
+            platform.drawLine(0, m.titlebar_height - 0.5, app.client_w, m.titlebar_height - 0.5, 1.0, false, cp.border, 130);
+        }
     }
 }
 

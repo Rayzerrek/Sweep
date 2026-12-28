@@ -3,7 +3,9 @@ const platform = @import("../windows/platform.zig");
 const theme = @import("../workspace/theme.zig");
 const motion = @import("motion.zig");
 const Document = @import("../editor/document.zig").Document;
+const pane_tree = @import("../workspace/pane_tree.zig");
 
+pub const fillet_radius: f32 = 6.0;
 const min_tab_w: f32 = 84;
 const max_tab_w: f32 = 196;
 const new_tab_gap: f32 = 4;
@@ -100,6 +102,19 @@ pub const TabBarState = struct {
 
     pub fn captionStart(self: *const TabBarState) f32 {
         return self.newTabX() + new_tab_w + 4;
+    }
+
+    pub fn activeSpan(self: *const TabBarState) ?struct { left: f32, right: f32 } {
+        if (self.width < 4) return null;
+        const idx = self.active orelse return null;
+        const left = if (self.drag_x) |dx|
+            dx
+        else if (idx >= self.first and idx < self.first + self.count) blk: {
+            const slot = idx - self.first;
+            const offset = if (slot < self.slot_offsets.len) self.slot_offsets[slot].pos else 0;
+            break :blk self.tabX(idx) + offset;
+        } else return null;
+        return .{ .left = left, .right = left + self.width };
     }
 
     pub fn hitTest(self: *const TabBarState, x: f32, y: f32) Hit {
@@ -277,7 +292,7 @@ pub const TabBarState = struct {
         backdrop_mode: u32,
         window_active: bool,
         pane_alpha: u8,
-        connected_to_pane: bool,
+        connected_pane: ?pane_tree.Rect,
     ) void {
         if (self.width < 4) return;
         const has_backdrop = backdrop_mode != platform.c.SWEEP_BACKDROP_OFF;
@@ -307,11 +322,11 @@ pub const TabBarState = struct {
                     platform.drawLine(tx, cy - 6.0, tx, cy + 6.0, 1.0, false, sep_col, sep_alpha);
                 }
             }
-            self.drawTab(docs[idx], idx, tx, cp, backdrop_mode, window_active, pane_alpha, connected_to_pane);
+            self.drawTab(docs[idx], idx, tx, cp, backdrop_mode, window_active, pane_alpha, connected_pane);
         }
         if (self.drag_x) |x| {
             if (self.active) |idx| {
-                if (idx < docs.len) self.drawTab(docs[idx], idx, x, cp, backdrop_mode, window_active, pane_alpha, connected_to_pane);
+                if (idx < docs.len) self.drawTab(docs[idx], idx, x, cp, backdrop_mode, window_active, pane_alpha, connected_pane);
             }
         }
 
@@ -353,7 +368,7 @@ pub const TabBarState = struct {
         backdrop_mode: u32,
         window_active: bool,
         pane_alpha: u8,
-        connected_to_pane: bool,
+        connected_pane: ?pane_tree.Rect,
     ) void {
         if (self.width < 4) return;
         const has_backdrop = backdrop_mode != platform.c.SWEEP_BACKDROP_OFF;
@@ -367,34 +382,63 @@ pub const TabBarState = struct {
         const close_press = self.pressed == .close and self.pressed.close == idx;
         const tab_y: f32 = 6;
         const tab_h = @max(self.height - 6, 18);
-        const tab_w = self.width - 2;
-        const tab_x = x + 1;
+        const tab_x = x;
+        const tab_w = self.width;
         const cy = tab_y + tab_h * 0.5;
         const right = tab_x + tab_w;
         if (active) {
+            const connected = if (connected_pane) |p|
+                (tab_x >= p.x - 0.5 and right <= p.x + p.width + 0.5)
+            else
+                false;
+            const has_left_fillet = connected and tab_x > connected_pane.?.x + 1.5;
+            const has_right_fillet = connected and right + fillet_radius <= connected_pane.?.x + connected_pane.?.width + 0.5;
+            const border_col: u32 = if (is_acrylic) (if (cp.is_dark) 0xFFFFFF else 0x000000) else cp.border;
+            const border_a: u8 = if (is_acrylic)
+                (if (window_active) (if (cp.is_dark) 36 else 28) else 18)
+            else
+                (if (window_active) 115 else 75);
+
             // Clip the bottom corners off so the active tab grounds directly onto the pane edge.
             platform.pushClip(tab_x, tab_y, tab_w, tab_h);
-            platform.drawRoundedRect(tab_x, tab_y, tab_w, tab_h + 7, 7, 0, cp.pane_bg, pane_alpha);
-            if (is_acrylic) {
-                const border_col: u32 = if (cp.is_dark) 0xFFFFFF else 0x000000;
-                const border_a: u8 = if (window_active) (if (cp.is_dark) 34 else 26) else 18;
-                platform.drawRoundedRect(tab_x + 0.5, tab_y + 0.5, tab_w - 1, tab_h + 7, 7, 1.0, border_col, border_a);
-            } else {
-                platform.drawRoundedRect(tab_x + 0.5, tab_y + 0.5, tab_w - 1, tab_h + 7, 7, 1.0, cp.border, if (window_active) 145 else 95);
+            platform.drawRoundedRect(tab_x, tab_y, tab_w, tab_h + 6, 6, 0, cp.pane_bg, pane_alpha);
+            const border_h = tab_h - (if (has_left_fillet or has_right_fillet) fillet_radius else 0);
+            platform.pushClip(tab_x, tab_y, tab_w, border_h);
+            platform.drawRoundedRect(tab_x + 0.5, tab_y + 0.5, tab_w - 1, tab_h + 6, 6, 1.0, border_col, border_a);
+            platform.popClip();
+            if (has_left_fillet != has_right_fillet) {
+                const vx = if (!has_left_fillet) tab_x + 0.5 else right - 0.5;
+                platform.drawLine(vx, self.height - fillet_radius, vx, self.height, 1.0, false, border_col, border_a);
             }
             platform.popClip();
-            if (connected_to_pane) {
-                // Bridge over the pane's top hairline so active tab and editor read as one surface.
-                platform.drawRect(tab_x + 1, self.height - 0.5, tab_w - 2, 2.0, cp.pane_bg, pane_alpha);
+
+            // Concave bottom fillets transition tangentially into the pane edge without double-blending.
+            if (has_left_fillet) {
+                platform.pushClip(tab_x - fillet_radius, self.height - fillet_radius, fillet_radius, fillet_radius);
+                platform.drawEllipse(tab_x - fillet_radius, self.height - fillet_radius, fillet_radius * 2.0, fillet_radius * 2.0, fillet_radius * 2.0, cp.pane_bg, pane_alpha);
+                platform.popClip();
+                platform.pushClip(tab_x - fillet_radius, self.height - fillet_radius, fillet_radius + 1.0, fillet_radius + 1.0);
+                platform.drawEllipse(tab_x - fillet_radius, self.height - fillet_radius, fillet_radius + 0.5, fillet_radius + 0.5, 1.0, border_col, border_a);
+                platform.popClip();
+            }
+            if (has_right_fillet) {
+                platform.pushClip(right, self.height - fillet_radius, fillet_radius, fillet_radius);
+                platform.drawEllipse(right + fillet_radius, self.height - fillet_radius, fillet_radius * 2.0, fillet_radius * 2.0, fillet_radius * 2.0, cp.pane_bg, pane_alpha);
+                platform.popClip();
+                platform.pushClip(right - 1.0, self.height - fillet_radius, fillet_radius + 1.0, fillet_radius + 1.0);
+                platform.drawEllipse(right + fillet_radius, self.height - fillet_radius, fillet_radius + 0.5, fillet_radius + 0.5, 1.0, border_col, border_a);
+                platform.popClip();
             }
         } else if (hover) {
             const pill_h = @max(tab_h - 6, 16);
+            const pill_x = x + 2;
+            const pill_w = @max(self.width - 4, 1);
             if (has_backdrop) {
                 const veil: u32 = if (cp.is_dark) 0xFFFFFF else 0x000000;
                 const veil_a: u8 = if (is_acrylic) (if (cp.is_dark) 22 else 16) else (if (cp.is_dark) 18 else 14);
-                platform.drawRoundedRect(tab_x + 1, tab_y + 2, tab_w - 2, pill_h, 5, 0, veil, veil_a);
+                platform.drawRoundedRect(pill_x, tab_y + 2, pill_w, pill_h, 5, 0, veil, veil_a);
             } else {
-                platform.drawRoundedRect(tab_x + 1, tab_y + 2, tab_w - 2, pill_h, 5, 0, cp.inactive_tab_hover_bg, 255);
+                platform.drawRoundedRect(pill_x, tab_y + 2, pill_w, pill_h, 5, 0, cp.inactive_tab_hover_bg, 255);
             }
         }
 

@@ -23,10 +23,21 @@ pub fn render(
     sp: theme.SyntaxPalette,
     m: settings_mod.UiMetrics,
     pane_alpha: u8,
+    flush_top_left: bool,
 ) void {
     const b = pane.bounds;
     const pane_rad: f32 = if (m.pane_gap > 1) 6 else 0;
-    platform.drawRoundedRect(b.x, b.y, b.width, b.height, pane_rad, 0, cp.pane_bg, pane_alpha);
+    if (flush_top_left and pane_rad > 0) {
+        // Non-overlapping clips square only the top-left corner without double-blending Acrylic.
+        platform.pushClip(b.x, b.y, b.width, pane_rad);
+        platform.drawRoundedRect(b.x - pane_rad, b.y, b.width + pane_rad, b.height, pane_rad, 0, cp.pane_bg, pane_alpha);
+        platform.popClip();
+        platform.pushClip(b.x, b.y + pane_rad, b.width, @max(b.height - pane_rad, 0));
+        platform.drawRoundedRect(b.x, b.y, b.width, b.height, pane_rad, 0, cp.pane_bg, pane_alpha);
+        platform.popClip();
+    } else {
+        platform.drawRoundedRect(b.x, b.y, b.width, b.height, pane_rad, 0, cp.pane_bg, pane_alpha);
+    }
 
     const doc = ui_layout.docForLeaf(app, pane) orelse return;
     const header_h: f32 = if (show_header) m.pane_header_height else 0;
@@ -85,9 +96,9 @@ pub fn render(
         const gutter_color = if (active) sp.gutter_active_fg else sp.gutter_fg;
         if (app.settings.highlight_active_line and active) {
             if (pane_alpha < 255) {
-                platform.drawRect(b.x, ly, b.width, view.cell_h, cp.text_primary, if (cp.is_dark) 11 else 9);
+                platform.drawRect(b.x + 1, ly, @max(b.width - 2, 0), view.cell_h, cp.text_primary, if (cp.is_dark) 11 else 9);
             } else {
-                platform.drawRect(b.x, ly, b.width, view.cell_h, sp.active_line_bg, 255);
+                platform.drawRect(b.x + 1, ly, @max(b.width - 2, 0), view.cell_h, sp.active_line_bg, 255);
             }
         }
         if (row.continuation) {
